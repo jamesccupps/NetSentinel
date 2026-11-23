@@ -14,6 +14,18 @@
   failing partway through the install. The exe is unchanged: it carries its
   own Python 3.12. netmon needs 3.11 too, so check a sensor's `python3
   --version` before updating it (Ubuntu 22.04's is 3.10).
+- **The desktop window at 125% and 150% display scaling.** On a docked laptop
+  the tabs were cut to "Das", "Exp", "Pac", the Start button lost its edges,
+  and the update dialog's Install button stayed below its bottom edge until
+  the dialog was made larger. Fonts followed the display's scaling, but the
+  window and every dialog were sized in pixels for 100%. Tk also took the
+  scaling Windows fixes at sign-in, so a laptop signed in on its own 150%
+  screen and then docked to a 100% monitor kept 150% text. Fonts and sizes now
+  follow the monitor the window opens on, and windows fit inside it. The tabs
+  fit at 100% too (the row was 1433 pixels in a 1280-pixel window). Table rows
+  grow with their text. The update, About and alert windows keep their buttons
+  in view at any size. Moving the window to a monitor with other scaling
+  still needs a restart, since Tk fixes its fonts when they are made.
 - **Discord webhook masking matches the real hosts only.** File scans treat a
   Discord webhook URL's path from the token on as secret. The host check was a
   bare "ends with discord.com", so look-alikes such as evildiscord.com got the

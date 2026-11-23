@@ -16,9 +16,91 @@ from tkinter import ttk, messagebox, filedialog
 from collections import deque
 from datetime import datetime
 
-from src import presentation, __version__
+from src import presentation, ui_scale, __version__
 
 logger = logging.getLogger("NetSentinel.GUI")
+
+# How much larger than at 100% this display draws (src/ui_scale.py). Every size
+# in pixels below was designed for 100% and goes through px(); fonts are in
+# points and follow Tk's scaling, which apply_display_scaling sets to match.
+_UI_SCALE = 1.0
+
+
+def px(n):
+    """A size in pixels at 100%, for this display."""
+    return ui_scale.scaled(n, _UI_SCALE)
+
+
+def _display_for(window, pointer=False):
+    """
+    The monitor a window is on (or, with pointer, the one under the pointer),
+    from Windows; elsewhere, Tk's idea of the screen.
+    """
+    hwnd = None if pointer else ui_scale.window_handle(window.winfo_toplevel())
+    display = ui_scale.display_for(hwnd)
+    if display is None:
+        try:
+            dpi = window.winfo_fpixels('1i')
+        except (tk.TclError, ValueError):
+            dpi = ui_scale.BASE_DPI
+        display = ui_scale.Display(dpi=dpi, work=(0, 0, window.winfo_screenwidth(),
+                                                  window.winfo_screenheight()))
+    return display
+
+
+def apply_display_scaling(root):
+    """
+    Size fonts and px() for the monitor the window opens on, the one under the
+    pointer where the owner just started it. Before this, Tk took the system
+    DPI, which Windows fixes at sign-in: docked after signing in on a 150%
+    laptop screen, a 100% monitor got 150% text. Returns the Display.
+    """
+    global _UI_SCALE
+    display = _display_for(root, pointer=True)
+    _UI_SCALE = ui_scale.scale_of(display.dpi)
+    try:
+        # Points to pixels: Tk's scaling is pixels per point, 1/72 inch.
+        root.tk.call('tk', 'scaling', _UI_SCALE * ui_scale.BASE_DPI / 72.0)
+    except tk.TclError:
+        pass
+    return display
+
+
+def style_tables(root):
+    """Every table's look. ttk keeps rows 20px tall at any scaling, and at 150%
+    the text is 22px: rows follow the font now."""
+    from tkinter import font as tkfont
+    row_font = ('Consolas', 9)
+    style = ttk.Style(root)
+    style.configure('Treeview',
+                    background=COLORS['bg_card'],
+                    foreground=COLORS['text'],
+                    fieldbackground=COLORS['bg_card'],
+                    font=row_font,
+                    rowheight=tkfont.Font(root=root, font=row_font).metrics('linespace') + px(6))
+    style.configure('Treeview.Heading',
+                    background=COLORS['bg_panel'],
+                    foreground=COLORS['text_dim'],
+                    font=('Segoe UI', 9, 'bold'))
+
+
+def _place(win, width, height, parent=None):
+    """
+    Size a window designed at width x height for 100% for this display, inside
+    the work area of its monitor and centred on parent. A fixed size in pixels
+    held 150% text in a 100% window, and the update dialog's buttons were
+    never seen.
+    """
+    display = _display_for(parent if parent is not None else win)
+    box = None
+    if parent is not None:
+        try:
+            x, y = parent.winfo_rootx(), parent.winfo_rooty()
+            box = (x, y, x + parent.winfo_width(), y + parent.winfo_height())
+        except tk.TclError:
+            pass
+    win.geometry(ui_scale.geometry(*ui_scale.fit(width, height, _UI_SCALE,
+                                                 display.work, center_on=box)))
 
 # ─── Color Palette ─────────────────────────────────────────────────────────────
 COLORS = {
@@ -230,6 +312,13 @@ class MiniChart(tk.Canvas):
         self.data = deque(maxlen=max_points)
         self.chart_width = width
         self.chart_height = height
+        # Draw across the card, not the width it was made with.
+        self.bind('<Configure>', self._resized)
+
+    def _resized(self, event):
+        if event.width > 1 and event.height > 1:
+            self.chart_width, self.chart_height = event.width, event.height
+            self._redraw()
 
     def add_point(self, value):
         self.data.append(value)
@@ -295,7 +384,7 @@ class AlertDetailWindow:
         self._alert_dict = alert_dict
         self.win = tk.Toplevel(parent)
         self.win.title(f"Alert Detail — {alert_dict.get('title', '')}")
-        self.win.geometry("750x700")
+        _place(self.win, 750, 700, parent)
         self.win.configure(bg=COLORS['bg_dark'])
         self.win.transient(parent)
         self.win.grab_set()
@@ -327,7 +416,7 @@ class AlertDetailWindow:
         desc_frame.pack(fill='x')
         tk.Label(desc_frame, text=alert_dict.get('description', ''),
                 font=('Segoe UI', 10), fg=COLORS['text'], bg=COLORS['bg_dark'],
-                wraplength=700, justify='left', anchor='w').pack(fill='x')
+                wraplength=px(700), justify='left', anchor='w').pack(fill='x')
 
         # ─── Main scrollable content ────────────────────────────
         content_frame = tk.Frame(self.win, bg=COLORS['bg_dark'])
@@ -338,7 +427,10 @@ class AlertDetailWindow:
         scroll_inner = tk.Frame(canvas, bg=COLORS['bg_dark'])
         scroll_inner.bind('<Configure>',
             lambda e: canvas.configure(scrollregion=canvas.bbox('all')))
-        canvas.create_window((0, 0), window=scroll_inner, anchor='nw')
+        inner_id = canvas.create_window((0, 0), window=scroll_inner, anchor='nw')
+        # The cards span the window, at any size the display gives it.
+        canvas.bind('<Configure>', lambda e: canvas.itemconfigure(inner_id, width=e.width),
+                    add='+')
         canvas.configure(yscrollcommand=scrollbar.set)
         canvas.pack(side='left', fill='both', expand=True)
         scrollbar.pack(side='right', fill='y')
@@ -383,7 +475,7 @@ class AlertDetailWindow:
                     width=16, anchor='w').pack(side='left')
             tk.Label(row, text=str(value), font=('Consolas', 9),
                     fg=COLORS['text'], bg=COLORS['bg_card'],
-                    anchor='w', wraplength=550).pack(side='left', padx=(4, 0))
+                    anchor='w', wraplength=px(550)).pack(side='left', padx=(4, 0))
 
         # ─── VERIFICATION VERDICT (prominent) ────────────────
         av = evidence.get('alert_verification', {})
@@ -416,13 +508,13 @@ class AlertDetailWindow:
             if summary:
                 tk.Label(v_card, text=summary, font=('Segoe UI', 9),
                         fg=COLORS['text'], bg=COLORS['bg_card'],
-                        wraplength=650, justify='left', anchor='w').pack(fill='x', pady=(4, 2))
+                        wraplength=px(650), justify='left', anchor='w').pack(fill='x', pady=(4, 2))
 
             if reasoning:
                 for reason in reasoning:
                     tk.Label(v_card, text=f"  • {reason}", font=('Segoe UI', 9),
                             fg=COLORS['text_dim'], bg=COLORS['bg_card'],
-                            wraplength=620, justify='left', anchor='w').pack(fill='x')
+                            wraplength=px(620), justify='left', anchor='w').pack(fill='x')
 
         # ─── Structured evidence sections ─────────────────────
         # Group evidence into logical sections
@@ -453,7 +545,7 @@ class AlertDetailWindow:
                 exp_card.pack(fill='x', pady=(0, 6))
                 tk.Label(exp_card, text=str(evidence[ek]),
                         font=('Segoe UI', 9), fg=COLORS['text'],
-                        bg=COLORS['bg_card'], wraplength=670,
+                        bg=COLORS['bg_card'], wraplength=px(670),
                         justify='left', anchor='w', padx=4, pady=4).pack(fill='x')
                 shown_keys.add(ek)
                 break
@@ -467,7 +559,7 @@ class AlertDetailWindow:
                 fix_text = str(evidence[fk])
                 tk.Label(fix_card, text=fix_text,
                         font=('Segoe UI', 9), fg=COLORS['green'],
-                        bg=COLORS['bg_card'], wraplength=670,
+                        bg=COLORS['bg_card'], wraplength=px(670),
                         justify='left', anchor='w', padx=4, pady=4).pack(fill='x')
                 shown_keys.add(fk)
 
@@ -477,7 +569,7 @@ class AlertDetailWindow:
             mal_card.pack(fill='x', pady=(0, 6))
             tk.Label(mal_card, text=str(evidence['is_this_malicious']),
                     font=('Segoe UI', 9), fg=COLORS['yellow'],
-                    bg=COLORS['bg_card'], wraplength=670,
+                    bg=COLORS['bg_card'], wraplength=px(670),
                     justify='left', anchor='w', padx=4, pady=4).pack(fill='x')
             shown_keys.add('is_this_malicious')
 
@@ -487,7 +579,7 @@ class AlertDetailWindow:
             desc_card.pack(fill='x', pady=(0, 6))
             tk.Label(desc_card, text=str(evidence['description']),
                     font=('Segoe UI', 9), fg=COLORS['text_dim'],
-                    bg=COLORS['bg_card'], wraplength=670,
+                    bg=COLORS['bg_card'], wraplength=px(670),
                     justify='left', anchor='w', padx=4, pady=4).pack(fill='x')
             shown_keys.add('description')
 
@@ -508,7 +600,9 @@ class AlertDetailWindow:
 
         # ─── Judge it, acknowledge it, close ─────────────────────
         buttons = tk.Frame(self.win, bg=COLORS['bg_dark'])
-        buttons.pack(pady=8)
+        # Packed ahead of the evidence, which expands: after it, a short
+        # window had no room left for the buttons.
+        buttons.pack(side='bottom', pady=8, before=content_frame)
         self._judgement = tk.Label(buttons, text='', font=('Segoe UI', 9),
                                    fg=COLORS['text_dim'], bg=COLORS['bg_dark'])
         self._judgement.pack(side='left', padx=8)
@@ -584,7 +678,7 @@ class AlertDetailWindow:
                 for item in value[:10]:
                     tk.Label(list_frame, text=f"• {item}", font=('Consolas', 9),
                             fg=COLORS['cyan'], bg=COLORS['bg_card'],
-                            anchor='w', wraplength=500).pack(fill='x')
+                            anchor='w', wraplength=px(500)).pack(fill='x')
                 if len(value) > 10:
                     tk.Label(list_frame, text=f"  ... and {len(value)-10} more",
                             font=('Consolas', 8), fg=COLORS['text_dim'],
@@ -596,11 +690,11 @@ class AlertDetailWindow:
                     if v:
                         tk.Label(dict_frame, text=f"{k}: {v}", font=('Consolas', 9),
                                 fg=COLORS['text'], bg=COLORS['bg_card'],
-                                anchor='w', wraplength=500).pack(fill='x')
+                                anchor='w', wraplength=px(500)).pack(fill='x')
             else:
                 tk.Label(row, text=str(value), font=('Consolas', 9),
                         fg=COLORS['text'], bg=COLORS['bg_card'],
-                        anchor='w', wraplength=500).pack(side='left', padx=(4, 0))
+                        anchor='w', wraplength=px(500)).pack(side='left', padx=(4, 0))
 
 
 class AlertTable(tk.Frame):
@@ -628,7 +722,7 @@ class AlertTable(tk.Frame):
                             height=height, selectmode='browse')
         for col, label, width in shown:
             tree.heading(col, text=label)
-            tree.column(col, width=width, minwidth=35, anchor='w',
+            tree.column(col, width=px(width), minwidth=px(35), anchor='w',
                         stretch=col in ('title', 'route'))
         for sev, colour in SEVERITY_COLORS.items():
             tree.tag_configure(sev, foreground=colour)
@@ -740,16 +834,10 @@ class NetSentinelGUI:
         except Exception:
             pass
 
-        try:
-            # Get actual DPI and set tkinter scaling accordingly
-            dpi = self.root.winfo_fpixels('1i')
-            scale_factor = dpi / 72.0
-            self.root.tk.call('tk', 'scaling', scale_factor)
-        except Exception:
-            pass
-
-        self.root.geometry("1280x820")
-        self.root.minsize(1000, 650)
+        # Windows then scales nothing for it: fonts and sizes follow the
+        # monitor the window opens on (src/ui_scale.py).
+        self._display = apply_display_scaling(self.root)
+        self._size_window(1280)
         self.root.configure(bg=COLORS['bg_dark'])
 
         # Try to set icon
@@ -778,6 +866,7 @@ class NetSentinelGUI:
 
         # Build UI
         self._build_ui()
+        self._fit_tabs()
 
         # Register alert listener
         self.app.alert_manager.register_listener(self._on_new_alert)
@@ -804,10 +893,46 @@ class NetSentinelGUI:
         # Start update loop
         self._schedule_update()
 
+    def _size_window(self, width):
+        """1280x820 at 100% (wider if the tabs need it), for this display,
+        centred in its monitor's work area."""
+        w, h, x, y = ui_scale.fit(width, 820, _UI_SCALE, self._display.work)
+        self.root.geometry(ui_scale.geometry(w, h, x, y))
+        self.root.minsize(min(px(1000), w), min(px(650), h))
+
+    def _fit_tabs(self):
+        """
+        Widen the window to the tab row, where the monitor has room: a
+        narrower notebook cuts every tab's label short.
+        """
+        needed = self._tab_row_width()
+        if needed and needed + px(16) > px(1280):          # 16: the notebook's padx
+            self._size_window((needed + px(16)) / _UI_SCALE)
+
+    def _tab_row_width(self):
+        """
+        The tab row's own width, from a copy of the tabs over empty pages:
+        the notebook's requested width is its widest page's (the Settings
+        page asks for 1700px at 100%).
+        """
+        probe = None
+        try:
+            probe = ttk.Notebook(self.root, style='Dark.TNotebook')
+            for tab in self.notebook.tabs():
+                probe.add(tk.Frame(probe, width=1, height=1),
+                          text=self.notebook.tab(tab, 'text'))
+            probe.update_idletasks()
+            return probe.winfo_reqwidth()
+        except tk.TclError:
+            return 0
+        finally:
+            if probe is not None:
+                probe.destroy()
+
     def _build_ui(self):
         """Construct the entire UI layout."""
         # ─── Top Bar ────────────────────────────────────────────────
-        top_bar = tk.Frame(self.root, bg=COLORS['bg_panel'], height=56)
+        top_bar = tk.Frame(self.root, bg=COLORS['bg_panel'], height=px(56))
         top_bar.pack(fill='x', side='top')
         top_bar.pack_propagate(False)
 
@@ -910,7 +1035,7 @@ class NetSentinelGUI:
         style.configure('Dark.TNotebook.Tab',
                         background=COLORS['bg_panel'],
                         foreground=COLORS['text_dim'],
-                        padding=[16, 8],
+                        padding=[px(12), px(6)],
                         font=('Segoe UI', 9))
         style.map('Dark.TNotebook.Tab',
                   background=[('selected', COLORS['bg_card'])],
@@ -921,67 +1046,67 @@ class NetSentinelGUI:
 
         # Tab 1: Dashboard
         self._tab_dashboard = StyledFrame(self.notebook)
-        self.notebook.add(self._tab_dashboard, text='  📊  Dashboard  ')
+        self.notebook.add(self._tab_dashboard, text='📊  Dashboard')
         self._build_dashboard(self._tab_dashboard)
 
         # Tab 2: Alerts
         self._tab_alerts = StyledFrame(self.notebook)
-        self.notebook.add(self._tab_alerts, text='  🔔  Alerts  ')
+        self.notebook.add(self._tab_alerts, text='🔔  Alerts')
         self._build_alerts_tab(self._tab_alerts)
 
         # Tab 2b: Exposures (standing conditions, one per device and issue)
         self._tab_exposures = StyledFrame(self.notebook)
-        self.notebook.add(self._tab_exposures, text='  🛡  Exposures  ')
+        self.notebook.add(self._tab_exposures, text='🛡  Exposures')
         self._build_exposures_tab(self._tab_exposures)
 
         # Tab 3: Packet Log
         self._tab_packets = StyledFrame(self.notebook)
-        self.notebook.add(self._tab_packets, text='  📦  Packet Log  ')
+        self.notebook.add(self._tab_packets, text='📦  Packet Log')
         self._build_packet_log(self._tab_packets)
 
         # Tab 4: Flows
         self._tab_flows = StyledFrame(self.notebook)
-        self.notebook.add(self._tab_flows, text='  🔀  Active Flows  ')
+        self.notebook.add(self._tab_flows, text='🔀  Active Flows')
         self._build_flows_tab(self._tab_flows)
 
         # Tab 5: ML Engine
         self._tab_ml = StyledFrame(self.notebook)
-        self.notebook.add(self._tab_ml, text='  🧠  ML Engine  ')
+        self.notebook.add(self._tab_ml, text='🧠  ML Engine')
         self._build_ml_tab(self._tab_ml)
 
         # Tab 6: PCAP Analyzer
         self._tab_pcap = StyledFrame(self.notebook)
-        self.notebook.add(self._tab_pcap, text='  📁  File Analyzer  ')
+        self.notebook.add(self._tab_pcap, text='📁  File Analyzer')
         self._build_pcap_tab(self._tab_pcap)
 
         # Tab 7: Forensics Vault
         self._tab_forensics = StyledFrame(self.notebook)
-        self.notebook.add(self._tab_forensics, text='  🔐  Forensics Vault  ')
+        self.notebook.add(self._tab_forensics, text='🔐  Forensics Vault')
         self._build_forensics_tab(self._tab_forensics)
 
         # Tab 8: Discovered Devices
         self._tab_devices = StyledFrame(self.notebook)
-        self.notebook.add(self._tab_devices, text='  📡  Devices  ')
+        self.notebook.add(self._tab_devices, text='📡  Devices')
         self._build_devices_tab(self._tab_devices)
 
         # Tab 9: Incidents (correlated alerts)
         self._tab_incidents = StyledFrame(self.notebook)
-        self.notebook.add(self._tab_incidents, text='  🎯  Incidents  ')
+        self.notebook.add(self._tab_incidents, text='🎯  Incidents')
         self._build_incidents_tab(self._tab_incidents)
 
         # Tab 10: PCAP Capture
         self._tab_capture = StyledFrame(self.notebook)
-        self.notebook.add(self._tab_capture, text='  💾  Capture  ')
+        self.notebook.add(self._tab_capture, text='💾  Capture')
         self._build_capture_tab(self._tab_capture)
 
         # Tab 11: Settings
         self._tab_settings = StyledFrame(self.notebook)
-        self.notebook.add(self._tab_settings, text='  ⚙  Settings  ')
+        self.notebook.add(self._tab_settings, text='⚙  Settings')
         self._build_settings_tab(self._tab_settings)
         self.notebook.bind('<<NotebookTabChanged>>', lambda e: self._on_tab_changed())
 
         # ─── Bottom Status Bar ─────────────────────────────────────
-        status_bar = tk.Frame(self.root, bg=COLORS['bg_panel'], height=28)
+        status_bar = tk.Frame(self.root, bg=COLORS['bg_panel'], height=px(28))
         status_bar.pack(fill='x', side='bottom')
         status_bar.pack_propagate(False)
 
@@ -1033,14 +1158,14 @@ class NetSentinelGUI:
         traffic_card = Card(charts_frame, title="TRAFFIC RATE (packets/sec)")
         traffic_card.pack(side='left', fill='both', expand=True, padx=(0, 4))
 
-        self._chart_traffic = MiniChart(traffic_card, width=500, height=120, max_points=60)
+        self._chart_traffic = MiniChart(traffic_card, width=px(500), height=px(120), max_points=60)
         self._chart_traffic.pack(fill='x', expand=True)
 
         # Bandwidth chart
         bw_card = Card(charts_frame, title="BANDWIDTH (KB/s)")
         bw_card.pack(side='left', fill='both', expand=True, padx=(4, 0))
 
-        self._chart_bandwidth = MiniChart(bw_card, width=500, height=120, max_points=60)
+        self._chart_bandwidth = MiniChart(bw_card, width=px(500), height=px(120), max_points=60)
         self._chart_bandwidth.pack(fill='x', expand=True)
 
         # Bottom row: protocol breakdown + recent alerts
@@ -1086,7 +1211,7 @@ class NetSentinelGUI:
                              ).grid(row=i, column=0, sticky='nw', padx=(4, 12), pady=1)
                     tk.Label(self._network_rows, text=value, font=('Consolas', 9),
                              fg=COLORS['text'], bg=COLORS['bg_card'], anchor='w',
-                             justify='left', wraplength=300
+                             justify='left', wraplength=px(300)
                              ).grid(row=i, column=1, sticky='w', pady=1)
         except Exception as e:
             logger.debug("Network panel refresh failed: %s", e)
@@ -1197,18 +1322,9 @@ class NetSentinelGUI:
 
         for col, (heading, width) in headers.items():
             self._flows_tree.heading(col, text=heading)
-            self._flows_tree.column(col, width=width, anchor='center')
+            self._flows_tree.column(col, width=px(width), anchor='center')
 
-        style = ttk.Style()
-        style.configure('Treeview',
-                       background=COLORS['bg_card'],
-                       foreground=COLORS['text'],
-                       fieldbackground=COLORS['bg_card'],
-                       font=('Consolas', 9))
-        style.configure('Treeview.Heading',
-                       background=COLORS['bg_panel'],
-                       foreground=COLORS['text_dim'],
-                       font=('Segoe UI', 9, 'bold'))
+        style_tables(self.root)
 
         scrollbar = ttk.Scrollbar(parent, orient='vertical',
                                   command=self._flows_tree.yview)
@@ -1289,7 +1405,7 @@ class NetSentinelGUI:
                  f"Files older than {self.app.config.get('ml', 'feature_history_days', default=90)} "
                  "days are automatically pruned.",
             font=('Segoe UI', 8), fg=COLORS['text_dim'], bg=COLORS['bg_card'],
-            justify='left', anchor='w', wraplength=600
+            justify='left', anchor='w', wraplength=px(600)
         )
         desc_lbl.pack(fill='x', pady=(6, 2))
 
@@ -2041,7 +2157,7 @@ class NetSentinelGUI:
                                   ('kind', 'Kind', 110), ('connection', 'Client → server', 230),
                                   ('value', 'Value (masked)', 220)):
             tree.heading(col, text=label)
-            tree.column(col, width=width, minwidth=60, anchor='w')
+            tree.column(col, width=px(width), minwidth=px(60), anchor='w')
         tree_sb = ttk.Scrollbar(table, orient='vertical', command=tree.yview)
         tree.configure(yscrollcommand=tree_sb.set)
         tree.pack(side='left', fill='both', expand=True)
@@ -2251,7 +2367,7 @@ class NetSentinelGUI:
             # Show in a popup
             popup = tk.Toplevel(self.root)
             popup.title("Credential Value")
-            popup.geometry("500x200")
+            _place(popup, 500, 200, self.root)
             popup.configure(bg=COLORS['bg_dark'])
             popup.attributes('-topmost', True)
 
@@ -2468,7 +2584,7 @@ class NetSentinelGUI:
             "Free from auth.abuse.ch. Turns on URLhaus, ThreatFox and MalwareBazaar's "
             "hash list. It is sent only to abuse.ch, with each download."),
             font=('Segoe UI', 8), fg=COLORS['text_dim'], bg=COLORS['bg_card'],
-            anchor='w', justify='left', wraplength=560).pack(fill='x')
+            anchor='w', justify='left', wraplength=px(560)).pack(fill='x')
         self._add_setting_secret(
             intel_card, 'verification.virustotal_api_key', 'VirusTotal API key')
         tk.Label(intel_card, text=(
@@ -2476,7 +2592,7 @@ class NetSentinelGUI:
             "on this PC then gets VirusTotal's verdict on it: only the program's SHA-256 "
             "is sent, never the file, at most 4 a minute."),
             font=('Segoe UI', 8), fg=COLORS['text_dim'], bg=COLORS['bg_card'],
-            anchor='w', justify='left', wraplength=560).pack(fill='x')
+            anchor='w', justify='left', wraplength=px(560)).pack(fill='x')
         self._add_setting_toggle(
             intel_card, 'verification.reverse_dns',
             "Look up the names behind alerts' addresses (asks DNS, which for an "
@@ -2503,7 +2619,7 @@ class NetSentinelGUI:
             "only reads the client list with it, never changes anything, and sends it "
             "only to this console."),
             font=('Segoe UI', 8), fg=COLORS['text_dim'], bg=COLORS['bg_card'],
-            anchor='w', justify='left', wraplength=560).pack(fill='x')
+            anchor='w', justify='left', wraplength=px(560)).pack(fill='x')
 
         syslog_card = Card(scroll_frame, title="UNIFI TRAFFIC LOG OVER SYSLOG (applies at next start)")
         syslog_card.pack(fill='x', padx=8, pady=(0, 8))
@@ -2522,7 +2638,7 @@ class NetSentinelGUI:
             "the gateway in on that UDP port. Only the gateway's address is accepted, and "
             "nothing is ever sent back."),
             font=('Segoe UI', 8), fg=COLORS['text_dim'], bg=COLORS['bg_card'],
-            anchor='w', justify='left', wraplength=560).pack(fill='x')
+            anchor='w', justify='left', wraplength=px(560)).pack(fill='x')
 
         geo_card = Card(scroll_frame, title="GEOIP (applies at next start)")
         geo_card.pack(fill='x', padx=8, pady=(0, 8))
@@ -2546,7 +2662,7 @@ class NetSentinelGUI:
             "from any other computer, are still alerts. Off: BACnet is left out of the "
             "capture altogether."),
             font=('Segoe UI', 8), fg=COLORS['text_dim'], bg=COLORS['bg_card'],
-            anchor='w', justify='left', wraplength=560).pack(fill='x')
+            anchor='w', justify='left', wraplength=px(560)).pack(fill='x')
 
         audit_card = Card(scroll_frame, title="NETWORK AUDIT")
         audit_card.pack(fill='x', padx=8, pady=(0, 8))
@@ -2620,7 +2736,7 @@ class NetSentinelGUI:
         from src import data_sources
         win = tk.Toplevel(self.root)
         win.title("Threat data")
-        win.geometry("820x460")
+        _place(win, 820, 460, self.root)
         win.configure(bg=COLORS['bg_dark'])
         tree = ttk.Treeview(win, columns=('source', 'state', 'updated', 'entries', 'note'),
                             show='headings')
@@ -2628,7 +2744,7 @@ class NetSentinelGUI:
                                   ('updated', 'Updated', 120), ('entries', 'Entries', 80),
                                   ('note', 'Note', 300)):
             tree.heading(col, text=title)
-            tree.column(col, width=width, anchor='w')
+            tree.column(col, width=px(width), anchor='w')
         tree.pack(fill='both', expand=True, padx=8, pady=8)
         for row in data_sources.collect(self.app):
             tree.insert('', 'end', values=(
@@ -2697,7 +2813,7 @@ class NetSentinelGUI:
     def _show_about(self):
         about = tk.Toplevel(self.root)
         about.title("About NetSentinel")
-        about.geometry("600x720")
+        _place(about, 600, 720, self.root)
         about.configure(bg='#0a0e1a')
         about.resizable(False, False)
         about.attributes('-topmost', True)
@@ -2713,48 +2829,53 @@ class NetSentinelGUI:
         except Exception:
             pass
 
-        canvas = tk.Canvas(about, bg='#0a0e1a', highlightthickness=0)
-        canvas.pack(fill='both', expand=True)
-
-        w = 600
+        # Packed, not placed at fixed pixels: in a window scaled for the
+        # display, or cut to fit a short screen, Close stays on it.
+        w = px(600)
+        canvas = tk.Canvas(about, bg='#0a0e1a', highlightthickness=0, height=px(200))
+        canvas.pack(fill='x')
+        close = tk.Button(about, text="Close", font=('Segoe UI', 10),
+                          bg='#1a2535', fg='#88aacc', relief='flat',
+                          padx=20, pady=6, cursor='hand2', command=about.destroy)
+        close.pack(side='bottom', pady=px(14))
 
         # Shield icon (drawn on canvas)
-        cx, cy = w // 2, 65
-        sz = 40
+        cx, cy = w // 2, px(65)
+        sz = px(40)
         shield = [
             (cx, cy - sz), (cx + sz*0.8, cy - sz*0.55),
             (cx + sz*0.7, cy + sz*0.35), (cx, cy + sz*0.85),
             (cx - sz*0.7, cy + sz*0.35), (cx - sz*0.8, cy - sz*0.55),
         ]
         canvas.create_polygon(shield, fill='#0c1220', outline='#00b4ff', width=2)
-        for r in [10, 16, 22]:
-            canvas.create_arc(cx-r, cy-r+4, cx+r, cy+r+4,
+        for r in [px(10), px(16), px(22)]:
+            canvas.create_arc(cx-r, cy-r+px(4), cx+r, cy+r+px(4),
                              start=200, extent=140, style='arc',
                              outline='#0088cc', width=1)
-        canvas.create_oval(cx-4, cy, cx+4, cy+8, fill='#00e5ff', outline='white', width=1)
-        for nx, ny in [(cx-14, cy-12), (cx+14, cy-10), (cx-10, cy+14),
-                       (cx+10, cy+14), (cx, cy-18)]:
-            canvas.create_line(cx, cy+4, nx, ny, fill='#005588', width=1)
-            canvas.create_oval(nx-2, ny-2, nx+2, ny+2, fill='#00ccff', outline='')
+        canvas.create_oval(cx-px(4), cy, cx+px(4), cy+px(8), fill='#00e5ff', outline='white',
+                           width=1)
+        for nx, ny in [(cx-px(14), cy-px(12)), (cx+px(14), cy-px(10)), (cx-px(10), cy+px(14)),
+                       (cx+px(10), cy+px(14)), (cx, cy-px(18))]:
+            canvas.create_line(cx, cy+px(4), nx, ny, fill='#005588', width=1)
+            canvas.create_oval(nx-px(2), ny-px(2), nx+px(2), ny+px(2), fill='#00ccff', outline='')
 
         # Title
-        canvas.create_text(w//2, 125, text="NETSENTINEL",
+        canvas.create_text(w//2, px(125), text="NETSENTINEL",
                           font=('Consolas', 22, 'bold'), fill='#00ccff')
-        canvas.create_text(w//2, 150, text="Network Monitor & Intrusion Detection System",
+        canvas.create_text(w//2, px(150), text="Network Monitor & Intrusion Detection System",
                           font=('Segoe UI', 10), fill='#6688aa')
-        canvas.create_text(w//2, 172, text=f"Version {__version__}",
+        canvas.create_text(w//2, px(172), text=f"Version {__version__}",
                           font=('Consolas', 9), fill='#445566')
 
         # Separator
-        canvas.create_line(60, 195, w-60, 195, fill='#1a2535', width=1)
+        canvas.create_line(px(60), px(195), w-px(60), px(195), fill='#1a2535', width=1)
 
         # What it does - scrollable text area
-        y_start = 210
         info_text = tk.Text(about, bg='#0c1018', fg='#aabbcc',
                            font=('Segoe UI', 9), relief='flat',
                            wrap='word', padx=20, pady=12,
                            highlightthickness=1, highlightbackground='#1a2535')
-        info_text.place(x=30, y=y_start, width=w-60, height=420)
+        info_text.pack(fill='both', expand=True, padx=px(30), pady=(px(10), 0))
 
         info_text.tag_configure('h1', foreground='#00ccff',
                                 font=('Consolas', 11, 'bold'))
@@ -2768,7 +2889,7 @@ class NetSentinelGUI:
         t = info_text
         t.insert('end', 'WHAT IS NETSENTINEL?\n', 'h1')
         t.insert('end', '\n')
-        t.insert('end', 'NetSentinel is an AI-powered network security monitor that watches ')
+        t.insert('end', 'NetSentinel is a network security monitor that watches ')
         t.insert('end', 'every packet on your network in real-time. It combines signature-based ')
         t.insert('end', 'intrusion detection, machine learning anomaly detection, threat ')
         t.insert('end', 'intelligence feeds, and deep protocol forensics to catch threats that ')
@@ -2838,13 +2959,6 @@ class NetSentinelGUI:
         t.insert('end', ' — AI-assisted development\n')
 
         t.config(state='disabled')
-
-        # Close button
-        tk.Button(about, text="Close", font=('Segoe UI', 10),
-                 bg='#1a2535', fg='#88aacc', relief='flat',
-                 padx=20, pady=6, cursor='hand2',
-                 command=about.destroy
-        ).place(x=w//2 - 40, y=650, width=80)
 
     def _toggle_monitoring(self):
         # Off the Tk thread: starting runs the IOC scan and may wait for the last
@@ -2955,13 +3069,13 @@ class NetSentinelGUI:
         """Per rule: alerts, and how many were judged real or a false positive."""
         win = tk.Toplevel(self.root)
         win.title("Rule record")
-        win.geometry("760x420")
+        _place(win, 760, 420, self.root)
         win.configure(bg=COLORS['bg_dark'])
         tk.Label(win, text="Real and False positive (in an alert's window) acknowledge it and "
                            "record what it was. A rule with many false positives is where "
                            "detection needs work.",
                  font=('Segoe UI', 9), fg=COLORS['text_dim'], bg=COLORS['bg_dark'],
-                 wraplength=720, justify='left', anchor='w').pack(fill='x', padx=12, pady=8)
+                 wraplength=px(720), justify='left', anchor='w').pack(fill='x', padx=12, pady=8)
         cols = ('rule', 'alerts', 'real', 'fp', 'acked', 'open', 'rate')
         tree = ttk.Treeview(win, columns=cols, show='headings')
         for col, width, label in (('rule', 220, 'Rule'), ('alerts', 70, 'Alerts'),
@@ -2969,7 +3083,7 @@ class NetSentinelGUI:
                                   ('acked', 120, 'Only acknowledged'), ('open', 60, 'Open'),
                                   ('rate', 120, 'False positive rate')):
             tree.heading(col, text=label)
-            tree.column(col, width=width, minwidth=40, anchor='w' if col == 'rule' else 'e')
+            tree.column(col, width=px(width), minwidth=px(40), anchor='w' if col == 'rule' else 'e')
         tree.pack(fill='both', expand=True, padx=8, pady=(0, 8))
         for r in self.app.alert_manager.rule_record():
             rate = r['false_positive_rate']
@@ -3345,7 +3459,7 @@ class NetSentinelGUI:
             ('services', 180, 'Services'),
         ]:
             self._devices_tree.heading(col, text=label)
-            self._devices_tree.column(col, width=width, minwidth=60)
+            self._devices_tree.column(col, width=px(width), minwidth=px(60))
         self._devices_tree.pack(fill='both', expand=True, padx=8, pady=4)
 
         # Baseline whitelist status bar
@@ -3440,7 +3554,7 @@ class NetSentinelGUI:
                       "gets worse or comes back after you mark it fixed. Accept one you have "
                       "decided to live with.",
                  font=('Segoe UI', 8), fg=COLORS['text_dim'], bg=COLORS['bg_dark'],
-                 anchor='w', justify='left', wraplength=1100).pack(fill='x', padx=12, pady=(0, 4))
+                 anchor='w', justify='left', wraplength=px(1100)).pack(fill='x', padx=12, pady=(0, 4))
 
         cols = ('severity', 'title', 'device', 'count', 'last_seen', 'state')
         self._exposures_tree = ttk.Treeview(parent, columns=cols, show='headings', height=16)
@@ -3448,7 +3562,7 @@ class NetSentinelGUI:
                                   ('device', 220, 'Device'), ('count', 70, 'Seen'),
                                   ('last_seen', 130, 'Last seen'), ('state', 80, 'State')):
             self._exposures_tree.heading(col, text=label)
-            self._exposures_tree.column(col, width=width, minwidth=50)
+            self._exposures_tree.column(col, width=px(width), minwidth=px(50))
         for sev, colour in SEVERITY_COLORS.items():
             self._exposures_tree.tag_configure(sev, foreground=colour)
         self._exposures_tree.pack(fill='both', expand=True, padx=8, pady=4)
@@ -3456,7 +3570,7 @@ class NetSentinelGUI:
 
         self._exposures_detail = tk.Label(parent, text="", font=('Segoe UI', 9),
                                           fg=COLORS['text'], bg=COLORS['bg_dark'], anchor='w',
-                                          justify='left', wraplength=1100)
+                                          justify='left', wraplength=px(1100))
         self._exposures_detail.pack(fill='x', padx=12, pady=(0, 8))
         self._exposures_by_id = {}
         self.root.after(3000, self._exposures_refresh)
@@ -3652,7 +3766,7 @@ class NetSentinelGUI:
 
                     tk.Label(frame, text=inc_data.get('narrative', ''),
                             font=('Segoe UI', 9), fg=COLORS['text_dim'],
-                            bg=COLORS['bg_card'], anchor='w', wraplength=900,
+                            bg=COLORS['bg_card'], anchor='w', wraplength=px(900),
                             justify='left').pack(fill='x', pady=(2, 0))
 
         except Exception as e:
@@ -3709,7 +3823,7 @@ class NetSentinelGUI:
             ('modified', 180, 'Modified'),
         ]:
             self._captures_tree.heading(col, text=label)
-            self._captures_tree.column(col, width=width)
+            self._captures_tree.column(col, width=px(width))
         self._captures_tree.pack(fill='both', expand=True)
 
         self.root.after(3000, self._capture_refresh)
@@ -3911,7 +4025,7 @@ class NetSentinelGUI:
             return
         win = tk.Toplevel(self.root)
         win.title(f"NetSentinel {info.version}")
-        win.geometry("640x520")
+        _place(win, 640, 520, self.root)
         win.configure(bg=COLORS['bg_dark'])
         tk.Label(win, text=f"NetSentinel {info.version} is available. This is {__version__}.",
                  font=('Segoe UI', 11, 'bold'), fg=COLORS['text'], bg=COLORS['bg_dark'],
@@ -3929,12 +4043,16 @@ class NetSentinelGUI:
         else:
             why = ("Install downloads the exe, checks its signature and checksum, and "
                    "restarts into it. Monitoring resumes if it is running.")
+        # The note and the buttons are packed ahead of the release notes, which
+        # expand: after them, long notes left the buttons no room, and at 150%
+        # Install never showed until the dialog was made larger.
         status = tk.Label(win, text=why, font=('Segoe UI', 9), fg=COLORS['text_dim'],
-                          bg=COLORS['bg_dark'], anchor='w', justify='left', wraplength=600)
-        status.pack(fill='x', padx=12, pady=6)
+                          bg=COLORS['bg_dark'], anchor='w', justify='left', wraplength=px(600))
+        status.pack(side='bottom', fill='x', padx=12, pady=6, before=notes)
+        status.bind('<Configure>', lambda e: status.config(wraplength=max(px(200), e.width)))
 
         buttons = tk.Frame(win, bg=COLORS['bg_dark'])
-        buttons.pack(fill='x', padx=12, pady=(0, 12))
+        buttons.pack(side='bottom', fill='x', padx=12, pady=(0, 12), before=status)
         install = tk.Button(buttons, text="Install and restart", font=('Segoe UI', 9, 'bold'),
                             bg=COLORS['accent'], fg=COLORS['bg_dark'], relief='flat',
                             padx=12, cursor='hand2')
