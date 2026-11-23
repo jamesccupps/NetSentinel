@@ -484,7 +484,9 @@ def _webhook_cut(host, segments):
     """Index of the first path segment of a webhook URL that is its secret."""
     if host == 'hooks.slack.com':
         return 2
-    if host.endswith('discord.com') or host.endswith('discordapp.com'):
+    # The host itself or a real subdomain of it: a bare endswith('discord.com')
+    # also took look-alikes such as evildiscord.com.
+    if host in ('discord.com', 'discordapp.com') or host.endswith(('.discord.com', '.discordapp.com')):
         if 'webhooks' in segments:
             return segments.index('webhooks') + 2
     if host.endswith('.webhook.office.com') or host in ('outlook.office.com', 'outlook.office365.com'):

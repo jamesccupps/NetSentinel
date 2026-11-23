@@ -91,6 +91,31 @@ class TestUrlsKeepNoSecrets(unittest.TestCase):
                                  'hooks.slack.com'])
         self.assertTrue({'slack_webhook', 'discord_webhook', 'telegram_bot_token'} <= set(kinds(r)))
 
+    def test_only_discord_and_its_subdomains_get_the_webhook_cut(self):
+        """
+        Code scanning #7 and #8: endswith('discord.com') also matched
+        evildiscord.com. The cut masks every segment from the token on, even
+        plain ones, so the look-alike's 'readme' was hidden as a secret.
+        """
+        path = '/api/webhooks/123456789012345678/readme'
+        segments = path.split('/')
+        for host in ('discord.com', 'discordapp.com', 'canary.discord.com', 'ptb.discordapp.com'):
+            with self.subTest(host=host):
+                self.assertEqual(file_scan._webhook_cut(host, segments), 4)
+                self.assertNotIn('readme', file_scan.mask_url(f'https://{host}{path}'))
+        for host in ('evildiscord.com', 'evildiscordapp.com', 'discord.com.example.net'):
+            with self.subTest(host=host):
+                self.assertIsNone(file_scan._webhook_cut(host, segments))
+                self.assertTrue(file_scan.mask_url(f'https://{host}{path}').endswith('/readme'))
+
+    def test_a_token_on_a_discord_look_alike_is_still_masked(self):
+        """Leaving the cut off a look-alike must not leave its token in the clear."""
+        secret = rand(68, URLSAFE, 'evil')
+        url = 'https://evildiscord.' + 'com/api/webhooks/123456789012345678/' + secret
+        self.assertNotIn(secret, file_scan.mask_url(url))
+        r = scan(url + '\n')
+        self.assertHidden(r, secret)
+
     def test_an_azure_sas_signature_is_masked(self):
         sig = rand(43, ALNUM + '%', 'sig') + '%3D'
         r = scan('https://acct.blob.core.windows.net/c/backup.bak?sv=2022-11-02&sr=b&sp=r'

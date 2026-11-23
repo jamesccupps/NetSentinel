@@ -14,6 +14,12 @@
   failing partway through the install. The exe is unchanged: it carries its
   own Python 3.12. netmon needs 3.11 too, so check a sensor's `python3
   --version` before updating it (Ubuntu 22.04's is 3.10).
+- **Discord webhook masking matches the real hosts only.** File scans treat a
+  Discord webhook URL's path from the token on as secret. The host check was a
+  bare "ends with discord.com", so look-alikes such as evildiscord.com got the
+  same treatment (code scanning alerts #7 and #8). It now takes discord.com,
+  discordapp.com and their subdomains only. Nothing leaked: the look-alike's
+  path was over-masked, and a token-shaped segment there is still hidden.
 - **The release check uploads to VirusTotal.** Its first run stopped because
   VirusTotal hands out http:// upload addresses; it now uses any virustotal.com
   address over HTTPS. 1.17.1: 1 of 67 engines flag it.
