@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import yaml  # noqa: E402
 
 from netmon.profile import SiteProfile  # noqa: E402
+from netmon.sources import unifi_api  # noqa: E402
 from netmon.sources.unifi_api import (UnifiApiError, UnifiClient,  # noqa: E402
                                       _clean_name, _guess_role, build_profile,
                                       certificate_fingerprint, fetch_inventory,
@@ -119,6 +120,7 @@ class _ServerCase(unittest.TestCase):
         state = {'requests': []}
         server = HTTPServer(('127.0.0.1', 0), _handler_for(state))
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(crt, key)
         server.socket = context.wrap_socket(server.socket, server_side=True)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -227,6 +229,26 @@ class TestCertificatePinning(_ServerCase):
 
 
 # ─── Read-only ───────────────────────────────────────────────────────────────
+
+class TestTheTlsFloor(unittest.TestCase):
+    """
+    The three contexts that leave the certificate to a pin (or to nobody) set
+    no protocol floor, and code scanning (#15) read that as accepting TLS 1.0.
+    They are one context now, and it says 1.2.
+    """
+
+    def test_the_unverified_context_starts_at_tls_1_2(self):
+        context = unifi_api._unverified_context()
+        self.assertGreaterEqual(context.minimum_version, ssl.TLSVersion.TLSv1_2)
+        self.assertEqual(context.verify_mode, ssl.CERT_NONE)
+        self.assertFalse(context.check_hostname)
+
+    def test_every_context_is_that_one_or_a_default_one(self):
+        with open(unifi_api.__file__, encoding='utf-8') as f:
+            source = f.read()
+        self.assertEqual(source.count('ssl.SSLContext('), 1)
+        self.assertEqual(source.count('context = _unverified_context()'), 3)
+
 
 class TestItIsReadOnly(_ServerCase):
 

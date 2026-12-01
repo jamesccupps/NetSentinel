@@ -102,6 +102,20 @@ _ROLE_HINTS = (
 
 # ─── Certificate pinning ─────────────────────────────────────────────────────
 
+def _unverified_context():
+    """
+    A client context that leaves the certificate to the caller: a pin, the
+    fingerprint being read, or --insecure. TLS 1.2 or newer, said outright:
+    Python starts there, but code scanning (#15) cannot tell, and a build whose
+    OpenSSL allowed less would take it.
+    """
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
 def certificate_fingerprint(host, port=443, timeout=10):
     """
     The SHA-256 of the certificate a host presents, for pinning.
@@ -110,9 +124,7 @@ def certificate_fingerprint(host, port=443, timeout=10):
     UI reports, then pass it to every sync. That is a stronger guarantee than a
     public CA would give for an internal service, and it costs one command.
     """
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE       # fetching it, not trusting it
+    context = _unverified_context()           # fetching it, not trusting it
     try:
         with socket.create_connection((host, port), timeout=timeout) as raw:
             with context.wrap_socket(raw, server_hostname=host) as tls:
@@ -179,9 +191,7 @@ class UnifiClient:
                 'TLS verification is off. Anything on the path between here and '
                 'the controller can read the API key and answer in its place. '
                 'Use --fingerprint instead; it takes one command.')
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            context.check_hostname = False
-            context.verify_mode = ssl.CERT_NONE
+            context = _unverified_context()
             return urllib.request.build_opener(
                 urllib.request.HTTPSHandler(context=context))
         return urllib.request.build_opener(
@@ -274,9 +284,7 @@ class UnifiClient:
 def _pinned_handler(fingerprint):
     """An HTTPS handler that checks the certificate against a pin."""
     pin = _normalise_fingerprint(fingerprint)
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
+    context = _unverified_context()
 
     class _Handler(urllib.request.HTTPSHandler):
         def __init__(self):

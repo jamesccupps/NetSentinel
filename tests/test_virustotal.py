@@ -16,6 +16,7 @@ import tempfile
 import time
 import unittest
 import urllib.error
+import urllib.parse
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -192,6 +193,13 @@ def release_check():
     return virustotal_check
 
 
+def is_virustotal(url):
+    """By its host: 'virustotal.com' in url also takes evilvirustotal.com, or a
+    GitHub URL that only mentions it (code scanning #9 and #10)."""
+    host = (urllib.parse.urlsplit(url).hostname or '').lower()
+    return host == 'virustotal.com' or host.endswith('.virustotal.com')
+
+
 class _Site:
     """GitHub and VirusTotal, as the release check sees them."""
 
@@ -209,7 +217,7 @@ class _Site:
             return 200, f'{EXE_SHA}  NetSentinel.exe\n'.encode()
         if url.endswith('/NetSentinel.exe'):
             return 200, self.exe
-        if 'virustotal.com' in url and not self.key_ok:
+        if is_virustotal(url) and not self.key_ok:
             return 401, b'{}'
         if url.endswith('/files/' + EXE_SHA):
             if self.vt_file is None:
@@ -252,10 +260,10 @@ class TestReleaseCheck(unittest.TestCase):
         self.assertIn('uploaded and scanned now', text)
         self.assertIn('::warning title=VirusTotal::2 of 64 engines flag NetSentinel.exe v1.17.0', text)
         self.assertIn(EXE, site.uploaded)
-        vt_calls = [c for c in site.calls if 'virustotal.com' in c[1]]
+        vt_calls = [c for c in site.calls if is_virustotal(c[1])]
         self.assertTrue(all(c[2].get('x-apikey') == FAKE_KEY for c in vt_calls))
         self.assertFalse([c for c in site.calls if FAKE_KEY in c[1]])
-        self.assertFalse([c for c in site.calls if 'virustotal.com' not in c[1]
+        self.assertFalse([c for c in site.calls if not is_virustotal(c[1])
                           and 'x-apikey' in c[2]], 'the key went to GitHub')
 
     def test_text_from_virustotal_cannot_start_a_workflow_command(self):

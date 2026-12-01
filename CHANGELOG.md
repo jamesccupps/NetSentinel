@@ -26,6 +26,14 @@
   grow with their text. The update, About and alert windows keep their buttons
   in view at any size. Moving the window to a monitor with other scaling
   still needs a restart, since Tk fixes its fonts when they are made.
+- **Code scanning.** netmon's UniFi client asks for TLS 1.2 or newer outright
+  where it leaves the certificate to a pin (Python already started there),
+  the VirusTotal tests check a URL's host rather than its text, and the
+  integration check no longer prints a credential's value. The other open
+  alerts were dismissed with their reasons: the network audit accepts old TLS
+  on purpose so it can report it, QUIC's header protection is AES-ECB by its
+  standard, the scanner prints only masked values, a test writes the secrets
+  it made up, and the syslog receiver binds only the address set for it.
 - **Discord webhook masking matches the real hosts only.** File scans treat a
   Discord webhook URL's path from the token on as secret. The host check was a
   bare "ends with discord.com", so look-alikes such as evildiscord.com got the

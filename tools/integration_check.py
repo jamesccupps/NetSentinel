@@ -374,7 +374,9 @@ def test_eset_digest_auth():
     for c in digest_creds:
         print(f"      Protocol: {c['protocol']}")
         print(f"      Risk: {c['risk']}")
-        print(f"      Value: {c['value'][:80]}")
+        # Not the value: masked, and from a made-up packet, but a credential's
+        # value printed is what code scanning (#5) is for, and the check needs
+        # only its risk and label.
         assert c['risk'] == 'LOW', f"ESET Digest Auth should be LOW risk, got {c['risk']}"
         assert 'Update Service' in c['protocol'], "Should be labeled as Update Service"
 
