@@ -312,11 +312,22 @@ def network_rows(env, adapter=None):
     rows = [('This PC', primary or 'No address found')]
     if subnet:
         rows.append(('Subnet', subnet))
-    for label, key in (('Gateway', 'gateways'), ('DHCP server', 'dhcp_servers'),
-                       ('DNS servers', 'dns_servers')):
+    for label, key in (('Gateway', 'gateways'), ('DHCP server', 'dhcp_servers')):
         values = [str(v) for v in env.get(key) or () if v]
         if values:
             rows.append((label, ', '.join(values)))
+    # The DNS servers this PC uses, and apart from them the public ones
+    # NetSentinel recognises. One "DNS servers" row of both read as eight
+    # servers in use, and it was cut to eight from a set, so on a PC using only
+    # its router the router's address was the one left out (2026-12-01).
+    in_use = [str(v) for v in env.get('configured_dns_servers') or () if v]
+    rows.append(('DNS in use', ', '.join(in_use) or 'None found'))
+    # A provider per line; a narrow panel may wrap the name under the addresses,
+    # but never splits a pair (no-break space).
+    known = [', '.join(addresses) + ' (' + name + ')'
+             for name, addresses in env.get('public_dns') or () if addresses]
+    if known:
+        rows.append(('Known public DNS', '\n'.join(known)))
     name, description = adapter.get('name') or '', adapter.get('description') or ''
     if name:
         rows.append(('Adapter', f"{name} ({description})" if description and description != name

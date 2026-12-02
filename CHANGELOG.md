@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **"This network" shows the DNS server in use apart from the public ones.**
+  Its "DNS servers" row listed the eight public DNS servers NetSentinel
+  recognises (Google, Cloudflare, Quad9, OpenDNS) as if this PC used them all,
+  and it was cut to eight from an unordered set, so on a PC using only its
+  router, the router was the one left out. The panel now has "DNS in use"
+  (the servers Windows is set to use) and, below it, "Known public DNS", a
+  provider per line. Detection is unchanged: the same servers are recognised.
 - **Minimum versions past known advisories.** An install from source accepted
   versions with published security advisories: cryptography from 41 (now
   50.0), py7zr from 1.0 (now 1.1.3), scikit-learn from 1.3 (now 1.5) and

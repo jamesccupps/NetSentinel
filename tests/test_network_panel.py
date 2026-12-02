@@ -28,7 +28,9 @@ ENV = {
     'local_subnet': '192.168.10.0/24',
     'gateways': ['192.168.10.1'],
     'dhcp_servers': ['192.168.10.1'],
-    'dns_servers': ['192.168.10.1', '9.9.9.9'],
+    'dns_servers': ['192.168.10.1', '9.9.9.9', '149.112.112.112'],
+    'configured_dns_servers': ['192.168.10.1'],
+    'public_dns': [['Quad9', ['9.9.9.9', '149.112.112.112']]],
 }
 ADAPTER = {'name': 'Ethernet', 'description': 'Example Gigabit Controller', 'ip': PC}
 
@@ -46,7 +48,8 @@ class TestTheRows(unittest.TestCase):
             ('Subnet', '192.168.10.0/24'),
             ('Gateway', '192.168.10.1'),
             ('DHCP server', '192.168.10.1'),
-            ('DNS servers', '192.168.10.1, 9.9.9.9'),
+            ('DNS in use', '192.168.10.1'),
+            ('Known public DNS', '9.9.9.9, 149.112.112.112 (Quad9)'),
             ('Adapter', 'Ethernet (Example Gigabit Controller)'),
             ('Other addresses', '172.20.48.1, 2001:db8::32'),
         ])
@@ -91,6 +94,68 @@ class TestTheRows(unittest.TestCase):
         from src.presentation import network_rows
         self.assertEqual(network_rows({'detected': False}), [('This PC', 'Not detected yet')])
         self.assertEqual(network_rows(None), [('This PC', 'Not detected yet')])
+
+
+class TestTheDnsRows(unittest.TestCase):
+    """One "DNS servers" row held the PC's own DNS server and the eight public
+    ones NetSentinel recognises, cut to eight from a set: on a PC using only its
+    router, it showed the eight public servers and left the router out
+    (2026-12-01)."""
+
+    def summary(self, configured):
+        from unittest import mock
+        from src import net_detect
+        with mock.patch.object(net_detect, 'detect_default_gateway', lambda: ['192.168.10.1']), \
+                mock.patch.object(net_detect, 'detect_configured_dns_servers',
+                                  lambda: list(configured)), \
+                mock.patch.object(net_detect, 'detect_local_ips', lambda: [PC]), \
+                mock.patch.object(net_detect, 'detect_dhcp_server', lambda: ['192.168.10.1']), \
+                mock.patch.object(net_detect, 'get_local_subnet', lambda: '192.168.10.0/24'):
+            env = net_detect.NetworkEnvironment()
+            env.detect()
+        return env.get_summary()
+
+    def rows(self, configured):
+        from src.presentation import network_rows
+        return dict(network_rows(self.summary(configured), ADAPTER))
+
+    def test_the_server_in_use_is_shown_apart_from_the_public_ones(self):
+        from src.net_detect import WELL_KNOWN_DNS
+        rows = self.rows(['192.168.10.1'])
+        self.assertEqual(rows['DNS in use'], '192.168.10.1')
+        known = rows['Known public DNS']
+        self.assertNotIn('192.168.10.1', known)
+        for address in WELL_KNOWN_DNS:
+            self.assertIn(address, known)
+
+    def test_a_provider_per_line_its_pair_never_split(self):
+        """A narrow panel wrapped "9.9.9.9," and "149.112.112.112" onto two
+        lines; only the name may wrap now."""
+        self.assertEqual(self.rows(['192.168.10.1'])['Known public DNS'].splitlines(), [
+            '8.8.8.8, 8.8.4.4 (Google)',
+            '1.1.1.1, 1.0.0.1 (Cloudflare)',
+            '9.9.9.9, 149.112.112.112 (Quad9)',
+            '208.67.222.222, 208.67.220.220 (OpenDNS)',
+        ])
+
+    def test_a_pc_set_to_a_public_server_shows_it_in_use(self):
+        self.assertEqual(self.rows(['1.1.1.1', '192.168.10.1'])['DNS in use'],
+                         '1.1.1.1, 192.168.10.1')
+
+    def test_none_found_says_so(self):
+        self.assertEqual(self.rows([])['DNS in use'], 'None found')
+
+    def test_detection_still_recognises_every_one(self):
+        """The whitelist and the summary's full list are unchanged, in use first."""
+        from src.net_detect import WELL_KNOWN_DNS
+        summary = self.summary(['192.168.10.1'])
+        self.assertEqual(summary['dns_servers'], ['192.168.10.1'] + list(WELL_KNOWN_DNS))
+
+    def test_the_page_keeps_the_lines(self):
+        css = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'src',
+                           'webui', 'style.css')
+        with open(css, encoding='utf-8') as f:
+            self.assertIn('#network dd { white-space: pre-line; }', f.read())
 
 
 class TestTheAdapter(unittest.TestCase):

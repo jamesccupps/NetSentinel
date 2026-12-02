@@ -195,17 +195,23 @@ def detect_default_gateway():
 # Public resolvers, recorded so their addresses are recognised as DNS servers.
 # Not the same as configured ones: a host that is set to use the router but sends
 # queries to 8.8.8.8 is bypassing local DNS, which is worth seeing.
-WELL_KNOWN_DNS = (
-    '8.8.8.8', '8.8.4.4',           # Google
-    '1.1.1.1', '1.0.0.1',           # Cloudflare
-    '9.9.9.9', '149.112.112.112',   # Quad9
-    '208.67.222.222', '208.67.220.220',  # OpenDNS
+PUBLIC_DNS = (
+    ('Google', ('8.8.8.8', '8.8.4.4')),
+    ('Cloudflare', ('1.1.1.1', '1.0.0.1')),
+    ('Quad9', ('9.9.9.9', '149.112.112.112')),
+    ('OpenDNS', ('208.67.222.222', '208.67.220.220')),
 )
+WELL_KNOWN_DNS = tuple(address for _, addresses in PUBLIC_DNS for address in addresses)
+
+
+def _with_public_dns(configured):
+    """The configured servers first, then the public ones, each once and in order."""
+    return list(dict.fromkeys(list(configured) + list(WELL_KNOWN_DNS)))
 
 
 def detect_dns_servers():
     """Detect configured DNS servers, plus the well-known public resolvers."""
-    return list(set(detect_configured_dns_servers()) | set(WELL_KNOWN_DNS))
+    return _with_public_dns(detect_configured_dns_servers())
 
 
 def detect_configured_dns_servers():
@@ -580,7 +586,7 @@ class NetworkEnvironment:
         # the packet threads read these (refresh_if_changed).
         gateways = detect_default_gateway()
         configured = detect_configured_dns_servers()
-        dns_servers = list(set(configured) | set(WELL_KNOWN_DNS))
+        dns_servers = _with_public_dns(configured)
         local_ips = detect_local_ips()
         dhcp_servers = detect_dhcp_server()
         subnet = get_local_subnet()
@@ -752,7 +758,11 @@ class NetworkEnvironment:
         """Return a summary dict for display in GUI."""
         return {
             'gateways': self.gateways,
-            'dns_servers': self.dns_servers[:8],
+            'dns_servers': list(self.dns_servers),
+            # Apart, for "This network": the servers this PC uses, and the public
+            # ones it only recognises (presentation.network_rows).
+            'configured_dns_servers': list(self.configured_dns_servers),
+            'public_dns': [[name, list(addresses)] for name, addresses in PUBLIC_DNS],
             'local_ips': [ip for ip in self.local_ips
                           if not ip.startswith('127.') and ip != '::1'][:5],
             'dhcp_servers': self.dhcp_servers,
