@@ -280,6 +280,9 @@ class IOCScanner:
         self.alert_callback = alert_callback
         # Optional: lets the DoH check leave this machine's own resolvers alone.
         self.net_env = net_env
+        # Network sensor mode (src/sensor.py: SensorContext), set by the app: a
+        # resolver's lookups for its clients are not its own DGA.
+        self.sensor = None
         self.enabled = True
         self._holds = {}                 # {key: until}
 
@@ -419,7 +422,9 @@ class IOCScanner:
 
         # ─── DGA Detection (high-entropy domains) ────────────
         # Queries only: a response repeats the name, which counted it twice.
-        if pkt_info.dns_query and getattr(pkt_info, 'dns_rcode', -1) < 0:
+        sensor = getattr(self, 'sensor', None)
+        if pkt_info.dns_query and getattr(pkt_info, 'dns_rcode', -1) < 0 and not (
+                sensor is not None and sensor.is_dns_forwarder(pkt_info.src_ip)):
             domain = pkt_info.dns_query.lower()
 
             # Skip whitelisted domains (known-good high-entropy patterns)

@@ -13,9 +13,12 @@ hosts on an attacker list. MACs are from the documentation range.
 """
 
 import os
+import shutil
 import struct
 import sys
+import tempfile
 import unittest
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(1, os.path.dirname(os.path.abspath(__file__)))  # tests/, for _test_support
@@ -74,6 +77,64 @@ def udp(src, sport, dst, dport, data=32, ts=T0, **kw):
                payload_size=data, length=42 + data, **kw)
 
 
+def arp(ip, mac, target, ts=T0):
+    return pkt(ts=ts, protocol='ARP', src_ip=ip, dst_ip=target, arp_op=1, arp_hwsrc=mac,
+               src_mac=mac)
+
+
+def env(gateways=(ROUTER_A,)):
+    return SimpleNamespace(
+        gateways=list(gateways), dhcp_servers=list(gateways), local_ips=['10.1.0.11'],
+        local_subnet='10.1.0.0/24', is_known_cloud_domain=lambda d: False,
+        is_cloud_hosting_domain=lambda d: False, is_gateway=lambda ip: ip in gateways,
+        is_configured_resolver=lambda ip: False, should_skip_ids=lambda *a, **k: False)
+
+
+class Intel:
+    """Threat feeds that list ATTACKER and SCANNER as attacking hosts."""
+
+    def check_ip(self, ip):
+        if ip in (ATTACKER, SCANNER):
+            return {'feed': 'cins_army', 'category': 'Active Attacker',
+                    'description': 'test listing', 'attacker_feed': True}
+        return None
+
+    def check_domain(self, domain):
+        return None
+
+
+class Sensor:
+    """An IDS engine and a connection tracker, as the capture and worker run them."""
+
+    def __init__(self, case, mode='network', threat_intel=None, **sensor):
+        self.tmp = tempfile.mkdtemp(prefix='ns_sensor_')
+        case.addCleanup(shutil.rmtree, self.tmp, True)
+        from src.ids_engine import IDSEngine
+        from src.lan_threats import LanThreatMonitor
+        cfg = SensorConfig(**sensor) if mode == 'network' else reset_config()
+        self.alerts = []
+        self.ids = IDSEngine(cfg, alert_callback=self.alerts.append, net_env=env(),
+                             threat_intel=threat_intel)
+        self.ids.lan = LanThreatMonitor(cfg, net_env=self.ids.net_env, sensor=self.ids.sensor,
+                                        state_path=os.path.join(self.tmp, 'lan_state.json'))
+        self.ids.lan.state['created'] = 0                  # the baseline is long over
+        self.tracker = (ConnectionTracker(1000, servers=self.ids.sensor.published)
+                        if self.ids.sensor is not None else None)
+
+    def feed(self, *packets):
+        for p in packets:
+            if self.tracker is not None and p.protocol in ('TCP', 'UDP'):
+                p.server_port = self.tracker.observe(p)
+            self.ids.inspect_packet(p)
+        return self.alerts
+
+    def rules(self):
+        return [a.rule_id for a in self.alerts]
+
+    def raised(self, rule):
+        return [a for a in self.alerts if a.rule_id == rule]
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 #  The setting
 # ═══════════════════════════════════════════════════════════════════════════
@@ -87,6 +148,23 @@ class TestSetting(unittest.TestCase):
                 cfg = SensorConfig(mode=value)
                 expected = 'network' if str(value).strip().lower() == 'network' else 'host'
                 self.assertEqual(sensor_mode(cfg), expected)
+
+    def test_host_mode_builds_none_of_it(self):
+        from src.capture import CaptureEngine
+        from src.ids_engine import IDSEngine
+        self.assertIsNone(CaptureEngine(reset_config())._connections)
+        ids = IDSEngine(reset_config())
+        self.assertIsNone(ids.sensor)
+        self.assertIsNone(ids.lan.sensor)
+        self.assertNotIn('sensor', ids.get_stats())
+
+    def test_network_mode_builds_both(self):
+        from src.capture import CaptureEngine
+        from src.ids_engine import IDSEngine
+        self.assertIsNotNone(CaptureEngine(SensorConfig())._connections)
+        ids = IDSEngine(SensorConfig(router_macs=[ROUTER_MAC.upper().replace(':', '-')]))
+        self.assertIs(ids.lan.sensor, ids.sensor)
+        self.assertEqual(ids.get_stats()['sensor']['router_macs'], [ROUTER_MAC])
 
     def test_the_defaults_are_in_the_default_config(self):
         from src.config import DEFAULT_CONFIG
@@ -307,6 +385,394 @@ class TestCaptureInNetworkMode(unittest.TestCase):
                  IP(src=AP1, dst=ROUTER_B) / UDP(sport=10001, dport=45570) / Raw(b'u' * 40))
         info = capture._extract_packet_info(Ether(bytes(frame)))
         self.assertEqual((info.server_port, info._initiator, info._conn), (0, 0, None))
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  The rules on a sensor
+# ═══════════════════════════════════════════════════════════════════════════
+
+def controller_checks(sensor, ap, start, checks=20):
+    """A UniFi console checking an access point from a new port each time, the
+    access point's answers, and its own DNS, STUN and inform traffic."""
+    for i in range(checks):
+        ts = start + i * 2
+        port = 33000 + i * 997
+        sensor.feed(udp(ROUTER_B, port, ap, 10001, ts=ts), udp(ap, 10001, ROUTER_B, port, ts=ts))
+    for i, (dport, proto) in enumerate(((53, 'UDP'), (3478, 'UDP'), (8080, 'TCP'))):
+        ts = start + 50 + i
+        if proto == 'UDP':
+            sensor.feed(udp(ap, 50000 + i, ROUTER_B, dport, ts=ts),
+                        udp(ROUTER_B, dport, ap, 50000 + i, ts=ts))
+        else:
+            sensor.feed(tcp(ap, 50000 + i, ROUTER_B, dport, 'S', ts=ts),
+                        tcp(ROUTER_B, dport, ap, 50000 + i, 'SA', ts=ts))
+
+
+class TestPortScans(unittest.TestCase):
+
+    def test_access_points_answering_their_console_are_not_scanning(self):
+        """43 HIGH "Port Scan Detected", every one an access point -> its console."""
+        sensor = Sensor(self)
+        controller_checks(sensor, AP1, T0)
+        controller_checks(sensor, AP2, T0 + 1)
+        self.assertNotIn('PORT-SCAN', sensor.rules())
+
+    def test_the_same_traffic_on_a_host_still_reads_as_before(self):
+        """Host mode is unchanged: without the handshake it cannot tell."""
+        sensor = Sensor(self, mode='host')
+        controller_checks(sensor, AP1, T0)
+        self.assertIn('PORT-SCAN', sensor.rules())
+
+    def test_a_syn_scan_seen_on_the_mirror(self):
+        sensor = Sensor(self)
+        for i in range(20):
+            port = 20 + i * 7
+            sensor.feed(tcp(PHONE, 40000 + i, SERVER, port, 'S', ts=T0 + i),
+                        tcp(SERVER, port, PHONE, 40000 + i, 'RA', ts=T0 + i))
+        [alert] = sensor.raised('PORT-SCAN')
+        self.assertEqual((alert.src_ip, alert.dst_ip), (PHONE, SERVER))
+
+    def test_a_scan_from_source_port_53_is_still_a_scan(self):
+        """nmap -g 53: a host computer took any packet from port 53 for a reply."""
+        sensor = Sensor(self)
+        for i in range(20):
+            sensor.feed(tcp(PHONE, 53, SERVER, 20 + i * 7, 'S', ts=T0 + i))
+        self.assertIn('PORT-SCAN', sensor.rules())
+
+    def test_a_udp_scan(self):
+        sensor = Sensor(self)
+        for i in range(20):
+            sensor.feed(udp(PHONE, 40000 + i, SERVER, 20 + i * 7, ts=T0 + i))
+        self.assertIn('PORT-SCAN', sensor.rules())
+
+
+class TestRouterArp(unittest.TestCase):
+
+    def claim_all(self, sensor, mac=ROUTER_MAC, nets=9, ts=T0):
+        for n in range(nets):
+            sensor.feed(arp(f'10.{n + 1}.0.1', mac, f'10.{n + 1}.0.50', ts=ts + n))
+
+    def test_a_configured_router_mac_answering_for_every_network(self):
+        """One HIGH "One MAC Claiming Many IP Addresses" every half hour: the gateway."""
+        sensor = Sensor(self, router_macs=[ROUTER_MAC])
+        self.claim_all(sensor)
+        self.assertNotIn('ARP-MAC-MULTI-IP', sensor.rules())
+        self.assertTrue(sensor.ids.sensor.is_router_ip('10.5.0.1'))
+
+    def test_the_pinned_gateway_needs_no_setting(self):
+        sensor = Sensor(self)
+        sensor.feed(arp(ROUTER_A, ROUTER_MAC, '10.1.0.50'))         # this PC's gateway
+        self.claim_all(sensor, ts=T0 + 10)
+        self.assertNotIn('ARP-MAC-MULTI-IP', sensor.rules())
+
+    def test_another_mac_claiming_many_still_alerts(self):
+        """Poisoning the whole network is one MAC claiming its neighbours' addresses."""
+        sensor = Sensor(self)
+        sensor.feed(arp(ROUTER_A, ROUTER_MAC, '10.1.0.50'))         # the real gateway
+        for n in range(9):
+            sensor.feed(arp(f'10.1.0.{100 + n}', EVIL_MAC, ROUTER_A, ts=T0 + 1 + n))
+        self.assertIn('ARP-MAC-MULTI-IP', sensor.rules())
+
+    def test_host_mode_is_unchanged(self):
+        sensor = Sensor(self, mode='host')
+        sensor.feed(arp(ROUTER_A, ROUTER_MAC, '10.1.0.50'))
+        self.claim_all(sensor, ts=T0 + 10)
+        self.assertIn('ARP-MAC-MULTI-IP', sensor.rules())
+
+    def test_the_routers_other_addresses_are_pinned(self):
+        """Learnt from the router's MAC, each is guarded like the gateway."""
+        sensor = Sensor(self, router_macs=[ROUTER_MAC])
+        sensor.feed(arp(ROUTER_B, ROUTER_MAC, AP1))
+        sensor.feed(arp(ROUTER_B, EVIL_MAC, AP1, ts=T0 + 5))
+        spoof = sensor.raised('ARP-SPOOF')
+        self.assertTrue(spoof)
+        self.assertEqual(spoof[0].severity, 'CRITICAL')
+        self.assertTrue(spoof[0].evidence['gateway'])
+
+
+def failed_lookup(resolver, client, name, ts, port=53001):
+    return udp(resolver, 53, client, port, ts=ts, dns_query=name, dns_rcode=3)
+
+
+def lookup(client, resolver, name, ts, qtype=1, port=53001):
+    return udp(client, port, resolver, 53, ts=ts, dns_query=name, dns_qtype=qtype)
+
+
+DGA = ['qzxkvbnmwp', 'xkcdqpwlzm', 'vbnmqwrtyp', 'plmkoqazxw', 'zxcvbnmqwe', 'rtyuqwpzxc',
+       'mnbvcxzlkj', 'hgfdsapoiu', 'ytrewqlkjh', 'qazwsxedcr', 'wsxedcrfvt', 'edcrfvtgby',
+       'rfvtgbyhnu', 'tgbyhnujmi', 'yhnujmikol', 'ujmikolpqa']
+
+
+class TestResolvers(unittest.TestCase):
+
+    def burst(self, sensor, resolver, client):
+        for i, label in enumerate(DGA):
+            sensor.feed(failed_lookup(resolver, client, f'{label}.com', T0 + i))
+
+    def test_a_resolvers_failed_lookups_are_its_clients(self):
+        """A server that forwards its clients' lookups is not running a DGA."""
+        sensor = Sensor(self, dns_servers=['10.1.0.5'])
+        self.burst(sensor, '9.9.9.9', '10.1.0.5')
+        self.assertNotIn('DNS-NXDOMAIN-BURST', sensor.rules())
+
+    def test_a_router_forwarding_to_an_internal_server(self):
+        sensor = Sensor(self, router_ips=[ROUTER_A])
+        self.burst(sensor, '10.1.0.5', ROUTER_A)
+        self.assertNotIn('DNS-NXDOMAIN-BURST', sensor.rules())
+
+    def test_a_client_of_the_resolver_is_still_judged(self):
+        sensor = Sensor(self, router_ips=[ROUTER_A])
+        self.burst(sensor, ROUTER_A, PHONE)
+        [alert] = sensor.raised('DNS-NXDOMAIN-BURST')
+        # Shown as the client's, not the resolver "reaching" it.
+        self.assertEqual((alert.src_ip, alert.dst_ip), (PHONE, ROUTER_A))
+
+    def test_a_resolver_is_learnt_from_answering_others(self):
+        sensor = Sensor(self)
+        for i, client in enumerate(('10.1.0.20', '10.1.0.21', '10.2.0.22')):
+            sensor.feed(udp('10.1.0.5', 53, client, 50000 + i, ts=T0 + i,
+                            dns_query='example.com', dns_rcode=0, dns_answers=('192.0.2.1',)))
+        self.assertTrue(sensor.ids.sensor.is_dns_forwarder('10.1.0.5'))
+        self.burst(sensor, '9.9.9.9', '10.1.0.5')
+        self.assertNotIn('DNS-NXDOMAIN-BURST', sensor.rules())
+
+    def test_a_resolvers_forwarded_lookups_are_not_its_tunnel(self):
+        from test_dns_tunnel import encoded
+        sensor = Sensor(self, router_ips=[ROUTER_A], dns_tunnel_min_names=1)
+        sensor.feed(lookup(ROUTER_A, '10.1.0.5', f'{encoded(40)}.t.tunnel-domain.example', T0))
+        self.assertNotIn('DNS-TUNNEL', sensor.rules())
+        sensor.feed(lookup(PHONE, ROUTER_A, f'{encoded(40, 1)}.t.tunnel-domain.example', T0))
+        self.assertIn('DNS-TUNNEL', sensor.rules())
+
+    def test_a_page_load_through_the_networks_resolver_is_not_a_flood(self):
+        """Two "Excessive DNS Queries": 51 lookups in 10 s to the router."""
+        sensor = Sensor(self, router_ips=[ROUTER_A])
+        for i in range(60):
+            sensor.feed(lookup(PHONE, ROUTER_A, f'cdn{i}.example.com', T0 + i * 0.1,
+                               port=40000 + i))
+        self.assertNotIn('DNS-FLOOD', sensor.rules())
+
+    def test_the_ioc_dga_check_leaves_a_resolver_alone(self):
+        from src.ioc_scanner import IOCScanner
+        from test_dga_names import GENERATED
+        sensor = Sensor(self, router_ips=[ROUTER_A])
+        ioc = IOCScanner(reset_config())
+        ioc.sensor = sensor.ids.sensor
+        found = []
+        for i, name in enumerate(GENERATED):
+            found += ioc.check_packet_ioc(lookup(ROUTER_A, '10.1.0.5', name, T0 + i * 20))
+        self.assertEqual([f['rule_id'] for f in found if f['rule_id'] == 'IOC-DGA'], [])
+        for i, name in enumerate(GENERATED):
+            found += ioc.check_packet_ioc(lookup(PHONE, ROUTER_A, name, T0 + i * 20))
+        self.assertIn('IOC-DGA', [f['rule_id'] for f in found])
+
+
+class TestTunnelling(unittest.TestCase):
+
+    def test_one_long_name_from_a_device_is_not_reported(self):
+        """A phone's fraud-check lookup and a TV's voice assistant, once each."""
+        from test_dns_tunnel import encoded
+        sensor = Sensor(self)
+        sensor.feed(lookup(PHONE, ROUTER_A, f'{encoded(40)}.g.aa.fraud-check.example', T0),
+                    lookup(TV, ROUTER_A, f'{encoded(40, 2)}.prod.voice.example', T0 + 1))
+        self.assertNotIn('DNS-TUNNEL', sensor.rules())
+
+    def test_the_same_name_again_is_still_one(self):
+        from test_dns_tunnel import encoded
+        sensor = Sensor(self)
+        name = f'{encoded(40)}.prod.voice.example'
+        sensor.feed(*(lookup(TV, ROUTER_A, name, T0 + i, port=40000 + i) for i in range(10)))
+        self.assertNotIn('DNS-TUNNEL', sensor.rules())
+
+    def test_a_tunnel_sends_many(self):
+        from test_dns_tunnel import encoded
+        sensor = Sensor(self)
+        sensor.feed(*(lookup(PHONE, ROUTER_A, f'{encoded(40, i)}.t.tunnel-domain.example',
+                             T0 + i, port=40000 + i) for i in range(3)))
+        [alert] = sensor.raised('DNS-TUNNEL')
+        self.assertEqual(alert.severity, 'HIGH')
+        self.assertEqual(alert.evidence['long_names_in_window'], 3)
+
+    def test_host_mode_still_reports_the_first(self):
+        from test_dns_tunnel import encoded
+        sensor = Sensor(self, mode='host')
+        sensor.feed(lookup(PHONE, ROUTER_A, f'{encoded(40)}.t.tunnel-domain.example', T0))
+        self.assertIn('DNS-TUNNEL', sensor.rules())
+
+
+def connect_in(sensor, src=ATTACKER, sport=41000, port=25566, ts=T0, data=False):
+    """A connection from the internet to the published server: the handshake,
+    with data=True a request and its answer, and the close."""
+    sensor.feed(tcp(src, sport, SERVER, port, 'S', ts=ts),
+                tcp(SERVER, port, src, sport, 'SA', ts=ts),
+                tcp(src, sport, SERVER, port, 'A', ts=ts))
+    if data:
+        sensor.feed(tcp(src, sport, SERVER, port, 'PA', data=120, ts=ts + 0.1),
+                    tcp(SERVER, port, src, sport, 'PA', data=900, ts=ts + 0.2))
+    sensor.feed(tcp(SERVER, port, src, sport, 'FA', ts=ts + 0.3),
+                tcp(src, sport, SERVER, port, 'FA', ts=ts + 0.3))
+
+
+class TestListedAddresses(unittest.TestCase):
+
+    probe = staticmethod(connect_in)
+
+    def test_a_probe_without_a_session_is_low_and_hourly(self):
+        """44 HIGH "Known Malicious IP (Active Attacker)" for internet scanners."""
+        sensor = Sensor(self, threat_intel=Intel())
+        for i in range(10):
+            self.probe(sensor, sport=41000 + i, ts=T0 + i * 60)
+        self.assertNotIn('THREAT-INTEL-IP', sensor.rules())
+        [alert] = sensor.raised('THREAT-INTEL-INBOUND')
+        self.assertEqual(alert.severity, 'LOW')
+        self.assertEqual((alert.src_ip, alert.dst_ip, alert.dst_port), (ATTACKER, SERVER, 25566))
+        self.probe(sensor, sport=42000, ts=T0 + 3700)
+        self.assertEqual(len(sensor.raised('THREAT-INTEL-INBOUND')), 2)
+        self.assertGreaterEqual(sensor.raised('THREAT-INTEL-INBOUND')[1]
+                                .evidence['connections_today'], 10)
+
+    def test_the_servers_replies_are_not_it_reaching_out(self):
+        """'Server -> listed address:56186', joined mid-way, was the server's reply."""
+        sensor = Sensor(self, threat_intel=Intel())
+        sensor.feed(tcp(SERVER, 443, ATTACKER, 56186, 'FA'),
+                    tcp(CONTAINER, 25565, ATTACKER, 35446, 'FA', ts=T0 + 1),
+                    tcp(SERVER, 25566, SCANNER, 6884, 'SA', ts=T0 + 2))
+        self.assertNotIn('THREAT-INTEL-IP', sensor.rules())
+        for alert in sensor.raised('THREAT-INTEL-INBOUND'):
+            self.assertIn(alert.src_ip, (ATTACKER, SCANNER))
+            self.assertEqual(alert.evidence['direction'], 'inbound')
+
+    def test_a_session_from_a_listed_address_is_raised(self):
+        sensor = Sensor(self, threat_intel=Intel())
+        self.probe(sensor, data=True)
+        [alert] = sensor.raised('THREAT-INTEL-IP')
+        self.assertEqual(alert.severity, 'HIGH')
+        self.assertEqual((alert.src_ip, alert.dst_ip, alert.dst_port), (ATTACKER, SERVER, 25566))
+        self.assertEqual(alert.evidence['direction'], 'inbound')
+        self.assertTrue(alert.evidence['session_established'])
+        self.assertIn('data both ways', alert.description)
+        # Once an hour for that service, not every 30 seconds.
+        self.probe(sensor, sport=41001, ts=T0 + 120, data=True)
+        self.assertEqual(len(sensor.raised('THREAT-INTEL-IP')), 1)
+
+    def test_the_session_threshold_is_a_setting(self):
+        sensor = Sensor(self, threat_intel=Intel(), inbound_session_min_bytes=2048)
+        self.probe(sensor, data=True)
+        self.assertNotIn('THREAT-INTEL-IP', sensor.rules())
+
+    def test_reaching_a_service_that_is_not_published_is_raised(self):
+        sensor = Sensor(self, threat_intel=Intel(), published_services=[SERVER + ':443'])
+        self.probe(sensor, port=22)
+        [alert] = sensor.raised('THREAT-INTEL-IP')
+        self.assertFalse(alert.evidence['published_service'])
+        self.assertIn('not in sensor.published_services', alert.description)
+        self.probe(sensor, sport=41001, port=443, ts=T0 + 10)
+        self.assertEqual(len(sensor.raised('THREAT-INTEL-IP')), 1)
+
+    def test_a_device_here_connecting_to_a_listed_address(self):
+        sensor = Sensor(self, threat_intel=Intel())
+        sensor.feed(tcp(PHONE, 50123, ATTACKER, 8443, 'S'),
+                    tcp(ATTACKER, 8443, PHONE, 50123, 'SA'))
+        [alert] = sensor.raised('THREAT-INTEL-IP')
+        self.assertEqual((alert.src_ip, alert.dst_ip), (PHONE, ATTACKER))
+        self.assertEqual(alert.evidence['direction'], 'outbound')
+        self.assertTrue(alert.description.startswith('Connection to'))
+
+    def test_host_mode_still_raises_the_probe(self):
+        sensor = Sensor(self, mode='host', threat_intel=Intel())
+        self.probe(sensor)
+        self.assertIn('THREAT-INTEL-IP', sensor.rules())
+        self.assertNotIn('THREAT-INTEL-INBOUND', sensor.rules())
+
+
+class TestKnownBadPorts(unittest.TestCase):
+
+    def test_a_camera_and_its_recorder_on_6666(self):
+        """102 HIGH "Known Malicious Port": a camera talking to its recorder."""
+        sensor = Sensor(self)
+        for i in range(20):
+            sensor.feed(tcp(CAMERA, 50000 + i, RECORDER, 6666, 'S', ts=T0 + i * 60),
+                        tcp(RECORDER, 6666, CAMERA, 50000 + i, 'SA', ts=T0 + i * 60))
+        [alert] = sensor.raised('BAD-PORT')
+        self.assertEqual(alert.severity, 'LOW')
+        self.assertTrue(alert.evidence['internal_only'])
+
+    def test_to_the_internet_it_is_still_high(self):
+        sensor = Sensor(self)
+        sensor.feed(tcp(PHONE, 50000, ATTACKER, 4444, 'S'))
+        [alert] = sensor.raised('BAD-PORT')
+        self.assertEqual(alert.severity, 'HIGH')
+
+    def test_a_reply_from_the_port_is_not_a_connection_to_it(self):
+        sensor = Sensor(self)
+        sensor.feed(udp(ATTACKER, 53, PHONE, 6666), udp(PHONE, 6666, ATTACKER, 53))
+        self.assertNotIn('BAD-PORT', sensor.rules())
+
+    def test_host_mode_is_unchanged(self):
+        sensor = Sensor(self, mode='host')
+        sensor.feed(tcp(CAMERA, 50000, RECORDER, 6666, 'S'))
+        [alert] = sensor.raised('BAD-PORT')
+        self.assertEqual(alert.severity, 'HIGH')
+
+
+class TestAlertsReadTheWayTheConnectionWent(unittest.TestCase):
+
+    def test_a_reply_is_turned_round(self):
+        from src.ids_engine import IDSEngine
+        ids = IDSEngine(SensorConfig())
+        t = ConnectionTracker(100)
+        t.observe(tcp(PHONE, 50000, SERVER, 443, 'S'))
+        reply = tcp(SERVER, 443, PHONE, 50000, 'SA')
+        t.observe(reply)
+        alert = ids._create_alert('TEST', 'LOW', 't', 'd', reply)
+        self.assertEqual((alert.src_ip, alert.src_port, alert.dst_ip, alert.dst_port),
+                         (PHONE, 50000, SERVER, 443))
+        self.assertEqual((reply.src_ip, reply.dst_ip), (SERVER, PHONE))    # left as it was
+
+    def test_an_upload_alert_names_who_sent_it(self):
+        """A published server's answers are its uploads, whoever connected."""
+        from src.ids_engine import IDSEngine
+        ids = IDSEngine(SensorConfig())
+        t = ConnectionTracker(100)
+        t.observe(tcp(ATTACKER, 50000, SERVER, 25566, 'S'))
+        answer = tcp(SERVER, 25566, ATTACKER, 50000, 'PA', data=1400)
+        t.observe(answer)
+        for rule in ('DATA-EXFIL', 'UPLOAD-SPIKE', 'ODD-HOURS'):
+            with self.subTest(rule=rule):
+                self.assertEqual(ids._create_alert(rule, 'LOW', 't', 'd', answer).src_ip, SERVER)
+
+    def test_not_in_host_mode(self):
+        from src.ids_engine import IDSEngine
+        ids = IDSEngine(reset_config())
+        reply = tcp(SERVER, 443, PHONE, 50000, 'SA')
+        reply._initiator = -1
+        alert = ids._create_alert('TEST', 'LOW', 't', 'd', reply)
+        self.assertEqual(alert.src_ip, SERVER)
+
+
+class TestEndToEnd(unittest.TestCase):
+    """Frames through the capture's parser and the IDS, as the app runs them."""
+
+    @unittest.skipUnless(SCAPY_REAL, "real scapy unavailable")
+    def test_access_point_answers_through_the_whole_pipeline(self):
+        from scapy.all import IP, UDP, Ether, Raw
+        from src.capture import CaptureEngine
+        from src.ids_engine import IDSEngine
+        cfg = SensorConfig()
+        capture = CaptureEngine(cfg)
+        alerts = []
+        ids = IDSEngine(cfg, alert_callback=alerts.append, net_env=env())
+        for i in range(30):
+            port = 33000 + i * 997
+            for frame in (Ether(src=ROUTER_MAC, dst='00:00:5e:00:53:57') /
+                          IP(src=ROUTER_B, dst=AP1) / UDP(sport=port, dport=10001) / Raw(b'q' * 4),
+                          Ether(src='00:00:5e:00:53:57', dst=ROUTER_MAC) /
+                          IP(src=AP1, dst=ROUTER_B) / UDP(sport=10001, dport=port) /
+                          Raw(b'a' * 120)):
+                info = capture._extract_packet_info(Ether(bytes(frame)))
+                info.timestamp = T0 + i
+                ids.inspect_packet(info)
+        self.assertNotIn('PORT-SCAN', [a.rule_id for a in alerts])
 
 
 if __name__ == '__main__':

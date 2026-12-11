@@ -505,7 +505,13 @@ class DnsTunnelMonitor:
     pair is dropped past TUNNEL_MAX_TRACKED.
     """
 
-    def __init__(self, config=None, exempt=None):
+    def __init__(self, config=None, exempt=None, min_names=1):
+        # Distinct long encoded names one host must look up under one domain in
+        # TUNNEL_WINDOW_SEC before the long-name finding is reported. 1 reports
+        # the first. A network sensor sees every device's lookups, and a phone's
+        # fraud-check service or a TV's voice assistant sends one such name now
+        # and then; a tunnel sends them by the hundred (sensor.dns_tunnel_min_names).
+        self.min_names = max(1, int(min_names or 1))
         if config is not None:
             self.max_subdomain_len = int(config.get(
                 'ids', 'dns_tunnel_max_subdomain_len', default=50))
@@ -519,6 +525,7 @@ class DnsTunnelMonitor:
         # cloud services, domains learned during the baseline).
         self.exempt = exempt
         self._pairs = OrderedDict()
+        self._long = OrderedDict()      # (host, domain) -> long names in the window (min_names)
         self.queries_seen = 0
 
     def observe_query(self, src_ip, name, qtype=0, now=None):
@@ -546,8 +553,11 @@ class DnsTunnelMonitor:
         flat = encoded.replace('.', '')
         entropy = domain_entropy(flat)
 
-        # 1. One long, encoded-looking name.
+        # 1. One long, encoded-looking name (or min_names of them).
+        long_names = 0
         if len(flat) > self.max_subdomain_len and entropy >= TUNNEL_MIN_ENTROPY:
+            long_names = self._long_names(src_ip, base, flat, now) if self.min_names > 1 else 1
+        if long_names >= self.min_names:
             finding = self._report('long_name', src_ip, base, now, {
                 'type': 'long_name',
                 'severity': 'HIGH',
@@ -560,7 +570,10 @@ class DnsTunnelMonitor:
                 'description': (
                     f"{src_ip} looked up a name with {len(flat)} characters of "
                     f"encoded-looking data ({entropy:.1f} bits per character) "
-                    f"under {base}."),
+                    f"under {base}."
+                    + (f" {long_names} different names like it in "
+                       f"{TUNNEL_WINDOW_SEC // 60} minutes." if self.min_names > 1 else '')),
+                **({'long_names_in_window': long_names} if self.min_names > 1 else {}),
             })
             if finding:
                 findings.append(finding)
@@ -627,6 +640,21 @@ class DnsTunnelMonitor:
             if finding:
                 findings.append(finding)
         return findings
+
+    def _long_names(self, src_ip, base, flat, now):
+        """Distinct long encoded names src_ip looked up under base in the window,
+        this one included. Only kept when min_names asks for more than one."""
+        key = (src_ip, base)
+        state = self._long.get(key)
+        if state is None or now - state['start'] > TUNNEL_WINDOW_SEC:
+            state = self._long[key] = {'start': now, 'names': set()}
+            while len(self._long) > TUNNEL_MAX_TRACKED:
+                self._long.popitem(last=False)
+        else:
+            self._long.move_to_end(key)
+        if len(state['names']) < self.min_names:
+            state['names'].add(hash(flat) & 0xffffffff)
+        return len(state['names'])
 
     @staticmethod
     def _report(kind, src_ip, base, now, finding):

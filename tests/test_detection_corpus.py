@@ -33,6 +33,7 @@ from test_fourth_review import confirmed, who_is  # noqa: E402
 from test_gateway_threats import EDGE, _GeoIP, cef  # noqa: E402
 from test_lan_threats import arp, dhcp_payload, name_query, name_response, pkt  # noqa: E402
 from test_path_probes import tcp_traceroute, traceroute_pings  # noqa: E402
+import test_sensor_mode as mirror  # noqa: E402
 from test_snmp_community import snmp, sweep  # noqa: E402
 from test_third_review import T0, DAY, http_get, tcp, udp  # noqa: E402
 from test_upload_history import engine as upload_engine, exfil, upload  # noqa: E402
@@ -581,6 +582,150 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
             raised += pipeline.feed(ha_token_request())
             registry.save(force=True)
         self.assertEqual([sev(a) for a in raised], ['HIGH'])
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Network sensor mode: the first five hours on a mirror port of a gateway's
+#  uplink (sensor.mode "network", src/sensor.py). Every alert goes through the
+#  verifier, which may raise or lower it, as in the app.
+# ═══════════════════════════════════════════════════════════════════════════
+
+def verified(alerts):
+    from src.alert_verify import AlertVerifier
+    verifier = AlertVerifier(reset_config())
+    for alert in alerts:
+        verifier.verify_alert(alert)
+    return alerts
+
+
+class TestAttacksStillAlertOnAMirror(unittest.TestCase):
+
+    assertRaised = TestAttacksStillAlert.assertRaised
+
+    def test_a_port_scan_of_a_server(self):
+        sensor = mirror.Sensor(self)
+        for i in range(20):
+            sensor.feed(mirror.tcp(mirror.PHONE, 40000 + i, mirror.SERVER, 20 + i * 7, 'S',
+                                   ts=T0 + i))
+        self.assertRaised(verified(sensor.alerts), 'PORT-SCAN', 'MEDIUM')
+
+    def test_poisoning_the_networks_arp(self):
+        sensor = mirror.Sensor(self)
+        sensor.feed(mirror.arp(mirror.ROUTER_A, mirror.ROUTER_MAC, '10.1.0.50'))
+        for n in range(9):
+            sensor.feed(mirror.arp(f'10.1.0.{100 + n}', mirror.EVIL_MAC, mirror.ROUTER_A,
+                                   ts=T0 + 1 + n))
+        self.assertRaised(verified(sensor.alerts), 'ARP-MAC-MULTI-IP', 'HIGH')
+
+    def test_impersonating_the_router_on_another_network(self):
+        sensor = mirror.Sensor(self, router_macs=[mirror.ROUTER_MAC])
+        sensor.feed(mirror.arp(mirror.ROUTER_B, mirror.ROUTER_MAC, mirror.AP1))
+        sensor.feed(mirror.arp(mirror.ROUTER_B, mirror.EVIL_MAC, mirror.AP1, ts=T0 + 5))
+        self.assertRaised(verified(sensor.alerts), 'ARP-SPOOF', 'CRITICAL')
+
+    def test_a_dns_tunnel_from_a_device(self):
+        sensor = mirror.Sensor(self)
+        sensor.feed(*(mirror.lookup(mirror.PHONE, mirror.ROUTER_A,
+                                    f'{encoded(40, i)}.t.tunnel-domain.example', T0 + i,
+                                    port=40000 + i) for i in range(5)))
+        self.assertRaised(verified(sensor.alerts), 'DNS-TUNNEL', 'HIGH')
+
+    def test_a_dga_burst_from_a_device(self):
+        sensor = mirror.Sensor(self, router_ips=[mirror.ROUTER_A])
+        for i, label in enumerate(mirror.DGA):
+            sensor.feed(mirror.failed_lookup(mirror.ROUTER_A, mirror.PHONE, f'{label}.com',
+                                             T0 + i))
+        self.assertRaised(verified(sensor.alerts), 'DNS-NXDOMAIN-BURST', 'MEDIUM')
+
+    def test_a_session_from_a_listed_attacker(self):
+        sensor = mirror.Sensor(self, threat_intel=mirror.Intel())
+        mirror.connect_in(sensor, data=True)
+        self.assertRaised(verified(sensor.alerts), 'THREAT-INTEL-IP', 'HIGH')
+
+    def test_a_device_calling_a_listed_address(self):
+        sensor = mirror.Sensor(self, threat_intel=mirror.Intel())
+        sensor.feed(mirror.tcp(mirror.PHONE, 50123, mirror.ATTACKER, 8443, 'S'))
+        self.assertRaised(verified(sensor.alerts), 'THREAT-INTEL-IP', 'HIGH')
+
+    def test_a_listed_address_reaching_a_service_not_published(self):
+        sensor = mirror.Sensor(self, threat_intel=mirror.Intel(),
+                               published_services=[mirror.SERVER + ':443'])
+        mirror.connect_in(sensor, port=3389)
+        self.assertRaised(verified(sensor.alerts), 'THREAT-INTEL-IP', 'HIGH')
+
+    def test_a_listed_address_probing_is_still_noted(self):
+        sensor = mirror.Sensor(self, threat_intel=mirror.Intel())
+        mirror.connect_in(sensor)
+        self.assertRaised(verified(sensor.alerts), 'THREAT-INTEL-INBOUND', 'LOW')
+
+    def test_a_backdoor_port_to_the_internet(self):
+        sensor = mirror.Sensor(self)
+        sensor.feed(mirror.tcp(mirror.PHONE, 50000, mirror.ATTACKER, 4444, 'S'))
+        self.assertRaised(verified(sensor.alerts), 'BAD-PORT', 'HIGH')
+
+
+class TestFalseAlarmsStayQuietOnAMirror(unittest.TestCase):
+
+    def assertQuiet(self, alerts, rule, above='LOW'):
+        loud = [a for a in verified(alerts) if a.rule_id == rule and _RANK[sev(a)] > _RANK[above]]
+        self.assertEqual(loud, [], f'{rule} raised above {above}')
+
+    def test_access_points_answering_their_console(self):
+        """43 HIGH "Port Scan Detected" in five hours."""
+        sensor = mirror.Sensor(self)
+        mirror.controller_checks(sensor, mirror.AP1, T0)
+        mirror.controller_checks(sensor, mirror.AP2, T0 + 1)
+        self.assertNotIn('PORT-SCAN', sensor.rules())
+
+    def test_the_router_answering_arp_on_every_network(self):
+        """12 HIGH "One MAC Claiming Many IP Addresses": the gateway's MAC."""
+        sensor = mirror.Sensor(self)
+        sensor.feed(mirror.arp(mirror.ROUTER_A, mirror.ROUTER_MAC, '10.1.0.50'))
+        for n in range(9):
+            sensor.feed(mirror.arp(f'10.{n + 1}.0.1', mirror.ROUTER_MAC, f'10.{n + 1}.0.50',
+                                   ts=T0 + 1 + n))
+        self.assertNotIn('ARP-MAC-MULTI-IP', sensor.rules())
+
+    def test_listed_scanners_probing_the_published_server(self):
+        """56 HIGH "Known Malicious IP", replies from the server among them."""
+        sensor = mirror.Sensor(self, threat_intel=mirror.Intel())
+        for i in range(5):
+            mirror.connect_in(sensor, sport=41000 + i, ts=T0 + i * 60)
+        sensor.feed(mirror.tcp(mirror.SERVER, 443, mirror.SCANNER, 56186, 'FA'),
+                    mirror.tcp(mirror.CONTAINER, 25565, mirror.ATTACKER, 35446, 'FA'))
+        self.assertQuiet(sensor.alerts, 'THREAT-INTEL-INBOUND')
+        self.assertNotIn('THREAT-INTEL-IP', sensor.rules())
+
+    def test_a_camera_and_its_recorder_on_6666(self):
+        """102 HIGH "Known Malicious Port (IRC backdoors)"."""
+        sensor = mirror.Sensor(self)
+        for i in range(10):
+            sensor.feed(mirror.tcp(mirror.CAMERA, 50000 + i, mirror.RECORDER, 6666, 'S',
+                                   ts=T0 + i * 60))
+        self.assertQuiet(sensor.alerts, 'BAD-PORT')
+        self.assertEqual(len(sensor.raised('BAD-PORT')), 1)
+
+    def test_one_long_name_from_a_phone_and_a_tv(self):
+        sensor = mirror.Sensor(self)
+        sensor.feed(mirror.lookup(mirror.PHONE, mirror.ROUTER_A,
+                                  f'{encoded(40)}.g.aa.fraud-check.example', T0),
+                    mirror.lookup(mirror.TV, mirror.ROUTER_A,
+                                  f'{encoded(40, 2)}.prod.voice.example', T0 + 1))
+        self.assertNotIn('DNS-TUNNEL', sensor.rules())
+
+    def test_a_resolver_forwarding_its_clients_failed_lookups(self):
+        sensor = mirror.Sensor(self, dns_servers=['10.1.0.5'])
+        for i, label in enumerate(mirror.DGA):
+            sensor.feed(mirror.failed_lookup('9.9.9.9', '10.1.0.5', f'{label}.com', T0 + i))
+        self.assertNotIn('DNS-NXDOMAIN-BURST', sensor.rules())
+
+    def test_a_page_load_through_the_router(self):
+        """Two "Excessive DNS Queries": 51 lookups in 10 s to the router."""
+        sensor = mirror.Sensor(self, router_ips=[mirror.ROUTER_A])
+        for i in range(60):
+            sensor.feed(mirror.lookup(mirror.PHONE, mirror.ROUTER_A, f'cdn{i}.example.com',
+                                      T0 + i * 0.1, port=40000 + i))
+        self.assertNotIn('DNS-FLOOD', sensor.rules())
 
 
 if __name__ == '__main__':

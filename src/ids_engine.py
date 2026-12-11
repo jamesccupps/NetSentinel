@@ -12,7 +12,7 @@ import json
 import time
 import logging
 import itertools
-from collections import Counter, defaultdict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
 from datetime import datetime
 
 from src.cloud_ranges import get_cloud_ranges
@@ -20,6 +20,7 @@ from src.config import as_float, as_int
 from src.dns_analysis import DnsResponseMonitor, DnsTunnelMonitor
 from src.ipcache import is_private
 from src.lan_threats import LanThreatMonitor
+from src.sensor import SensorContext, sensor_mode
 from src.upload_history import UploadHistory
 
 # Networks whose addresses are shared edges (anycast proxies, egress), by AS
@@ -381,6 +382,11 @@ class Alert:
 # morning, within an hour, before it is worth a LOW alert.
 ODD_HOURS_BYTES = 50 * 1024 * 1024
 
+# Rules about what one host sent. Their alerts name the sender as the source
+# even on a sensor, where the others read from the end that started the
+# connection (IDSEngine._oriented): a server's replies are its uploads.
+_ABOUT_THE_SENDER = frozenset({'DATA-EXFIL', 'UPLOAD-SPIKE', 'ODD-HOURS'})
+
 
 class IDSEngine:
     """
@@ -475,16 +481,28 @@ class IDSEngine:
         # client stack that has never been seen on this network before.
         self._ja4_seen = {}
 
+        # Network sensor mode (src/sensor.py): a whole network from a mirror port.
+        # None in host mode, and every rule then runs as it always has.
+        self.sensor = SensorContext(config) if sensor_mode(config) == 'network' else None
+        # Listed addresses probing published services, per address and day.
+        self._inbound_probes = OrderedDict()
+        if self.sensor is not None:
+            logger.info("Network sensor mode: %s", self.sensor.get_stats())
+
         # DNS response analysis: NXDOMAIN bursts (DGA) and fast-flux hosting.
         # Queries alone cannot see either — both live in the answer section.
         self.dns_monitor = DnsResponseMonitor(config, owner_of=self._address_owner)
 
         # DNS tunnelling: long encoded names, many names under one domain, and
-        # TXT-heavy query rates, per host and registered domain.
-        self.dns_tunnel = DnsTunnelMonitor(config, exempt=self._dns_trusted)
+        # TXT-heavy query rates, per host and registered domain. A sensor sees
+        # every device's lookups, so one long name is not enough there.
+        self.dns_tunnel = DnsTunnelMonitor(
+            config, exempt=self._dns_trusted,
+            min_names=self.sensor.tunnel_min_names if self.sensor else 1)
 
         # Attacks on the LAN itself, and new devices. See src/lan_threats.py.
-        self.lan = LanThreatMonitor(config, net_env=net_env, offline=offline)
+        self.lan = LanThreatMonitor(config, net_env=net_env, offline=offline,
+                                    sensor=self.sensor)
 
         # Published cloud/CDN ranges, to keep attacker feeds from condemning
         # shared infrastructure this machine connects to.
@@ -747,6 +765,9 @@ class IDSEngine:
         if self.threat_intel:
             ends = ((pkt_info.src_ip, pkt_info.src_port, pkt_info.dst_ip, pkt_info.dst_port),
                     (pkt_info.dst_ip, pkt_info.dst_port, pkt_info.src_ip, pkt_info.src_port))
+            # Network sensor mode: who started the connection, from its handshake
+            # (or first packet), not from which port is lower.
+            started_by = self._started_by(pkt_info)
             for ip_field, ip_port, peer_ip, peer_port in ends:
                 result = self._cached_ti_check('ip', ip_field)
                 # A C2 listed with its port (ThreatFox's ip:port) is that service:
@@ -756,12 +777,26 @@ class IDSEngine:
                     result = None
                 if result:
                     # Which end is the server: the lower port, when there are ports.
-                    if ip_port and peer_port:
+                    if started_by:
+                        listed_is_server = ip_field != started_by
+                    elif ip_port and peer_port:
                         listed_is_server = ip_port < peer_port or (
                             ip_port == peer_port and ip_field == pkt_info.dst_ip)
                     else:
                         listed_is_server = ip_field == pkt_info.dst_ip
                     direction = 'outbound' if listed_is_server else 'inbound'
+
+                    # A listed address reaching a published service from the
+                    # internet, without getting a session going: what every
+                    # service on the internet gets all day. Noted, once an hour.
+                    if (started_by == ip_field and self._is_local_ip(peer_ip)
+                            and not self._is_local_ip(ip_field)
+                            and not self._sensor_session(pkt_info)
+                            and self._published_service(peer_ip, peer_port)):
+                        self.threat_intel_hits += 1
+                        alerts.append(self._inbound_probe_alert(
+                            pkt_info, ip_field, peer_ip, peer_port, result, now))
+                        continue
 
                     # A feed of attacking hosts says where scans came from. When
                     # this machine is the one connecting, to an address a cloud
@@ -843,8 +878,31 @@ class IDSEngine:
                             'connection and consider blocking this IP in your firewall.'
                         )
 
+                    # Network sensor mode: shown the way the connection went (a
+                    # reply is not the server reaching out), and an inbound
+                    # session once an hour per service rather than every 30 s.
+                    shown = self._oriented(pkt_info)
+                    cooldown_key, hold, sensor_evidence = \
+                        f"THREAT-INTEL-IP:{ip_field}:{peer_ip}", None, {}
+                    if started_by:
+                        session = self._sensor_session(pkt_info)
+                        sensor_evidence = {'started_by': started_by,
+                                           'session_established': session}
+                        if direction == 'inbound' and self._is_local_ip(peer_ip):
+                            published = self._published_service(peer_ip, peer_port)
+                            if self.sensor.published.configured:
+                                sensor_evidence['published_service'] = published
+                            if session:
+                                desc += (f": a session with {peer_ip}:{peer_port}, "
+                                         f"data both ways")
+                            elif not published:
+                                desc += (f": {peer_ip}:{peer_port} is not in "
+                                         f"sensor.published_services")
+                            cooldown_key += f":{peer_port}"
+                            hold = 3600
+
                     alerts.append(self._create_alert(
-                        "THREAT-INTEL-IP", sev, title, desc, pkt_info,
+                        "THREAT-INTEL-IP", sev, title, desc, shown,
                         evidence={
                             'matched_ip': ip_field,
                             'direction': direction,
@@ -855,16 +913,17 @@ class IDSEngine:
                             'cloud_domains': cloud_domains[:5] if cloud_domains else [],
                             'unknown_domains': non_cloud_domains[:5] if non_cloud_domains else [],
                             'is_shared_cloud_ip': is_cloud_service,
-                            'connection': f"{pkt_info.src_ip}:{pkt_info.src_port} → {pkt_info.dst_ip}:{pkt_info.dst_port} ({pkt_info.protocol})",
-                            'dst_port': pkt_info.dst_port,
+                            'connection': f"{shown.src_ip}:{shown.src_port} → {shown.dst_ip}:{shown.dst_port} ({shown.protocol})",
+                            'dst_port': shown.dst_port,
                             'protocol': pkt_info.protocol,
                             'process': pkt_info.process_name or 'Unknown',
                             'recommendation': recommendation,
                             **({'matched_network': result['matched_network']}
                                if result.get('matched_network') else {}),
+                            **sensor_evidence,
                         },
                         category="Threat Intelligence",
-                        cooldown_key=f"THREAT-INTEL-IP:{ip_field}:{peer_ip}",
+                        cooldown_key=cooldown_key, hold_sec=hold,
                     ))
 
         # === Rule 1b: Threat Intel - exact malware URL ===
@@ -1096,9 +1155,17 @@ class IDSEngine:
             alerts.extend(self._check_certificate(pkt_info, now))
 
         # === Rule 2c: DNS response analysis (DGA bursts, fast-flux) ===
+        # A sensor learns which hosts resolve names for others; their failed
+        # lookups are their clients', not their own DGA.
         if pkt_info.dns_rcode >= 0 and pkt_info.dns_query:
-            for finding in self.dns_monitor.observe_response(
-                    pkt_info.dst_ip or pkt_info.src_ip,
+            requester = pkt_info.dst_ip or pkt_info.src_ip
+            forwarded = False
+            if self.sensor is not None:
+                if pkt_info.src_port == 53:
+                    self.sensor.note_dns_answer(pkt_info.src_ip, requester)
+                forwarded = pkt_info.dns_rcode != 0 and self.sensor.is_dns_forwarder(requester)
+            for finding in () if forwarded else self.dns_monitor.observe_response(
+                    requester,
                     pkt_info.dns_query,
                     pkt_info.dns_rcode,
                     pkt_info.dns_answers,
@@ -1151,9 +1218,40 @@ class IDSEngine:
         # "Metasploit" or "Android ADB". And only when it is the server's port
         # (capture.TcpRoles): a reply to this computer's outgoing port 6666 is not
         # a connection to one.
-        if pkt_info.dst_port in self.known_bad_ports and not (
-                pool and pkt_info.dst_port in _MINING_PORTS) and \
-                getattr(pkt_info, 'server_port', 0) in (0, pkt_info.dst_port):
+        # On a sensor, two devices of this network on such a port (a camera and
+        # its recorder on 6666) are LOW, once a day: the danger in these ports is
+        # a connection to or from the internet.
+        bad_port = pkt_info.dst_port in self.known_bad_ports and not (
+            pool and pkt_info.dst_port in _MINING_PORTS) and \
+            getattr(pkt_info, 'server_port', 0) in (0, pkt_info.dst_port)
+        if bad_port and self.sensor is not None and is_private(pkt_info.src_ip) \
+                and is_private(pkt_info.dst_ip):
+            usage = _PORT_NAMES.get(pkt_info.dst_port, 'Suspicious')
+            alerts.append(self._create_alert(
+                "BAD-PORT", Severity.LOW,
+                "Known Malicious Port (inside the network)",
+                f"{pkt_info.src_ip} connected to {pkt_info.dst_ip}:{pkt_info.dst_port} "
+                f"({usage}); both are on this network",
+                pkt_info,
+                evidence={
+                    'port': pkt_info.dst_port,
+                    'known_usage': _PORT_NAMES.get(pkt_info.dst_port, 'Unknown malicious service'),
+                    'source': f"{pkt_info.src_ip}:{pkt_info.src_port}",
+                    'destination': f"{pkt_info.dst_ip}:{pkt_info.dst_port}",
+                    'protocol': pkt_info.protocol,
+                    'internal_only': True,
+                    'description': ('Malware is known for this port, but devices use '
+                                    'several of these ports for their own protocols: '
+                                    'cameras and recorders, TVs, printers. Between two '
+                                    'devices on this network it is reported once a day.'),
+                    'recommendation': ('If neither device should use this port, find what '
+                                       'is listening on the destination.'),
+                },
+                category="Suspicious Port",
+                cooldown_key=f"BAD-PORT:{pkt_info.src_ip}:{pkt_info.dst_ip}:{pkt_info.dst_port}",
+                hold_sec=86400,
+            ))
+        elif bad_port:
             alerts.append(self._create_alert(
                 "BAD-PORT", Severity.HIGH,
                 "Known Malicious Port",
@@ -1191,8 +1289,14 @@ class IDSEngine:
             # port — that's response traffic, not reconnaissance. Nor when the
             # handshake says the destination is the client (capture.TcpRoles).
             server = getattr(pkt_info, 'server_port', 0)
-            src_is_service_response = (pkt_info.src_port in _COMMON_SERVICE_PORTS
-                                       or server not in (0, pkt_info.dst_port))
+            initiator = getattr(pkt_info, '_initiator', 0) if self.sensor is not None else 0
+            if initiator:
+                # A sensor knows which end started each connection: only what
+                # that end sends counts, and never a reply (src/sensor.py).
+                src_is_service_response = initiator < 0
+            else:
+                src_is_service_response = (pkt_info.src_port in _COMMON_SERVICE_PORTS
+                                           or server not in (0, pkt_info.dst_port))
 
             if not src_is_service_response:
                 window = self._port_access[pkt_info.src_ip]
@@ -1445,6 +1549,11 @@ class IDSEngine:
         # a response, which carries the question back: it doubled every alert and
         # charged the resolver with its clients' lookups.
         query = (pkt_info.dns_query if is_dns_query else '') or pkt_info.tls_sni
+        # On a sensor, a resolver's lookups for its clients are theirs: judged
+        # where the clients' own queries to it are seen, not here.
+        if query and is_dns_query and self.sensor is not None and \
+                self.sensor.is_dns_forwarder(pkt_info.src_ip):
+            query = ''
         if query:
             if is_dns_query:
                 self._dns_queries_by_ip[pkt_info.src_ip].append((now, query))
@@ -1498,6 +1607,8 @@ class IDSEngine:
             # next, it charged a page load to the web servers, twice in a second.
             to_own_resolver = bool(self.net_env) and \
                 self.net_env.is_configured_resolver(pkt_info.dst_ip)
+            if self.sensor is not None and self.sensor.is_dns_forwarder(pkt_info.dst_ip):
+                to_own_resolver = True      # the network's resolver, for every client
             recent_dns = [t for t, _ in self._dns_queries_by_ip[pkt_info.src_ip]
                           if now - t < 10] if is_dns_query else ()
             if len(recent_dns) > 50 and not to_own_resolver:  # 50+ DNS queries in 10 seconds
@@ -1608,6 +1719,95 @@ class IDSEngine:
                 if _domain_matches(domain, domain_set):
                     return True
         return False
+
+    # ─── Network sensor mode (src/sensor.py) ───────────────────────────────
+
+    def _started_by(self, pkt_info):
+        """The address that started this packet's connection, on a sensor that
+        saw it start (or worked it out); else None. Always None in host mode."""
+        if self.sensor is None:
+            return None
+        conn = getattr(pkt_info, '_conn', None)
+        return conn.initiator[0] if conn is not None else None
+
+    def _sensor_session(self, pkt_info):
+        """Whether this packet's connection has carried data both ways (a TCP
+        server sends data only after the handshake)."""
+        conn = getattr(pkt_info, '_conn', None)
+        return conn is not None and conn.carried_both_ways(self.sensor.session_min_bytes)
+
+    def _published_service(self, ip, port):
+        """Whether ip:port is a published service: listed in
+        sensor.published_services, or anything when that is empty."""
+        published = self.sensor.published
+        return not published.configured or published.contains(ip, port)
+
+    def _oriented(self, pkt_info):
+        """On a sensor, a packet sent by the end that did not start its
+        connection, turned round: the initiator as source. Otherwise itself."""
+        if self.sensor is None or getattr(pkt_info, '_initiator', 0) >= 0:
+            return pkt_info
+        turned = copy.copy(pkt_info)
+        turned.src_ip, turned.dst_ip = pkt_info.dst_ip, pkt_info.src_ip
+        turned.src_port, turned.dst_port = pkt_info.dst_port, pkt_info.src_port
+        turned.src_mac, turned.dst_mac = pkt_info.dst_mac, pkt_info.src_mac
+        turned._initiator = 1
+        return turned
+
+    def _inbound_probe_alert(self, pkt_info, listed_ip, server_ip, server_port, result, now):
+        """
+        A listed address reaching a published service from the internet with no
+        session (no data both ways): LOW, once an hour per address, with what it
+        tried today. Scanners on attacker lists reach every published service
+        all day; one that gets a session going is THREAT-INTEL-IP as before.
+        """
+        day = int(now // 86400)
+        probes = self._inbound_probes
+        entry = probes.get(listed_ip)
+        if entry is None or entry['day'] != day:
+            entry = probes[listed_ip] = {'day': day, 'connections': 0, 'services': set()}
+            while len(probes) > 4096:
+                probes.popitem(last=False)
+        else:
+            probes.move_to_end(listed_ip)
+        if getattr(pkt_info, '_opens', False):
+            entry['connections'] += 1
+        if len(entry['services']) < 32:
+            entry['services'].add(f"{server_ip}:{server_port}")
+        shown = self._oriented(pkt_info)
+        category = result.get('category', 'listed')
+        return self._create_alert(
+            "THREAT-INTEL-INBOUND", Severity.LOW,
+            f"Listed Address Probing a Published Service ({category})",
+            f"{listed_ip}, listed as {category}, reached {server_ip}:{server_port} "
+            f"without getting a session going",
+            shown,
+            evidence={
+                'matched_ip': listed_ip,
+                'direction': 'inbound',
+                'threat_feed': result.get('feed', ''),
+                'threat_category': category,
+                'feed_description': result.get('description', ''),
+                'target_service': f"{server_ip}:{server_port}",
+                'session_established': False,
+                'connections_today': entry['connections'],
+                'services_tried_today': sorted(entry['services']),
+                'connection': f"{shown.src_ip}:{shown.src_port} → "
+                              f"{shown.dst_ip}:{shown.dst_port} ({shown.protocol})",
+                'description': ('Every service reachable from the internet is probed '
+                                'all day, much of it by addresses on attacker lists. '
+                                'This one did not get a session going (data both '
+                                'ways), so it is noted once an hour, not raised.'),
+                'recommendation': ('Nothing to do unless it recurs as "Known Malicious '
+                                   'IP": that is a session from a listed address, and '
+                                   'worth checking on the server.'),
+                **({'matched_network': result['matched_network']}
+                   if result.get('matched_network') else {}),
+            },
+            category="Threat Intelligence",
+            cooldown_key=f"THREAT-INTEL-INBOUND:{listed_ip}",
+            hold_sec=3600,
+        )
 
     def _is_path_probe(self, pkt_info):
         """A traceroute-style probe from this network to the internet (see
@@ -1854,6 +2054,8 @@ class IDSEngine:
                 'registered_domain': finding['domain'],
                 'record_type': finding.get('record_type', ''),
             }
+            if 'long_names_in_window' in finding:       # a sensor's (min_names)
+                evidence['long_names_in_window'] = finding['long_names_in_window']
         elif finding['type'] == 'volume':
             rule, title = "DNS-TUNNEL-VOLUME", "Possible DNS Tunneling (many names)"
             evidence = {
@@ -2045,6 +2247,11 @@ class IDSEngine:
         domain). `hold_sec` suppresses repeats of that key for that long instead
         of the ordinary cooldown.
         """
+        # A sensor shows an alert the way its connection went, so a reply is
+        # never the other end "connecting" (src/sensor.py). Not the ones about
+        # what a host sent, whichever end it is.
+        if rule_id not in _ABOUT_THE_SENDER:
+            pkt_info = self._oriented(pkt_info)
         now = self._now(pkt_info)
         if hold_sec:
             key = cooldown_key or f"{rule_id}:{pkt_info.src_ip}:{pkt_info.dst_ip}"
@@ -2117,4 +2324,6 @@ class IDSEngine:
             stats['geoip'] = self.geoip.get_stats()
         if self.threat_intel:
             stats['threat_intel'] = self.threat_intel.get_stats()
+        if self.sensor is not None:
+            stats['sensor'] = self.sensor.get_stats()
         return stats

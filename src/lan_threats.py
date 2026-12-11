@@ -276,9 +276,13 @@ class LanThreatMonitor:
     the checks that only mean something against this network's own history.
     """
 
-    def __init__(self, config=None, net_env=None, state_path=None, offline=False):
+    def __init__(self, config=None, net_env=None, state_path=None, offline=False, sensor=None):
         self.net_env = net_env
         self.offline = offline
+        # Network sensor mode (src/sensor.py: SensorContext), else None. On a mirror
+        # of a router's link, the router answers ARP for an address on every
+        # network it routes, all from one MAC.
+        self.sensor = sensor
         get = (lambda *keys, default=None: default) if config is None else config.get
         self.baseline_hours = as_float(get('ids', 'lan_baseline_hours', default=24), 24,
                                        lo=0, name='ids.lan_baseline_hours')
@@ -370,7 +374,21 @@ class LanThreatMonitor:
         return now - self.state.get('created', now) < self.baseline_hours * 3600
 
     def _gateways(self):
-        return list(getattr(self.net_env, 'gateways', None) or [])
+        gateways = list(getattr(self.net_env, 'gateways', None) or [])
+        if self.sensor is not None:
+            # Every router address on the networks a sensor watches is a gateway
+            # to the hosts there: pinned to its MAC like this computer's own.
+            for ip in self.sensor.router_addresses() + list(self.state['gateway_macs']):
+                if ip not in gateways:
+                    gateways.append(ip)
+        return gateways
+
+    def _is_router_mac(self, mac):
+        """A sensor's router: a MAC in sensor.router_macs, or a pinned gateway's."""
+        if self.sensor is None:
+            return False
+        return self.sensor.is_router_mac(mac) or any(
+            p.get('mac') == mac for p in self.state['gateway_macs'].values())
 
     # ─── Entry point ────────────────────────────────────────────────────────
 
@@ -411,6 +429,9 @@ class LanThreatMonitor:
             return []          # RFC 5227 probes come from 0.0.0.0
         self.stats['arp_seen'] += 1
         findings = []
+        router = self._is_router_mac(mac)
+        if router:
+            self.sensor.note_router_ip(ip)
 
         gratuitous = bool(pkt.dst_ip) and pkt.dst_ip == ip
         if gratuitous:
@@ -479,13 +500,15 @@ class LanThreatMonitor:
                                        'conflict, fixed by giving one another address.'},
                     'MITM'))
 
-        # One MAC claiming many IPs.
+        # One MAC claiming many IPs. Not a sensor's router: it has an address on
+        # every network it routes.
         claims = self._mac_ips.setdefault(mac, {})
         claims[ip] = now
         if len(claims) > self.arp_max_ips_per_mac:
             for stale in [a for a, t in claims.items() if now - t > 600]:
                 del claims[stale]
-            if len(claims) > self.arp_max_ips_per_mac and not is_failover_mac(mac):
+            if len(claims) > self.arp_max_ips_per_mac and not is_failover_mac(mac) \
+                    and not router:
                 findings.append(self._finding(
                     'ARP-MAC-MULTI-IP', 'HIGH', 'One MAC Claiming Many IP Addresses',
                     f"{mac} claimed {len(claims)} IP addresses in 10 minutes",

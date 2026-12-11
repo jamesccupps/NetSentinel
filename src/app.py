@@ -199,6 +199,8 @@ class NetSentinelApp:
             # use is reported as bypassing it.
             net_env=self.net_env,
         )
+        # Network sensor mode: what the IDS knows about the network's resolvers.
+        self.ioc_scanner.sensor = self.ids_engine.sensor
 
         # Forensics database: encrypted credential storage
         from src.forensics_db import ForensicsDB
