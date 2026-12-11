@@ -299,6 +299,8 @@ class TestConnectionTracker(unittest.TestCase):
         for i in range(1000):
             t.observe(udp(PHONE, 30000 + i, ROUTER_A, 53))
         self.assertLessEqual(len(t), 100)
+        stats = t.get_stats()
+        self.assertEqual((stats['by_ports_or_first_packet'], stats['evicted']), (1000, 900))
         for i in range(20000):
             t.observe(tcp(SERVER, 1024 + i % 60000, f'7.7.{i // 250}.{i % 250}', 50000, 'SA'))
         self.assertLessEqual(len(t._servers), 16384)

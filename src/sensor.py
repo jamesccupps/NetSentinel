@@ -27,6 +27,7 @@ exists and nothing changes.
 import ipaddress
 import logging
 from collections import OrderedDict
+from functools import lru_cache
 
 from src.ipcache import is_private
 
@@ -160,7 +161,8 @@ class ConnectionTracker:
         self._servers = OrderedDict()           # (ip, port) that sent a SYN-ACK
         # PublishedServices from the settings: its endpoints are servers too.
         self._published = servers
-        self.stats = {'connections_started': 0, 'joined_midway': 0, 'evicted': 0}
+        # How each connection's direction was decided, and how many were let go.
+        self.stats = {'by_handshake': 0, 'by_ports_or_first_packet': 0, 'evicted': 0}
 
     def __len__(self):
         return len(self._conns)
@@ -198,7 +200,6 @@ class ConnectionTracker:
         elif conn is None:
             initiator, how = self._guess(a, b)
             conn = self._new(key, initiator, how, now)
-            self.stats['joined_midway'] += 1
             opens = initiator == a
             created = True
         if not created:
@@ -226,8 +227,8 @@ class ConnectionTracker:
         conns = self._conns
         conns[key] = conn
         conns.move_to_end(key)
-        if how in ('syn', 'syn-ack'):
-            self.stats['connections_started'] += 1
+        self.stats['by_handshake' if how in ('syn', 'syn-ack')
+                   else 'by_ports_or_first_packet'] += 1
         while len(conns) > self._max:
             conns.popitem(last=False)
             self.stats['evicted'] += 1
@@ -324,12 +325,18 @@ class PublishedServices:
         if ip in self._addresses or (ip, port) in self._endpoints:
             return True
         if self._networks:
-            try:
-                addr = ipaddress.ip_address(ip)
-            except ValueError:
-                return False
-            return any(addr in net for net in self._networks)
+            addr = _address(ip)
+            return addr is not None and any(addr in net for net in self._networks)
         return False
+
+
+@lru_cache(maxsize=4096)
+def _address(ip):
+    """ip_address(ip), or None; cached, as the tracker asks for every new flow."""
+    try:
+        return ipaddress.ip_address(ip)
+    except ValueError:
+        return None
 
 
 def _mac(value):
