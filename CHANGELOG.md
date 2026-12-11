@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **Network sensor mode, for a switch's mirror (SPAN) port.** `sensor.mode`
+  `network` (default `host`, unchanged). On a mirror of a gateway's uplink,
+  its first five hours were mostly false alarms: access points answering their
+  controller's checks were 43 port scans, the gateway's MAC answering ARP on
+  each network "claimed many addresses", a camera talking to its recorder on
+  port 6666 was 102 HIGH alerts, and internet scanners probing a server's port
+  forwards were 56 "Known Malicious IP" alerts, some of them the server's
+  replies reported as the server reaching out. In network mode the capture
+  follows which end started each TCP and UDP connection (the handshake, else
+  the ports and the first packet), and only what that end sends counts towards
+  a port scan; alerts read the way the connection went; a router's MAC and
+  addresses (configured, or the pinned gateway's and what it answers for in ARP)
+  are not "one MAC, many addresses", and each of its addresses is pinned; a
+  resolver's lookups (configured, the routers', or learnt) are its clients', not
+  its own DGA or tunnel; one long encoded name is not tunnelling until a device
+  sends three; STUN on port 53 is not DNS; a listed address probing a published
+  service without a session is one LOW alert an hour, and a session (data both
+  ways) stays HIGH; known-bad ports between two devices of the network are LOW
+  once a day. See the README's "Network sensor (SPAN/mirror) mode".
 - **"This network" shows the DNS server in use apart from the public ones.**
   Its "DNS servers" row listed the eight public DNS servers NetSentinel
   recognises (Google, Cloudflare, Quad9, OpenDNS) as if this PC used them all,
