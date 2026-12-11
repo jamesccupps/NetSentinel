@@ -43,7 +43,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("NetSentinel")
 
-APP_VERSION = "1.19.0"
+APP_VERSION = "1.19.1"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 

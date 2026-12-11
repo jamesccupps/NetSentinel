@@ -1,6 +1,10 @@
 # NetSentinel Changelog
 
-## Unreleased
+## v1.19.1 — Stopping cleanly
+
+**3001 unit tests** plus 14 integration checks. NetSentinel stops cleanly
+when the NetSentinel.exe a task started is stopped, and `--stop` stops it from
+a script.
 
 - **NetSentinel stops cleanly when its task is stopped, and `--stop` stops it
   from a script.** Upgrading a server's NetSentinel, stopping its scheduled task
@@ -11,8 +15,10 @@
   second process watches the first and shuts down cleanly when it goes, as the
   tray's Quit does, and `NetSentinel.exe --stop` asks every running copy to stop
   and waits for them to exit. Only Administrators and SYSTEM can ask an elevated
-  copy. On Linux, headless mode stops cleanly on SIGTERM. See the README's
-  "Running it as a service, and stopping it".
+  copy. A task has to start NetSentinel.exe itself for stopping it to reach
+  NetSentinel: through `cmd.exe`, only `cmd.exe` is stopped. On Linux, headless
+  mode stops cleanly on SIGTERM. See the README's "Running it as a service,
+  and stopping it".
 
 ## v1.19.0 — Network use by device
 
