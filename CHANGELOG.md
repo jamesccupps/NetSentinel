@@ -1,6 +1,10 @@
 # NetSentinel Changelog
 
-## Unreleased
+## v1.18.0 — Network sensor mode
+
+**2939 unit tests** plus 14 integration checks. Network sensor mode for a
+switch's mirror port, the desktop window at 125% and 150% scaling, Python
+3.11 or newer, and the code scanning alerts worked through.
 
 - **Network sensor mode, for a switch's mirror (SPAN) port.** `sensor.mode`
   `network` (default `host`, unchanged). On a mirror of a gateway's uplink,
