@@ -4,12 +4,16 @@ Captures packets, extracts metadata, and feeds them to the analysis pipeline.
 """
 
 import inspect
+import re
 import socket
 import threading
 import time
 import logging
 from collections import OrderedDict, defaultdict, deque
 
+from src.sensor import (
+    ConnectionTracker, PublishedServices, sensor_mode, transport_payload_length,
+)
 from src.tls_inspect import (
     ClientHelloReassembler, QuicHelloReassembler, looks_like_quic,
 )
@@ -110,6 +114,28 @@ def _sheddable(info):
                 or info.dns_query or info._tls_certs)
 
 
+# STUN's magic cookie (RFC 5389), four bytes into every message. Cloudflare's
+# TURN servers listen on UDP 53 among other ports, and Scapy reads anything on
+# port 53 as DNS: a camera recorder's TURN keepalives came out as 82-character
+# "names" under cloudflare.com with NUL bytes in them, HIGH "DNS Tunneling".
+_STUN_COOKIE = b'\x21\x12\xa4\x42'
+# A host name holds no control characters; a "name" that does was read out of
+# something that is not DNS.
+_CONTROL_CHARS = re.compile(r'[\x00-\x1f\x7f]')
+
+
+def _not_dns(payload):
+    """A STUN message on DNS's port (network sensor mode)."""
+    return len(payload) >= 20 and payload[4:8] == _STUN_COOKIE
+
+
+def _clear_dns(info):
+    info.dns_query = info.dns_response = ''
+    info.dns_qtype = 0
+    info.dns_rcode = info.dns_ttl = -1
+    info.dns_answers = ()
+
+
 def _looks_like_stratum(payload):
     """Plaintext Stratum (mining pool JSON-RPC): cheap enough for the packet path."""
     if not payload or payload[:1] != b'{':
@@ -137,7 +163,7 @@ class PacketInfo:
         'arp_op', 'arp_hwsrc', 'icmp_type',
         'http_method', 'http_host', 'http_path', 'app_protocol',
         'sample_weight', 'server_port', 'account_only',
-        '_raw_payload', '_tls_certs',
+        '_raw_payload', '_tls_certs', '_initiator', '_opens', '_conn',
     ]
 
     def __init__(self):
@@ -187,11 +213,18 @@ class PacketInfo:
         self.sample_weight = 1
         # TCP only: the port of the end that accepted the connection, 0 if unknown
         # (see TcpRoles). Rules that name a service by its port go by this one.
+        # In network sensor mode, UDP's too (src/sensor.py: ConnectionTracker).
         self.server_port = 0
         # Bulk data past the analysis cap: counted to its flow, not inspected.
         self.account_only = False
         self._raw_payload = None
         self._tls_certs = ()       # DER certificates from a TLS <= 1.2 server flight
+        # Network sensor mode only (ConnectionTracker): 1 from the end that started
+        # the connection, -1 from the other, 0 unknown; whether this is that end's
+        # first packet; and the connection, with what each end has sent.
+        self._initiator = 0
+        self._opens = False
+        self._conn = None
 
     def to_dict(self):
         return {attr: getattr(self, attr) for attr in self.__slots__ if not attr.startswith('_')}
@@ -653,6 +686,15 @@ class CaptureEngine:
         self.flow_timeout = config.get('analysis', 'flow_timeout_sec', default=120)
         self.max_flows = config.get('analysis', 'max_flows_tracked', default=50000)
 
+        # Network sensor mode (a mirror port): which end started each connection,
+        # in place of TcpRoles, which goes by this computer's own addresses.
+        self._connections = None
+        if sensor_mode(config) == 'network':
+            self._connections = ConnectionTracker(
+                self.max_flows, servers=PublishedServices(
+                    config.get('sensor', 'published_services', default=[])))
+            logger.info("Network sensor mode: connections are followed from both ends.")
+
         # Statistics
         self.stats = {
             'packets_captured': 0,
@@ -955,6 +997,7 @@ class CaptureEngine:
             info.dst_ip = ip_layer.dst
             info.ttl = ip_layer.hlim
 
+        connections = getattr(self, '_connections', None)
         if ip_layer is not None:
             # IPv6 carries TCP/UDP the same way as IPv4
             if packet.haslayer(TCP):
@@ -963,21 +1006,29 @@ class CaptureEngine:
                 info.src_port = tcp.sport
                 info.dst_port = tcp.dport
                 info.flags = str(tcp.flags)
-                # A capture file is someone else's network: only its handshakes count.
-                info.server_port = self._tcp_roles.server_port(
-                    info, () if offline else _local_addresses,
-                    () if offline else _listening_ports)
+                if connections is None:
+                    # A capture file is someone else's network: only its handshakes count.
+                    info.server_port = self._tcp_roles.server_port(
+                        info, () if offline else _local_addresses,
+                        () if offline else _listening_ports)
                 tcp_seq = tcp.seq
                 payload = self._transport_payload(packet)
                 info.payload_size = len(payload)
                 if info.dst_port == 443 or info.src_port == 443:
                     info.is_encrypted = True
+                if connections is not None:
+                    info.server_port = connections.observe(info, transport_payload_length(
+                        ip_layer, is_v6, tcp, info.payload_size))
             elif packet.haslayer(UDP):
                 info.protocol = "UDP"
-                info.src_port = packet[UDP].sport
-                info.dst_port = packet[UDP].dport
+                udp = packet[UDP]
+                info.src_port = udp.sport
+                info.dst_port = udp.dport
                 payload = self._transport_payload(packet)
                 info.payload_size = len(payload)
+                if connections is not None:
+                    info.server_port = connections.observe(info, transport_payload_length(
+                        ip_layer, is_v6, udp, info.payload_size))
             elif is_v6 and ip_layer.nh == 58:
                 # ICMPv6 dissects into a class per message type, none of them ICMP,
                 # so it used to fall through to "IPv6/Other" and lose the type that
@@ -1008,7 +1059,12 @@ class CaptureEngine:
 
         # DNS layer
         if packet.haslayer(DNS):
-            self._extract_dns(packet[DNS], info)
+            if connections is None:
+                self._extract_dns(packet[DNS], info)
+            elif not _not_dns(payload):
+                self._extract_dns(packet[DNS], info)
+                if info.dns_query and _CONTROL_CHARS.search(info.dns_query):
+                    _clear_dns(info)
 
         # Process attribution. The expensive part (enumerating sockets) happens on a
         # background thread; this is a dict lookup, so every packet can be attributed

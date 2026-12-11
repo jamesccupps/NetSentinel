@@ -335,6 +335,26 @@ DEFAULT_CONFIG = {
         # BACnet is left out of the capture altogether. See bacnet_mode().
         "mode": "watch",
     },
+    "sensor": {
+        # What the capture sees. "host": this computer's own traffic (and what
+        # reaches it). "network": a whole network from a switch's mirror (SPAN)
+        # port, where both ends of a connection are other machines, routed
+        # packets carry the router's MAC and the router resolves names for
+        # everyone. See src/sensor.py and the README. Applies at the next start.
+        "mode": "host",
+        "router_macs": [],              # The routers' MACs; the pinned gateway's counts too
+        "router_ips": [],               # Their addresses on each network; learnt from ARP too
+        "dns_servers": [],              # Resolvers that look names up for others (AD DNS, Pi-hole)
+        # Internal services the internet reaches: "ip", "ip:port" or "net/len".
+        # Empty: any internal end accepting an internet connection counts.
+        "published_services": [],
+        # Data each end must send before an inbound connection from a listed
+        # address counts as a session (and not a probe).
+        "inbound_session_min_bytes": 1,
+        # Distinct long encoded names one device looks up under one domain in
+        # five minutes before DNS tunnelling is reported.
+        "dns_tunnel_min_names": 3,
+    },
     "migrations": {
         "applied": [],                  # STALE_DEFAULTS already handled
     },
@@ -391,6 +411,8 @@ SETTING_LIMITS = {
     ('gui', 'refresh_rate_ms'): (100, 60000),
     ('gui', 'max_log_lines'): (10, None),
     ('syslog', 'port'): (1, 65535),
+    ('sensor', 'inbound_session_min_bytes'): (1, None),
+    ('sensor', 'dns_tunnel_min_names'): (1, 1000),
 }
 FRACTIONAL_SETTINGS = {
     ('capture', 'pcap_max_file_mb'), ('capture', 'alert_min_free_mb'),
