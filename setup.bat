@@ -12,7 +12,7 @@ REM ============================================================================
 echo.
 echo  ========================================
 echo     NETSENTINEL - Setup Installer
-echo     Network Monitor ^& IDS v1.18.0
+echo     Network Monitor ^& IDS v1.19.0
 echo  ========================================
 echo.
 

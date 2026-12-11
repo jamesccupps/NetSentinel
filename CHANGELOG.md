@@ -1,6 +1,9 @@
 # NetSentinel Changelog
 
-## Unreleased
+## v1.19.0 — Network use by device
+
+**2984 unit tests** plus 14 integration checks. Each device's sites and
+protocols over the last day, written for another program on the PC to read.
 
 - **Network use by device (`activity.enabled`, off by default).** Showing what
   each device on a network uses it for (games, torrents, VPNs, mining) had only
