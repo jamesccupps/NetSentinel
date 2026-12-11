@@ -203,6 +203,9 @@ def parse_args(argv=None):
     parser.add_argument('--review', metavar='DIR',
                         help='review mode for this run: save the traffic behind every '
                              'alert to DIR, for a review bundle')
+    parser.add_argument('--stop', action='store_true',
+                        help='ask the running NetSentinel to stop cleanly, and wait for '
+                             'it to exit (for scripts; run as Administrator)')
     parser.add_argument('--version', action='version',
                         version=f'NetSentinel {APP_VERSION}')
     return parser.parse_args(argv)
@@ -244,6 +247,11 @@ def main(argv=None):
         # elevation request: the old copy, elevated, started this one.
         from src.updater import finish_update
         return finish_update(argv[1], argv[2], argv[3:])
+    if argv[:1] == ['--stop']:
+        # Before the elevation request: a script runs this already elevated, and
+        # a copy started from an elevation prompt could not return its exit code.
+        from src.shutdown import stop_command
+        return stop_command()
     args = parse_args(argv)
 
     logger.info("=" * 60)
@@ -263,6 +271,11 @@ def main(argv=None):
                 logger.warning("Could not elevate (%s). Running in limited mode.", e)
         else:
             logger.warning("Not running as root — packet capture will be limited.")
+
+    # Stopping this copy from outside: NetSentinel --stop, or the exe that
+    # started this one being stopped (src/shutdown.py).
+    from src import shutdown
+    shutdown.watch()
 
     if args.headless:
         return run_headless_mode(args)

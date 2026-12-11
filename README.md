@@ -181,6 +181,28 @@ page cannot read it through DNS rebinding, and every POST also needs a token the
 page reads with its session, so no other site can drive it. `--no-api` runs with
 no listener and no dashboard.
 
+#### Running it as a service, and stopping it
+
+To run headless at startup on Windows, make a scheduled task whose action starts
+`NetSentinel.exe --headless` itself, not through `cmd.exe`. The exe unpacks
+itself and runs NetSentinel in a second process; when the first one is stopped
+(the task stopped, or Stop-Process on it), the second shuts down cleanly,
+saving alerts and everything learnt. Started through `cmd.exe`, stopping the
+task ends only `cmd.exe`, and NetSentinel carries on.
+
+From a script, such as an upgrade, stop it with:
+
+```powershell
+Start-Process NetSentinel.exe -ArgumentList --stop -Wait -PassThru
+```
+
+`--stop` asks every running NetSentinel to stop cleanly and waits up to a
+minute for them to exit, so the exe can be replaced straight after. Its exit
+code is 0 when none is left running, 1 when one still is, and 2 when it was not
+run as Administrator (an elevated NetSentinel takes the request only from
+Administrators and SYSTEM, which could stop it anyway). On Linux, headless
+mode stops cleanly on SIGTERM (`systemctl stop`).
+
 Or build a standalone executable:
 
 ```bash
@@ -617,6 +639,7 @@ NetSentinel/
 │   ├── beaconing.py          # Jitter-tolerant periodicity scoring
 │   ├── dns_analysis.py       # NXDOMAIN bursts, fast-flux, DGA heuristics
 │   ├── headless.py           # Read-only HTTP API for GUI-less operation
+│   ├── shutdown.py           # Clean stop from outside: --stop, the exe's own parent stopped
 │   ├── presentation.py       # Pure formatting/threshold/filter logic (no tkinter)
 │   ├── ipcache.py            # Cached IP address classification
 │   ├── config.py             # Configuration management

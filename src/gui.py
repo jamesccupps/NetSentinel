@@ -886,6 +886,10 @@ class NetSentinelGUI:
                     self._tray = icon
                     self.root.after(150, self._poll_tray)
 
+        # Asked to stop from outside: NetSentinel --stop, or the exe that started
+        # this one stopped (src/shutdown.py).
+        self.root.after(1000, self._poll_stop_request)
+
         # --monitor, which a restart passes when it was monitoring.
         if getattr(self.app, 'start_on_launch', False):
             self.root.after(300, self._toggle_monitoring)
@@ -3979,6 +3983,14 @@ class NetSentinelGUI:
     def _quit(self):
         self._shutdown()
         self.root.destroy()
+
+    def _poll_stop_request(self):
+        """Quit, as the tray's Quit does, once asked to from outside."""
+        from src import shutdown
+        if shutdown.requested.is_set():
+            self._quit()
+            return
+        self.root.after(1000, self._poll_stop_request)
 
     # ─── Updates (src/updater.py) ────────────────────────────────────────
 

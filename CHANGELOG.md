@@ -1,5 +1,19 @@
 # NetSentinel Changelog
 
+## Unreleased
+
+- **NetSentinel stops cleanly when its task is stopped, and `--stop` stops it
+  from a script.** Upgrading a server's NetSentinel, stopping its scheduled task
+  ended only the process the task started, and both NetSentinel.exe processes
+  carried on until killed by hand, losing whatever was not saved yet. The exe is
+  a PyInstaller onefile build: it unpacks itself and runs NetSentinel in a
+  second process, which nothing told when the first was stopped. Now that
+  second process watches the first and shuts down cleanly when it goes, as the
+  tray's Quit does, and `NetSentinel.exe --stop` asks every running copy to stop
+  and waits for them to exit. Only Administrators and SYSTEM can ask an elevated
+  copy. On Linux, headless mode stops cleanly on SIGTERM. See the README's
+  "Running it as a service, and stopping it".
+
 ## v1.19.0 — Network use by device
 
 **2984 unit tests** plus 14 integration checks. Each device's sites and

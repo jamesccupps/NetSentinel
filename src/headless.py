@@ -91,7 +91,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from src import presentation, __version__
+from src import presentation, shutdown, __version__
 
 WEBUI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'webui')
 STATIC_FILES = {
@@ -1037,6 +1037,30 @@ def _str_param(params, name):
     return values[0].strip().upper() if name == 'severity' else values[0].strip()
 
 
+def _stop_on_sigterm():
+    """Off Windows, SIGTERM (systemd stopping the service) is a clean stop, as
+    Ctrl-C is; by default it ended the process with nothing saved. Returns the
+    handler it replaced, or None."""
+    import signal
+    if os.name == 'nt' or threading.current_thread() is not threading.main_thread():
+        return None
+    try:
+        return signal.signal(signal.SIGTERM,
+                             lambda signum, frame: shutdown.request('SIGTERM'))
+    except (ValueError, OSError):
+        return None
+
+
+def _restore_sigterm(previous):
+    if previous is None:
+        return
+    import signal
+    try:
+        signal.signal(signal.SIGTERM, previous)
+    except (ValueError, OSError):
+        pass
+
+
 def run_headless(app, host='127.0.0.1', port=DEFAULT_PORT, serve_api=True):
     """
     Start monitoring with no GUI and block until interrupted.
@@ -1061,8 +1085,13 @@ def run_headless(app, host='127.0.0.1', port=DEFAULT_PORT, serve_api=True):
                   f"  {server.open_url(reusable=True)}", flush=True)
 
         logger.info("Running headless. Press Ctrl-C to stop.")
-        while True:
-            time.sleep(1)
+        previous = _stop_on_sigterm()
+        try:
+            while not shutdown.requested.is_set():
+                time.sleep(1)
+        finally:
+            _restore_sigterm(previous)
+        return 0
     except KeyboardInterrupt:
         logger.info("Interrupted — shutting down.")
         return 0
