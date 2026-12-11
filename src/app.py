@@ -184,6 +184,21 @@ class NetSentinelApp:
             raw_packet_callback=self._on_raw_packet,
         )
 
+        # Network use by device (opt-in): data/activity.json, the last 24 hours
+        # of each device's sites and protocols, for a program on this PC.
+        self.activity = None
+        if self.config.get('activity', 'enabled', default=False):
+            from src import __version__
+            from src.activity import ActivityTracker, STATE_FILE as ACTIVITY_FILE
+            self.activity = ActivityTracker(
+                self.config, sensor=self.ids_engine.sensor,
+                own_addresses=self._own_addresses,
+                is_tor_relay=self.threat_intel.is_tor_relay,
+                path=os.path.join(DB_DIR, ACTIVITY_FILE), version=__version__)
+            self.capture_engine.observer = self.activity.observe
+            logger.info("Network use by device is on: written to %s every 5 minutes.",
+                        self.activity.path)
+
         # The dashboard's charts: a day of traffic rates, sampled every 5 s.
         from src.metrics_history import MetricsHistory
         self.metrics_history = MetricsHistory(self._history_counters)
@@ -939,6 +954,9 @@ class NetSentinelApp:
             exposures = getattr(self, 'exposures', None)
             if exposures is not None:
                 exposures.save()        # at most every 30 seconds, and only when changed
+            activity = getattr(self, 'activity', None)
+            if activity is not None:
+                activity.maybe_write()  # every 5 minutes
             try:
                 # Only packets from the interval just elapsed. _packet_window is a
                 # rolling buffer that is never cleared, so passing all of it while
@@ -1212,6 +1230,8 @@ class NetSentinelApp:
             self.exposures.save(force=True)
         except Exception as e:
             logger.debug("Exposures save error: %s", e)
+        if getattr(self, 'activity', None) is not None:
+            self.activity.write()
         try:
             self.pcap_writer.cleanup()
         except Exception as e:

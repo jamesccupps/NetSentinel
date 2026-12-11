@@ -1,5 +1,19 @@
 # NetSentinel Changelog
 
+## Unreleased
+
+- **Network use by device (`activity.enabled`, off by default).** Showing what
+  each device on a network uses it for (games, torrents, VPNs, mining) had only
+  the gateway's flow log to go on, where about a quarter of the flows carry a
+  name: a UniFi gateway knows names only from the lookups it answers itself.
+  NetSentinel sees the lookups, the TLS and QUIC server names and the HTTP Hosts
+  on the wire, so it now writes `data/activity.json` every 5 minutes for a
+  program on the same PC: per device, the last 24 hours of the sites it named
+  with the data sent to each, and BitTorrent, WireGuard, OpenVPN, Tor, Stratum
+  mining and mining pools told apart by their traffic. It records what everyone
+  on the network visits, so it is off until turned on, and nothing in it leaves
+  the PC. See the README's "Network use by device".
+
 ## v1.18.0 — Network sensor mode
 
 **2939 unit tests** plus 14 integration checks. Network sensor mode for a

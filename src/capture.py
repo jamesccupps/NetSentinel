@@ -11,6 +11,7 @@ import time
 import logging
 from collections import OrderedDict, defaultdict, deque
 
+from src.activity import HEAD_BYTES
 from src.sensor import (
     ConnectionTracker, PublishedServices, sensor_mode, transport_payload_length,
 )
@@ -163,7 +164,7 @@ class PacketInfo:
         'arp_op', 'arp_hwsrc', 'icmp_type',
         'http_method', 'http_host', 'http_path', 'app_protocol',
         'sample_weight', 'server_port', 'account_only',
-        '_raw_payload', '_tls_certs', '_initiator', '_opens', '_conn',
+        '_raw_payload', '_tls_certs', '_initiator', '_opens', '_conn', '_head',
     ]
 
     def __init__(self):
@@ -225,6 +226,8 @@ class PacketInfo:
         self._initiator = 0
         self._opens = False
         self._conn = None
+        # The payload's first bytes, while network use is recorded (src/activity.py).
+        self._head = b''
 
     def to_dict(self):
         return {attr: getattr(self, attr) for attr in self.__slots__ if not attr.startswith('_')}
@@ -642,6 +645,9 @@ class CaptureEngine:
         self.config = config
         self.packet_callback = packet_callback
         self.raw_packet_callback = raw_packet_callback  # For PCAP writer
+        # Told of every packet, before sampling (src/activity.py: network use).
+        # Set, the payload's first bytes are kept for it too.
+        self.observer = None
         self._running = False
         # Each run gets its own stop event, and every thread of that run waits on
         # it. One shared flag let a quick stop()+start() revive the old run's
@@ -1084,6 +1090,8 @@ class CaptureEngine:
         # This is a tiny fraction of traffic.
         if info.dst_port in _CREDENTIAL_PORTS or info.src_port in _CREDENTIAL_PORTS:
             info._raw_payload = payload
+        if self.observer is not None:
+            info._head = payload[:HEAD_BYTES]
 
         if info.protocol == 'TCP':
             # TLS handshakes. A separate test from the one above, not an elif: 8443
@@ -1268,6 +1276,15 @@ class CaptureEngine:
                                 if key in self.flows:
                                     self.flows[key].add_packet(pkt_info)
                             self.stats['flows_active'] = len(self.flows)
+
+                        # Every packet, the shed and sampled-out ones too: it
+                        # counts bytes.
+                        observer = self.observer
+                        if observer is not None:
+                            try:
+                                observer(pkt_info)
+                            except Exception as e:
+                                logger.debug("Packet observer error: %s", e)
 
                         if getattr(pkt_info, 'account_only', False):
                             self._shed_packets += 1

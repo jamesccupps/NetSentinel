@@ -355,6 +355,16 @@ DEFAULT_CONFIG = {
         # five minutes before DNS tunnelling is reported.
         "dns_tunnel_min_names": 3,
     },
+    "activity": {
+        # Network use by device: the sites each device names (lookups, TLS and
+        # QUIC server names, HTTP Host) with the data sent to each, and
+        # BitTorrent, WireGuard, OpenVPN, Tor and mining by their traffic,
+        # written to data/activity.json every 5 minutes for the last 24 hours,
+        # for a program on this PC to read (src/activity.py). Off by default:
+        # it records what everyone on the network visits. Applies at the next start.
+        "enabled": False,
+        "max_hostnames": 300,           # Per device in the file, the busiest kept
+    },
     "migrations": {
         "applied": [],                  # STALE_DEFAULTS already handled
     },
@@ -413,6 +423,7 @@ SETTING_LIMITS = {
     ('syslog', 'port'): (1, 65535),
     ('sensor', 'inbound_session_min_bytes'): (1, None),
     ('sensor', 'dns_tunnel_min_names'): (1, 1000),
+    ('activity', 'max_hostnames'): (10, 5000),
 }
 FRACTIONAL_SETTINGS = {
     ('capture', 'pcap_max_file_mb'), ('capture', 'alert_min_free_mb'),
