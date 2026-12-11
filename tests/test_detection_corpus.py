@@ -630,6 +630,19 @@ class TestAttacksStillAlertOnAMirror(unittest.TestCase):
                                     port=40000 + i) for i in range(5)))
         self.assertRaised(verified(sensor.alerts), 'DNS-TUNNEL', 'HIGH')
 
+    def test_a_dns_tunnel_from_a_device_posing_as_a_resolver(self):
+        """Answers sent to three devices unasked do not make it a resolver,
+        whose own lookups would not be judged."""
+        sensor = mirror.Sensor(self)
+        for i in range(3):
+            sensor.feed(mirror.udp(mirror.PHONE, 53, f'10.1.0.{20 + i}', 50000 + i,
+                                   ts=T0 + i, dns_query='example.com', dns_rcode=0,
+                                   dns_answers=('192.0.2.1',)))
+        sensor.feed(*(mirror.lookup(mirror.PHONE, mirror.ROUTER_A,
+                                    f'{encoded(40, i)}.t.tunnel-domain.example', T0 + 10 + i,
+                                    port=40000 + i) for i in range(5)))
+        self.assertRaised(verified(sensor.alerts), 'DNS-TUNNEL', 'HIGH')
+
     def test_a_dga_burst_from_a_device(self):
         sensor = mirror.Sensor(self, router_ips=[mirror.ROUTER_A])
         for i, label in enumerate(mirror.DGA):

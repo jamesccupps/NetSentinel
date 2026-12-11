@@ -1161,7 +1161,7 @@ class IDSEngine:
             requester = pkt_info.dst_ip or pkt_info.src_ip
             forwarded = False
             if self.sensor is not None:
-                if pkt_info.src_port == 53:
+                if pkt_info.src_port == 53 and self._answers_a_query(pkt_info):
                     self.sensor.note_dns_answer(pkt_info.src_ip, requester)
                 forwarded = pkt_info.dns_rcode != 0 and self.sensor.is_dns_forwarder(requester)
             for finding in () if forwarded else self.dns_monitor.observe_response(
@@ -1729,6 +1729,17 @@ class IDSEngine:
             return None
         conn = getattr(pkt_info, '_conn', None)
         return conn.initiator[0] if conn is not None else None
+
+    @staticmethod
+    def _answers_a_query(pkt_info):
+        """A DNS answer on a connection its receiver started, having sent
+        something: the reply to a query that was seen. Any host can send answers
+        nobody asked for, and three of those to three devices made it a
+        "resolver" whose own lookups were no longer judged for tunnelling, DGA
+        or floods."""
+        conn = getattr(pkt_info, '_conn', None)
+        return (conn is not None and getattr(pkt_info, '_initiator', 0) < 0
+                and conn.init_packets > 0)
 
     def _sensor_session(self, pkt_info):
         """Whether this packet's connection has carried data both ways (a TCP

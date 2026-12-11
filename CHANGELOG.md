@@ -15,8 +15,8 @@
   a port scan; alerts read the way the connection went; a router's MAC and
   addresses (configured, or the pinned gateway's and what it answers for in ARP)
   are not "one MAC, many addresses", and each of its addresses is pinned; a
-  resolver's lookups (configured, the routers', or learnt) are its clients', not
-  its own DGA or tunnel; one long encoded name is not tunnelling until a device
+  resolver's lookups (configured, the routers', or learnt from the queries it
+  answers, never from answers alone) are its clients', not its own DGA or tunnel; one long encoded name is not tunnelling until a device
   sends three; STUN on port 53 is not DNS; a listed address probing a published
   service without a session is one LOW alert an hour, and a session (data both
   ways) stays HIGH; known-bad ports between two devices of the network are LOW

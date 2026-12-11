@@ -355,8 +355,9 @@ def _addresses(values, setting):
     return frozenset(out)
 
 
-# A host on this network answering DNS for this many others is a resolver, and
-# its own lookups are theirs.
+# A host on this network answering the DNS queries of this many others is a
+# resolver, and its own lookups are theirs. Only answers to queries seen count
+# (IDSEngine._answers_a_query): any host can send answers nobody asked for.
 RESOLVER_MIN_CLIENTS = 3
 _MAX_LEARNED = 256
 
@@ -424,7 +425,8 @@ class SensorContext:
 
     # DNS
     def note_dns_answer(self, server, client):
-        """A DNS answer from server (port 53) to client."""
+        """A DNS answer from server (port 53) to client, to a query of the
+        client's that was seen."""
         if not server or not client or server in self._resolvers or server == client:
             return
         if not (is_private(server) and is_private(client)):

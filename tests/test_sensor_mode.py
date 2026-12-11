@@ -532,11 +532,26 @@ class TestResolvers(unittest.TestCase):
     def test_a_resolver_is_learnt_from_answering_others(self):
         sensor = Sensor(self)
         for i, client in enumerate(('10.1.0.20', '10.1.0.21', '10.2.0.22')):
-            sensor.feed(udp('10.1.0.5', 53, client, 50000 + i, ts=T0 + i,
+            sensor.feed(lookup(client, '10.1.0.5', 'example.com', T0 + i, port=50000 + i),
+                        udp('10.1.0.5', 53, client, 50000 + i, ts=T0 + i,
                             dns_query='example.com', dns_rcode=0, dns_answers=('192.0.2.1',)))
         self.assertTrue(sensor.ids.sensor.is_dns_forwarder('10.1.0.5'))
         self.burst(sensor, '9.9.9.9', '10.1.0.5')
         self.assertNotIn('DNS-NXDOMAIN-BURST', sensor.rules())
+
+    def test_answers_nobody_asked_for_make_no_resolver(self):
+        """Answers alone, which any host can send, made a device a "resolver",
+        and a resolver's own lookups are not judged: three unasked answers, and
+        its DNS tunnel went unreported."""
+        from test_dns_tunnel import encoded
+        sensor = Sensor(self)
+        for i, client in enumerate(('10.1.0.20', '10.1.0.21', '10.2.0.22')):
+            sensor.feed(udp(PHONE, 53, client, 50000 + i, ts=T0 + i,
+                            dns_query='example.com', dns_rcode=0, dns_answers=('192.0.2.1',)))
+        self.assertFalse(sensor.ids.sensor.is_dns_forwarder(PHONE))
+        sensor.feed(*(lookup(PHONE, ROUTER_A, f'{encoded(40, i)}.t.tunnel-domain.example',
+                             T0 + 10 + i, port=40000 + i) for i in range(5)))
+        self.assertIn('DNS-TUNNEL', sensor.rules())
 
     def test_a_resolvers_forwarded_lookups_are_not_its_tunnel(self):
         from test_dns_tunnel import encoded

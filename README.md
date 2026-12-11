@@ -327,7 +327,7 @@ capture adapter in `capture.interface`:
 | `mode` | `host` | `host`: this computer's own traffic, as always. `network`: a mirror port |
 | `router_macs` | `[]` | The routers' MACs. The gateway MAC NetSentinel pins (this computer's own gateway's) counts without being listed |
 | `router_ips` | `[]` | The routers' addresses on each network. Also learnt: every address a router's MAC answers for in ARP |
-| `dns_servers` | `[]` | Servers that look names up for other hosts (a domain controller, a Pi-hole). The routers' addresses count too, and so does any host here seen answering DNS for three others |
+| `dns_servers` | `[]` | Servers that look names up for other hosts (a domain controller, a Pi-hole). The routers' addresses count too, and so does any host here seen answering the DNS queries of three others (answers no one asked for do not count) |
 | `published_services` | `[]` | What the internet can reach here (port forwards, a DMZ): `"address"`, `"address:port"`, `"[IPv6]:port"` or `"network/length"` (a server's container addresses). Empty: whatever accepts a connection from the internet counts |
 | `inbound_session_min_bytes` | 1 | Data each end must send before a connection from a listed address counts as a session |
 | `dns_tunnel_min_names` | 3 | Different long encoded names one device looks up under one domain in five minutes before DNS tunnelling is reported |
