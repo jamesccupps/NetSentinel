@@ -1,6 +1,9 @@
 # NetSentinel Changelog
 
-## Unreleased
+## v1.19.2 — Fewer fast-flux false alarms
+
+**3006 unit tests** plus 14 integration checks. The NTP Pool and
+Microsoft 365's own domain no longer look like fast-flux hosting.
 
 - **No more fast-flux alarms for the NTP Pool or Microsoft 365.** On one
   network, 55 of 57 HIGH "Fast-Flux Hosting" alarms in three days were NTP Pool
