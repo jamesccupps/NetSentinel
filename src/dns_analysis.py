@@ -76,6 +76,15 @@ FLUX_WINDOW_SEC = 900
 FLUX_MIN_NETWORKS = 4
 # A name reported once is not reported again for this long.
 FLUX_REPORT_HOLD_SEC = 3600
+# Names whose answers rotate through servers in unrelated networks by design,
+# which is the fast-flux shape. The NTP Pool answers with four of its
+# volunteers' time servers, a different four every couple of minutes, out of
+# thousands of networks: 0.ubnt.pool.ntp.org, which UniFi devices set their
+# clocks from, was 53 of 57 DNS-FAST-FLUX alerts in three days at one site.
+# Only the pool's own name servers answer for names under it, so a flux
+# network cannot borrow it. The name itself must be under one; a CNAME into
+# one does not count, since a name keeps every CNAME it was ever given.
+FLUX_ROTATORS = frozenset({'pool.ntp.org'})
 
 # One address answering for this many unrelated registrable domains.
 SHARED_IP_DOMAIN_COUNT = 25
@@ -288,6 +297,8 @@ class DnsResponseMonitor:
         if entry['ttl'] > FLUX_TTL_CEILING:
             # Many addresses with a long TTL is ordinary load balancing.
             return None
+        if _under(name, FLUX_ROTATORS):
+            return None
         owners = {}
         for a in live:
             owner = None
@@ -399,6 +410,11 @@ def _looks_like_address(value):
         return True
     parts = value.split('.')
     return len(parts) == 4 and all(p.isdigit() and len(p) <= 3 for p in parts)
+
+
+def _under(name, suffixes):
+    """Whether name is one of suffixes or a name below one."""
+    return any(name == s or name.endswith('.' + s) for s in suffixes)
 
 
 def _network_of(address):

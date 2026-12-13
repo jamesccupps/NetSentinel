@@ -1,5 +1,22 @@
 # NetSentinel Changelog
 
+## Unreleased
+
+- **No more fast-flux alarms for the NTP Pool or Microsoft 365.** On one
+  network, 55 of 57 HIGH "Fast-Flux Hosting" alarms in three days were NTP Pool
+  names (`0.ubnt.pool.ntp.org` and the like) that devices set their clocks from.
+  The pool answers with four of its volunteers' time servers, a different four
+  each time, from thousands of networks, which is the shape the rule looks for.
+  Names under `pool.ntp.org` are now skipped: only the pool's own name servers
+  answer for them, so a fast-flux network cannot hide there. The name itself has
+  to be under it; a CNAME into the pool does not count. One of the other two
+  was Outlook's name under `cloud.microsoft`, Microsoft 365's own domain, which
+  is now listed with Microsoft's other first-party domains. The last was a
+  website on 16 addresses in five /16s, with GeoIP off. Without GeoIP,
+  NetSentinel counts a name's networks by /16, so one company's few address
+  blocks can look like unrelated networks; with GeoIP on, it counts them by
+  owner.
+
 ## v1.19.1 — Stopping cleanly
 
 **3001 unit tests** plus 14 integration checks. NetSentinel stops cleanly

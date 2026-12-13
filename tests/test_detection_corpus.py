@@ -519,6 +519,28 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
         dns_answer(ids, 's.console.ads.example', pool, 37, T0 + 400)
         self.assertNotIn('DNS-FAST-FLUX', [a.rule_id for a in alerts])
 
+    def test_devices_setting_their_clocks_from_the_ntp_pool(self):
+        """53 HIGH "Fast-Flux Hosting" in three days: UniFi devices looking up
+        0.ubnt.pool.ntp.org, four volunteers' time servers an answer, a different
+        four each time, "16 different addresses in 16 unrelated networks"."""
+        ids, alerts = ping_engine()
+        servers = [f'{40 + k * 9}.{100 + k}.{k}.5' for k in range(16)]
+        for i in range(30):
+            answer = [servers[(i * 4 + k) % 16] for k in range(4)]
+            dns_answer(ids, '0.ubnt.pool.ntp.org', answer, 108, T0 + i * 120)
+        self.assertNotIn('DNS-FAST-FLUX', [a.rule_id for a in alerts])
+
+    def test_outlook_on_microsoft_365s_own_domain(self):
+        """A HIGH "Fast-Flux Hosting" with GeoIP off: Outlook's service name under
+        cloud.microsoft, 16 addresses in four of Microsoft's /16s, TTL 10."""
+        ids, alerts = ping_engine()
+        blocks = ['40.97', '40.99', '40.104', '52.96']
+        for i in range(8):
+            answer = [f'{blocks[(i + k) % 4]}.{i}.{k + 1}' for k in range(2)]
+            dns_answer(ids, 'atm2.outlook.mira.tm.svc.cloud.microsoft', answer, 10,
+                       T0 + i * 60)
+        self.assertNotIn('DNS-FAST-FLUX', [a.rule_id for a in alerts])
+
     def test_an_ad_servers_expired_certificate_every_hour(self):
         """An expired certificate on an ad exchange's sync server, filed under this
         PC at a new random port each time: a new exposure every hour."""

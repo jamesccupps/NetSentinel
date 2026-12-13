@@ -281,6 +281,29 @@ class TestFastFlux(unittest.TestCase):
         self.assertEqual([f['type'] for f in findings], ['fast_flux'])
         self.assertEqual(findings[0]['largest_single_answer'], 5)
 
+    def test_the_ntp_pool_is_not_flux(self):
+        """The NTP Pool rotates its volunteers' servers all over the internet."""
+        addresses = [f'{60 + i}.184.{i}.{i}' for i in range(20)]
+        for name in ('pool.ntp.org', '0.pool.ntp.org', '0.ubnt.pool.ntp.org'):
+            self.assertEqual(self._flux(None, addresses, name), [], name)
+
+    def test_names_only_like_the_ntp_pool_are_still_flux(self):
+        addresses = [f'{60 + i}.184.{i}.{i}' for i in range(20)]
+        for name in ('pool.ntp.org.flux.example', 'fakepool.ntp.org'):
+            self.assertEqual(len(self._flux(None, addresses, name)), 1, name)
+
+    def test_a_cname_into_the_ntp_pool_does_not_exempt_a_name(self):
+        """A flux network's name server could answer once with a CNAME into the
+        pool, and the name keeps that CNAME for as long as it is looked up."""
+        m = DnsResponseMonitor()
+        m.cdn_check = lambda *a: False
+        findings = m.observe_response('192.168.1.50', 'time.flux.example', 0,
+                                      ['0.pool.ntp.org', '60.184.0.1'], 60, T0)
+        for i in range(1, 20):
+            findings += m.observe_response('192.168.1.50', 'time.flux.example', 0,
+                                           [f'{60 + i}.184.{i}.{i}'], 60, T0 + i * 10)
+        self.assertEqual([f['type'] for f in findings], ['fast_flux'])
+
     def test_one_company_under_two_as_numbers_is_one_network(self):
         from src.dns_analysis import _distinct_networks
         owners = {'60.1.1.1': 'AS64496 Example Hosting GmbH', '60.1.1.2': 'AS64497 Example',

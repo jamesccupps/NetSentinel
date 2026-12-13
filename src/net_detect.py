@@ -379,6 +379,9 @@ KNOWN_CLOUD_DOMAINS = {
     'onenote.com', 'sharepoint.com', 'onedrive.com', 'live.net',
     'windows.net', 'trafficmanager.net', 'msecnd.net', 'aspnetcdn.com',
     'xbox.com', 'xboxlive.com', 'linkedin.com', 'licdn.com',
+    # Microsoft 365's own domain. .microsoft is Microsoft's brand TLD: nobody
+    # else can have a name under it.
+    'cloud.microsoft',
 
     # ─── Apple ───────────────────────────────────────────────
     'apple.com', 'icloud.com', 'mzstatic.com', 'apple-dns.net',
