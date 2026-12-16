@@ -37,7 +37,8 @@ import test_sensor_mode as mirror  # noqa: E402
 from test_snmp_community import snmp, sweep  # noqa: E402
 from test_third_review import T0, DAY, http_get, tcp, udp  # noqa: E402
 from test_upload_history import engine as upload_engine, exfil, upload  # noqa: E402
-from test_verifier_evidence import connect, engine as cloud_engine, resolve  # noqa: E402
+from test_verifier_evidence import (GOOGLE, MICROSOFT, UNSIGNED, checked_upload,  # noqa: E402
+                                    connect, engine as cloud_engine, resolve)
 
 PC = '192.168.10.32'
 GATEWAY = '192.168.10.1'
@@ -281,6 +282,22 @@ class TestAttacksStillAlert(unittest.TestCase):
         [alert] = exfil(alerts)
         self.assertTrue(alert.evidence['first_large_upload'])
 
+    def test_an_upload_to_the_attackers_own_cloud_drive(self):
+        """"[FALSE POSITIVE]" LOW on the destination's name alone: an unsigned
+        program's 4 GB to Dropbox, rclone's 6 GB to a CloudFront endpoint,
+        PowerShell's 900 MB to Discord's CDN, curl's 3 GB to GitHub's."""
+        for process, mb, name, signature in (
+                ('updater_x.exe', 4000, 'www.dropbox.com', UNSIGNED),
+                ('rclone.exe', 6000, 'd1a2b3c4example.cloudfront.net', UNSIGNED),
+                ('powershell.exe', 900, 'media.discordapp.net', MICROSOFT),
+                ('curl.exe', 3000, 'objects.githubusercontent.com', MICROSOFT),
+                ('Unknown', 150, 'drive.google.com', None)):
+            with self.subTest(process=process):
+                alert = checked_upload(process, mb, name, signature=signature)
+                self.assertRaised([alert], 'DATA-EXFIL', 'HIGH')
+                self.assertNotIn('FALSE_POSITIVE',
+                                 alert.evidence['alert_verification']['verdict'])
+
     def test_an_upload_marked_real_is_not_learnt(self):
         ids, alerts = upload_engine()
         upload(ids, 1.2, process='rclone.exe')
@@ -471,6 +488,17 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
         for day in range(4):
             upload(ids, 1.2 + day * 0.4, ts=T0 + day * DAY)
         self.assertEqual(len(exfil(alerts)), 1)
+
+    def test_a_sync_clients_first_big_upload_to_its_makers_service(self):
+        """OneDrive to SharePoint and Google Drive to Google: the program's
+        signature verifies and the name is one only its maker holds."""
+        for process, name, signature in (
+                ('OneDrive.exe', 'example-my.sharepoint.com', MICROSOFT),
+                ('GoogleDriveFS.exe', 'www.googleapis.com', GOOGLE),
+                ('Dropbox.exe', 'block.dropbox.com', dict(publisher='CN="Dropbox, Inc"'))):
+            with self.subTest(process=process):
+                alert = checked_upload(process, 6000, name, signature=signature)
+                self.assertEqual(sev(alert), 'LOW')
 
     def test_a_backup_of_about_the_same_size_every_night(self):
         """The first night is reported; the nights after it are its usual."""

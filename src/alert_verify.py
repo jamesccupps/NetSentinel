@@ -53,7 +53,11 @@ KNOWN_SCANNER_IPS_DOMAINS = {
     'internet-census.org',
 }
 
-# Known backup/sync/update services that generate large legitimate transfers
+# Known backup/sync/update services that generate large legitimate transfers.
+# Only names their provider holds: cloudfront.net, objects.githubusercontent.com,
+# cdn.discordapp.com, media.discordapp.net and dl.dropboxusercontent.com were
+# here, and anyone has an endpoint or a file under those
+# (net_detect.TENANT_NAMED_DOMAINS), so an upload to one is no known service.
 KNOWN_TRANSFER_SERVICES = {
     'windowsupdate.com', 'download.microsoft.com', 'delivery.mp.microsoft.com',
     'officecdn.microsoft.com', 'update.microsoft.com',
@@ -61,14 +65,13 @@ KNOWN_TRANSFER_SERVICES = {
     'swcdn.apple.com', 'updates.cdn-apple.com', 'appldnld.apple.com',
     'steampowered.com', 'steamcontent.com', 'content.steampowered.com',
     'epicgames-download1.akamaized.net', 'download.epicgames.com',
-    'dropbox.com', 'dl.dropboxusercontent.com',
+    'dropbox.com',
     'onedrive.live.com', 'skyapi.onedrive.live.com',
     'icloud-content.com',
     'drive.google.com', 'docs.google.com',
-    'github.com', 'objects.githubusercontent.com',
+    'github.com',
     'releases.ubuntu.com', 'archive.ubuntu.com',
-    'cdn.discordapp.com', 'media.discordapp.net',
-    'akamai.net', 'akamaized.net', 'cloudfront.net',
+    'akamai.net', 'akamaized.net',
     'fbcdn.net',
 }
 
@@ -572,10 +575,12 @@ class AlertVerifier:
             return {'score': 3, 'reason': f"{process} failed its checks: "
                                           f"{result.get('summary', '')}"}
         if sig.get('valid') and checks.get('trusted_publisher'):
-            return {'score': -2, 'reason': f"Sent by {process}, signed by {publisher}"}
+            return {'score': -2, 'vouches': True,
+                    'reason': f"Sent by {process}, signed by {publisher}"}
         if sig.get('valid'):
-            return {'score': -1, 'reason': f"Sent by {process}, signed by {publisher} "
-                                           f"(a publisher NetSentinel does not list)"}
+            return {'score': -1, 'vouches': True,
+                    'reason': f"Sent by {process}, signed by {publisher} "
+                              f"(a publisher NetSentinel does not list)"}
         if sig.get('signed'):
             return {'score': 3, 'reason': f"{process} carries a signature that does not "
                                           f"verify: forged or tampered"}
@@ -604,8 +609,18 @@ class AlertVerifier:
             if ev_domains and ev_domains != ['No domain — direct IP']:
                 dst_domains = set(ev_domains)
 
+        # A name anyone can have (a CloudFront endpoint, a storage account, a
+        # file on Discord's CDN) says nothing about who receives the upload.
+        anyones = sorted(d for d in dst_domains if tenant_named_suffix(d))
+        providers = sorted(d for d in dst_domains if not tenant_named_suffix(d))
+        if anyones:
+            reasoning.append(
+                f"{anyones[0]} is a name anyone can have under "
+                f"{tenant_named_suffix(anyones[0])}: it says nothing about who "
+                f"receives the upload")
+
         is_known_service = False
-        for domain in dst_domains:
+        for domain in providers:
             for known in KNOWN_TRANSFER_SERVICES:
                 if domain == known or domain.endswith('.' + known):
                     is_known_service = True
@@ -614,7 +629,7 @@ class AlertVerifier:
             if is_known_service:
                 break
 
-        if self.net_env and any(self.net_env.is_known_cloud_domain(d) for d in dst_domains):
+        if self.net_env and any(self.net_env.is_known_cloud_domain(d) for d in providers):
             reasoning.append("Destination is recognized cloud/CDN provider")
             score -= 2
 
@@ -631,11 +646,13 @@ class AlertVerifier:
         # Process context: the program's signature where it can be checked, its
         # name only where it cannot. A name proves nothing; malware borrows them.
         program = self._exfil_program(evidence, process)
+        vouched = False
         if process.lower() in UPLOAD_TOOLS:
             reasoning.append(f"Sent by {process}, a general-purpose tool attackers upload "
                              f"with, so its signature says nothing about the upload")
             score += 1
         elif program is not None:
+            vouched = bool(program.get('vouches'))
             reasoning.append(program['reason'])
             score += program['score']
         elif process.lower() in KNOWN_TRANSFER_PROCESSES:
@@ -678,6 +695,17 @@ class AlertVerifier:
             if ti_result:
                 reasoning.append(f"Destination in threat feed: {ti_result['category']}")
                 score += 3
+
+        # Where an upload goes is the sender's to choose, and an attacker's own
+        # Dropbox or Google Drive account has the service's name; a program's
+        # name is the sender's to choose too. Neither takes an upload to LOW
+        # (it used to be a false positive on the name alone, whatever sent
+        # it): only a program whose signature verifies, and that is not a
+        # general-purpose tool, can be lowered.
+        if score < 0 and not vouched:
+            reasoning.append("Not lowered: nothing checked vouches for the program that "
+                             "sent this, and a destination's name is anyone's to use")
+            score = 0
 
         if score <= -3:
             verdict = AlertVerdict.FALSE_POSITIVE

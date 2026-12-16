@@ -91,6 +91,64 @@ def connect(ids, sni='', address=C2):
                            protocol='TCP', flags='PA', tls_sni=sni))
 
 
+class _Signature:
+    """A process verifier that answers with the signature it is given. Nothing
+    is run: no PowerShell, no file is read."""
+
+    def __init__(self, publisher='', valid=True, trusted=False, verdict='LIKELY_SAFE'):
+        signed = bool(publisher)
+        self.asked = []
+        self.result = {'verdict': verdict, 'summary': '', 'checks': {
+            'digital_signature': {'signed': signed, 'valid': signed and valid,
+                                  'publisher': publisher},
+            'trusted_publisher': signed and valid and trusted}}
+
+    def verify_process(self, process_name=None, pid=None, exe_path=None):
+        self.asked.append((process_name, pid))
+        return self.result
+
+
+MICROSOFT = dict(publisher='CN=Microsoft Corporation, O=Microsoft Corporation', trusted=True)
+GOOGLE = dict(publisher='CN=Google LLC, O=Google LLC', trusted=True)
+UNSIGNED = dict(publisher='')
+
+
+class _Names:
+    """An engine whose DNS answers gave the destination these names."""
+
+    def __init__(self, *names):
+        self.names = set(names)
+
+    def _vouched_domains_for_ip(self, ip):
+        return set(self.names)
+
+    def _get_domains_for_ip(self, ip):
+        return set(self.names)
+
+
+def checked_upload(process, mb, *names, signature=None, **evidence):
+    """A DATA-EXFIL alert for process's first large upload to an address with
+    these names, after the verifier has been over it."""
+    from src.alert_verify import AlertVerifier
+    from src.ids_engine import Alert
+    alert = Alert('DATA-EXFIL', 'HIGH', 'Large Data Transfer', 'd', src_ip=PC, dst_ip=C2,
+                  evidence={'destination_ip': C2, 'megabytes_transferred': mb,
+                            'process': process, 'pid': 4242, 'first_large_upload': True,
+                            **evidence})
+    verifier = AlertVerifier(reset_config(), net_env=cloud_env(),
+                             process_verifier=_Signature(**signature) if signature else None)
+    verifier.verify_alert(alert, ids_engine=_Names(*names))
+    return alert
+
+
+def verdict_of(alert):
+    return alert.evidence['alert_verification']['verdict']
+
+
+def reasons(alert):
+    return ' '.join(alert.evidence['alert_verification']['reasoning'])
+
+
 def raised(alerts, rule):
     return [a for a in alerts if a.rule_id == rule]
 
@@ -190,6 +248,82 @@ class TestTenantNamedCloudNames(unittest.TestCase):
         ids.inspect_packet(pkt(src_ip=PC, dst_ip=RESOLVER, src_port=53001, dst_port=53,
                                protocol='UDP', dns_query='docs.google.com'))
         self.assertEqual(raised(alerts, 'THREAT-INTEL-DOMAIN'), [])
+
+
+class TestWhereAnUploadWent(unittest.TestCase):
+    """DATA-EXFIL was a false positive on the destination's name alone: a known
+    transfer service was -3 and a "known cloud" name -2, and nothing an upload
+    tool or an unsigned program scored outweighed both."""
+
+    LOWERED = ('FALSE_POSITIVE', 'LIKELY_FALSE_POSITIVE')
+
+    def assertStillLoud(self, alert):
+        self.assertNotIn(verdict_of(alert), self.LOWERED, reasons(alert))
+        self.assertEqual(sev(alert), 'HIGH')
+        self.assertEqual(alert.title, alert.title.replace('[FALSE POSITIVE]', '')
+                         .replace('[LIKELY SAFE]', ''))
+
+    def test_the_four_uploads_the_review_found(self):
+        tool = dict(MICROSOFT)
+        for process, mb, name, signature in (
+                ('updater_x.exe', 4000, 'www.dropbox.com', UNSIGNED),
+                ('rclone.exe', 6000, 'd1a2b3c4example.cloudfront.net', UNSIGNED),
+                ('powershell.exe', 900, 'media.discordapp.net', tool),
+                ('curl.exe', 3000, 'objects.githubusercontent.com', tool)):
+            with self.subTest(process=process):
+                self.assertStillLoud(checked_upload(process, mb, name, signature=signature))
+
+    def test_a_name_alone_never_lowers_an_upload(self):
+        """The attacker's own Dropbox or Google Drive account has the same name."""
+        for process, signature in (('Unknown', None), ('', MICROSOFT), ('chrome.exe', None),
+                                   ('svchost.exe', None)):
+            for name in ('www.dropbox.com', 'drive.google.com', 'onedrive.live.com'):
+                with self.subTest(process=process, name=name):
+                    alert = checked_upload(process, 150, name, signature=signature)
+                    self.assertStillLoud(alert)
+                    self.assertEqual(verdict_of(alert), 'INCONCLUSIVE')
+
+    def test_a_name_anyone_can_have_gives_no_credit(self):
+        signed = dict(publisher='CN=Example Backup Ltd')
+        for name in ('d1a2b3c4example.cloudfront.net', 'malware-drop.s3.amazonaws.com',
+                     'exampleaccount.blob.core.windows.net', 'cdn.discordapp.com',
+                     'objects.githubusercontent.com'):
+            with self.subTest(name=name):
+                alert = checked_upload('backup.exe', 1500, name, signature=signed)
+                self.assertNotIn('known service', reasons(alert))
+                self.assertNotIn('recognized cloud', reasons(alert))
+                self.assertIn('anyone can have', reasons(alert))
+                self.assertStillLoud(alert)
+        own = checked_upload('backup.exe', 1500, 'www.dropbox.com', signature=signed)
+        self.assertIn(verdict_of(own), self.LOWERED, 'a name only Dropbox holds still counts')
+
+    def test_a_sync_client_to_its_makers_service_stays_quiet(self):
+        """Its signature verifies and the name is one only its maker holds."""
+        for process, name, signature in (
+                ('OneDrive.exe', 'example-my.sharepoint.com', MICROSOFT),
+                ('OneDrive.exe', 'skyapi.onedrive.live.com', MICROSOFT),
+                ('Dropbox.exe', 'block.dropbox.com', dict(publisher='CN="Dropbox, Inc"')),
+                ('GoogleDriveFS.exe', 'www.googleapis.com', GOOGLE)):
+            for mb in (150, 2500, 6000):
+                with self.subTest(process=process, name=name, mb=mb):
+                    alert = checked_upload(process, mb, name, signature=signature)
+                    self.assertIn(verdict_of(alert), self.LOWERED, reasons(alert))
+                    self.assertEqual(sev(alert), 'LOW')
+
+    def test_a_tool_or_an_unsigned_program_is_never_lowered(self):
+        for process, signature in (('rclone.exe', GOOGLE), ('python.exe', MICROSOFT),
+                                   ('sync_helper.exe', UNSIGNED),
+                                   ('sync_helper.exe', dict(publisher='CN=Google LLC',
+                                                            valid=False))):
+            for name in ('www.dropbox.com', 'drive.google.com', 'www.icloud.com'):
+                with self.subTest(process=process, name=name):
+                    self.assertStillLoud(checked_upload(process, 150, name,
+                                                        signature=signature))
+
+    def test_a_name_still_explains_what_it_cannot_clear(self):
+        alert = checked_upload('Unknown', 150, 'www.dropbox.com')
+        self.assertIn('known service', reasons(alert))
+        self.assertIn('Not lowered', reasons(alert))
 
 
 if __name__ == '__main__':
