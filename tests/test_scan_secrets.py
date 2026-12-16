@@ -145,6 +145,89 @@ class TestUrlsKeepNoSecrets(unittest.TestCase):
         self.assertHidden(r, share, after_key, fragment)
         self.assertEqual(len(r['indicators']['url']), 3)
 
+    def test_session_ids_in_path_parameters_are_masked(self):
+        # ;jsessionid= rides on a path segment, ahead of the query: it came out whole
+        java = rand(32, HEX.upper(), 'js')
+        php = rand(26, HEX, 'php')
+        urls = [f'http://app.example.com/shop/cart.do;jsessionid={java}?item=5',
+                f'http://app.example.com/index.php;PHPSESSID={php}',
+                f'http://app.example.com/a;jsessionid={java}/b/report.jsp']
+        for url in urls:
+            with self.subTest(url=url[:40]):
+                masked = file_scan.mask_url(url)
+                self.assertNotIn(java[4:], masked)
+                self.assertNotIn(php[4:], masked)
+        self.assertTrue(file_scan.mask_url(urls[0]).startswith(
+            'http://app.example.com/shop/cart.do;jsessionid='))
+        self.assertTrue(file_scan.mask_url(urls[0]).endswith('?item=5'))
+        self.assertTrue(file_scan.mask_url(urls[2]).endswith('/b/report.jsp'))
+        r = scan('\n'.join(urls) + '\n')
+        self.assertHidden(r, java[4:], php[4:])
+        self.assertEqual(len(r['indicators']['url']), 3)
+        from src.forensics import http_request_details
+        seen = http_request_details(f'GET /shop/cart.do;jsessionid={java}?item=5 HTTP/1.1\r\n'
+                                    'Host: app.example.com\r\n\r\n'.encode())
+        self.assertNotIn(java[4:], seen['request'])
+
+    def test_plain_path_parameters_are_left_alone(self):
+        for url in ('ftp://ftp.example.com/pub/readme.txt;type=a',
+                    'https://maps.example.com/tiles;z=12;x=2048;y=1361/tile.png',
+                    'https://example.com/a;b/c'):
+            self.assertEqual(file_scan.mask_url(url), url)
+
+    def test_a_password_holding_url_punctuation_is_masked_whole(self):
+        # pasted into a URL unescaped, a password can hold '@', '/', '?' or '#',
+        # and was masked only as far as the first of them
+        a, b, c = rand(6, seed='pa'), rand(9, seed='pb'), rand(7, seed='pc')
+        for password in (f'{a}@{b}/{c}', f'{a}@{b}', f'{a}/{b}', f'{a}/{b}@{c}', f'{a}?{b}#{c}',
+                         f'{a}#{b}@{c}', f'{a}@{b}/{c}@{c}'):
+            for scheme in ('https', 'postgres'):
+                with self.subTest(password=password, scheme=scheme):
+                    url = f'{scheme}://admin:{password}@git.example.com/x.git'
+                    self.assertEqual(file_scan.mask_url(url), f'{scheme}://admin:****@git.example.com/x.git')
+                    r = scan(f'git clone {url}\n')
+                    dumped = json.dumps(r).lower()
+                    for piece in (a, b, c):
+                        self.assertNotIn(piece.lower(), dumped)
+                    self.assertEqual(r['indicators']['email'], {})
+                    if scheme == 'https':
+                        self.assertEqual(list(r['indicators']['url']),
+                                         ['https://admin:****@git.example.com/x.git'])
+                        self.assertEqual(list(r['indicators']['domain']), [])
+
+    def test_a_password_with_no_user_name_or_an_email_for_one(self):
+        # neither was seen as a password, and each came out as an email address
+        a, b = rand(13, seed='ra'), rand(12, seed='rb')
+        r = scan(f'REDIS_URL=redis://:{a}@cache.example.com:6379/0\n'
+                 f'relay smtp://ops@example.com:{b}@smtp.example.com:587 tls\n')
+        dumped = json.dumps(r).lower()
+        self.assertNotIn(a[2:].lower(), dumped)
+        self.assertNotIn(b.lower(), dumped)
+        self.assertIn('url_password', kinds(r))
+        self.assertNotIn('smtp.example.com', ' '.join(r['indicators']['email']))
+
+    def test_an_at_sign_after_the_host_of_a_url_with_a_password(self):
+        # the host is plainly a host, so it is kept, and what lies between it
+        # and the later '@' is hidden in case it is more of the password
+        a, b = rand(8, seed='qa'), rand(9, seed='qb')
+        r = scan(f'https://deploy:{a}@npm.example.com/@scope/pkg/-/pkg-1.0.0.tgz\n'
+                 f'https://deploy:{a}@api.example.com/{b}/login?email=bob@example.org\n')
+        self.assertHidden(r, a[2:], b)
+        self.assertEqual(sorted(r['indicators']['url']),
+                         ['https://deploy:****@api.example.com/****@example.org',
+                          'https://deploy:****@npm.example.com/@scope/pkg/-/pkg-1.0.0.tgz'])
+        self.assertEqual(kinds(r), ['url_password', 'url_password'])
+
+    def test_an_at_sign_in_a_path_is_not_a_password(self):
+        for url in ('https://registry.example.com/@scope/pkg/-/pkg-1.0.0.tgz',
+                    'https://example.com:8443/users/bob@example.org',
+                    'https://[2001:db8::1]:8443/users/bob@example.org',
+                    'https://bob@example.com/users/bob@example.org',
+                    'http://example.com:/users/bob@example.org'):
+            with self.subTest(url=url):
+                self.assertEqual(file_scan.mask_url(url), url)
+                self.assertEqual(kinds(scan(url + '\n')), [])
+
     def test_ordinary_urls_are_left_alone(self):
         url = 'https://docs.example.com/guide/install?lang=en&page=2#setup'
         r = scan(f'see {url} and https://bob:Pa55word@site.example.com/a\n')
@@ -522,7 +605,7 @@ class TestHostileText(unittest.TestCase):
         '-----BEGIN PRIVATE KEY----------END', 'PuTTY-User-Key-File-2:', 'PuTTY-User-Key-File-2:\n',
         'Private-MAC:', '"private_key":"-----BEGIN', '<keyMaterial>', '<keyMaterial>x', 'cpassword="',
         '"auth":"', '_authToken=', 'password=', 'password = "', 'x_password_', 'aPassword', 'aTokenKey = ',
-        'convertto-securestring "', 'net user a ', 'http://a:', 'https://a/a;', 'https://a?a=',
+        'convertto-securestring "', 'net user a ', 'http://a:', 'https://a/a;', 'https://a?a=', 'a://a:a', 'a://:a@',
         'authorization: basic ', 'authorization: bearer ', 'twilio_', 'https://discord.com/api/webhooks/',
         'eyJaaaaaaaa.', 'a.', 'a-', 'a_', 'a=', 'aa=', 'AA=', 'a@', 'a@a.', '1.', 'ff:', '00-', '4111 ',
         '123-45-', B * 2 + 'a' + B, B * 4 + 'a', 'host=', 'data source', 'stream\n', 'pass,', 'pass\n',

@@ -87,6 +87,8 @@ _EMAIL = re.compile(r'\b[A-Za-z0-9._%+-]{1,64}@((?:[A-Za-z0-9-]{1,63}\.)+[A-Za-z
 # A comma ends a URL: in a CSV row the next field (a username, a password) is
 # not part of it.
 _URL = re.compile(r'\b(?:https?|ftp|wss?)://[^\s"\'<>()\[\]{}\\,]{3,2000}')
+# A URL of any scheme, since any may carry a password (postgres://, redis://)
+_ANY_URL = re.compile(r'\b[a-z][a-z0-9+.-]{1,15}://[^\s"\'<>()\[\]{}\\,]{3,2000}')
 _DOMAIN = re.compile(r'(?<![@\w.-])((?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+'
                      r'([A-Za-z]{2,24}))(?![\w-]|\.\w)')
 _LABEL = r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
@@ -179,8 +181,11 @@ _SPECIFIC = [
 ]
 
 _GENERIC = [
+    # The user name may be empty (redis://:password@host), and the match runs
+    # to the end of the URL so that _password_spans can see an '@' after the host.
     ('url_password', 'Password in a URL', 'HIGH',
-     re.compile(r'\b[a-z][a-z0-9+.-]{1,15}://[^\s:/@"\']{1,64}:([^\s@/"\']{1,128})@[^\s/"\']+'), 1),
+     re.compile(r'\b[a-z][a-z0-9+.-]{1,15}://[^\s:/@"\']{0,64}:([^\s@/"\']{1,128})@[^\s/"\']+'
+                r'[^\s"\'<>()\[\]{}\\,]{0,2000}'), 1),
     ('basic_auth', 'HTTP Basic credentials', 'HIGH',
      re.compile(r'(?i)authorization:\s*basic\s+([A-Za-z0-9+/=]{8,})'), 1),
     ('bearer_token', 'Bearer token', 'HIGH',
@@ -286,7 +291,7 @@ _NO_ENTROPY_EXTS = ('.min.js', '.min.css', '.map', '.lock', '.sum', '.svg', '.pe
 _TRIGGERS.update({
     _PEM_BEGIN: ('PRIVATE KEY',), _PUTTY_BEGIN: ('PuTTY-User-Key-File',), _CPASSWORD: ('cpassword',),
     _XML_OPEN: ('pass', 'pwd'), _WIFI_KEY: ('keymaterial',), _NPMRC: ('_auth', '_password'),
-    _EXPORT_HEADER: ('pass',), _UNC: ('\\\\',),
+    _EXPORT_HEADER: ('pass',), _UNC: ('\\\\',), _ANY_URL: ('://',),
     _HOST_SETTING: ('host', 'server', 'source', 'computer', 'machine', 'controller'),
 })
 
@@ -595,17 +600,76 @@ def _mask_path(host, path):
         if not seg:
             out.append(seg)
             continue
-        if (cut is not None and i >= cut) or after_keyword or _looks_secret(seg):
-            out.append(_hidden(seg))
+        # Parameters ride on a segment after a ';' (cart.do;jsessionid=...):
+        # they are masked as a query's are, and the name is judged without them.
+        seg, semi, params = seg.partition(';')
+        if semi:
+            params = ';' + _mask_params(params)
+        if not seg:
+            out.append(params)
+        elif (cut is not None and i >= cut) or after_keyword or _looks_secret(seg):
+            out.append(_hidden(seg) + params)
             after_keyword = False
-            continue
-        bot = _TELEGRAM_SEGMENT.fullmatch(seg)
-        if bot:
-            out.append('bot' + _hidden(bot.group(1)))
-            continue
-        after_keyword = seg.lower() in _SECRET_SEGMENTS
-        out.append(seg)
+        elif _TELEGRAM_SEGMENT.fullmatch(seg):
+            out.append('bot' + _hidden(_TELEGRAM_SEGMENT.fullmatch(seg).group(1)) + params)
+        else:
+            after_keyword = seg.lower() in _SECRET_SEGMENTS
+            out.append(seg + params)
     return '/'.join(out)
+
+
+def _plain_host(hostport):
+    """Whether this reads as a host: an address, or a dotted name under a known TLD."""
+    host = re.sub(r':\d*$', '', hostport)
+    if host.startswith('['):
+        return host.endswith(']')
+    if _IPV4.fullmatch(host) or host.lower() == 'localhost':
+        return True
+    labels = host.split('.')
+    return len(labels) > 1 and all(re.fullmatch(_LABEL, part) for part in labels) and _is_domain(labels[-1])
+
+
+def _password_spans(url):
+    """
+    The stretches of a URL, as (start, end) offsets, that are or may be the
+    password in its user info.
+
+    A parser ends the authority at the first '/', '?' or '#' and the user
+    info at the last '@' before that. A password pasted into a URL unescaped
+    can hold any of those, so where there is a password and an '@' comes
+    after the authority too, the password may run on to it:
+
+    - the authority's host does not read as one (https://u:p@ss/word@host/):
+      the password is everything up to the last '@';
+    - it does (https://u:p@npm.example.com/@scope/pkg): the host is kept,
+      since a host hidden is a host never checked, and what lies between it
+      and the last '@' is hidden as well;
+    - there is no '@' in the authority, only name:something that is no port
+      number (https://u:pa/ss@host/): again everything up to the last '@'.
+    """
+    m = _URL_PARTS.match(url)
+    if not m:
+        return []
+    authority = m.group(2)
+    start, end = m.start(2), m.end(2)
+    last = url.rfind('@')
+    at = authority.rfind('@')
+    colon = authority.find(':', 0, at if at >= 0 else len(authority))
+    if at >= 0:
+        if colon < 0:
+            return []                       # a user name and no password
+        if last <= end:
+            return [(start + colon + 1, start + at)]
+        if not _plain_host(authority[at + 1:]):
+            return [(start + colon + 1, last)]
+        spans = [(start + colon + 1, start + at)]
+        if url[end:last].strip('/'):
+            spans.append((end + 1, last))
+        return spans
+    port = authority[colon + 1:]
+    if colon > 0 and last > end and port and not port.isdigit() and not authority.startswith('['):
+        return [(start + colon + 1, last)]
+    return []
 
 
 def mask_url(url):
@@ -615,6 +679,8 @@ def mask_url(url):
     than plain ones such as page=2, path segments that look like tokens or
     follow /token/ or /key/, and the secret part of webhook paths.
     """
+    for start, end in reversed(_password_spans(url)):
+        url = url[:start] + '****' + url[end:]
     m = _URL_PARTS.match(url)
     if not m:
         return url
@@ -1105,7 +1171,15 @@ class _TextScan:
                     digits = re.sub(r'\D', '', value)
                     if not 13 <= len(digits) <= 19 or not _luhn(digits):
                         continue
-                self.add_secret(kind, label, severity, m.start(g), m.end(g), value)
+                start, end = m.start(g), m.end(g)
+                if kind == 'url_password':
+                    # all of the password, where the pattern's ends at an '@' inside it
+                    spans = [(m.start() + a, m.start() + b) for a, b in _password_spans(m.group(0))]
+                    if spans:
+                        (start, end), value = spans[0], self.text[spans[0][0]:spans[0][1]]
+                        for a, b in spans[1:]:
+                            self._claim(a, b)
+                self.add_secret(kind, label, severity, start, end, value)
 
     @staticmethod
     def _noise_key(m):
@@ -1347,6 +1421,12 @@ class _TextScan:
                 add('ipv6', addr.compressed, m, scope=ip_scope(addr))
         for m in _MAC.finditer(text):
             add('mac', m.group(0).lower().replace('-', ':'), m)
+        for m in self._find(_ANY_URL):
+            # A password the secret patterns did not take (one with a '/' in
+            # it ahead of any '@', one after a user name that is an email
+            # address) is still kept out of every indicator.
+            for a, b in _password_spans(m.group(0)):
+                self._claim(m.start() + a, m.start() + b)
         for m in _URL.finditer(text):
             url = self._url_text(m)
             add('url', mask_url(url))
