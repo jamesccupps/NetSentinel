@@ -851,6 +851,117 @@ def headless_browser_at_home(ua_lower, host):
     return False
 
 
+# Parameter names that hold a credential, by the words in them: the ones
+# HTTP_POST_CRED_RE reads a password from.
+_CREDENTIAL_WORDS = ('pass', 'pwd', 'secret', 'token', 'api_key', 'apikey', 'auth')
+_ABSOLUTE_URL_RE = re.compile(r'^[A-Za-z][A-Za-z0-9+.-]*://')
+_PLAIN_HOST_RE = re.compile(r'(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?')
+_PARAM_BREAK_RE = re.compile(r'([&;])')
+# As much of a request's target as is masked and kept.
+MAX_TARGET = 400
+
+
+def _hide_credential_params(params):
+    """
+    A masked query string with the value of any parameter named like a
+    credential hidden too. The file scanner's mask_url shows a number under
+    ten digits and a date as they are, whatever the parameter is called: right
+    for page=2, and "password=482913" came through with it.
+    """
+    from src.file_scan import mask
+    parts = _PARAM_BREAK_RE.split(params)
+    for i, part in enumerate(parts):
+        name, equals, value = part.partition('=')
+        if (equals and value and not value.endswith('*' * 8)
+                and any(word in name.lower() for word in _CREDENTIAL_WORDS)):
+            parts[i] = name + '=' + mask('password', value)
+    return ''.join(parts)
+
+
+def masked_target(target, host=''):
+    """
+    A request's target (the "/path?query" of a request line, a Digest login's
+    uri) with whatever could be a credential hidden, as the file scanner hides
+    it in a URL it finds in a file. Anything that keeps a request's URL keeps
+    this: the URL of `GET /login?user=bob&password=...` went into the alert as
+    it came, beside the password the same finding had masked.
+    """
+    from src.file_scan import mask_url
+    if len(target) > MAX_TARGET:
+        # Cut where a value ends: cut in the middle, the start of a long number
+        # could pass for a page number and be shown.
+        target = target[:MAX_TARGET]
+        target = target[:max(target.rfind(c) for c in '/?&;') + 1]
+    if _ABSOLUTE_URL_RE.match(target):
+        base, url = '', target
+    else:
+        # mask_url reads whole URLs. The host matters to it only for webhook
+        # paths, so one that is not plainly a host name is left out.
+        base = 'http://' + (host if _PLAIN_HOST_RE.fullmatch(host or '') else 'host')
+        url = base + (target if target.startswith('/') else '/' + target)
+    shown, mark, fragment = mask_url(url)[len(base):].partition('#')
+    path, question, query = shown.partition('?')
+    return (path + question + _hide_credential_params(query)
+            + mark + _hide_credential_params(fragment))
+
+
+# A value as mask() leaves it: up to four characters and the stars.
+_HIDDEN_VALUE_RE = re.compile(r'[^=&;/?#*]{0,4}\*{8,}')
+
+
+def _mask_again(holder, key, shown):
+    """Put `shown` in place of holder[key] unless they differ only in how much
+    of an already hidden value shows; True if it was put. Masking what is
+    masked shows two characters of a value where four were shown, and counting
+    that as a change would rewrite everything kept on every start."""
+    if _HIDDEN_VALUE_RE.sub('*', shown) == _HIDDEN_VALUE_RE.sub('*', holder[key]):
+        return False
+    holder[key] = shown
+    return True
+
+
+def mask_kept_urls(kept):
+    """
+    Masks, in place, the request URLs in something kept before they were
+    masked when found: a vault entry, or the evidence of a saved
+    FORENSICS-CREDENTIAL or FORENSICS-HTTP-ATTACK alert. They are 'url' and
+    'uri', in it and in its 'extra'; 'full_request'; the uri a Digest login's
+    value quotes; and the URL an attack pattern's value ends with. True if
+    anything changed, so what was loaded can be saved again.
+    """
+    changed = False
+    extra = kept.get('extra')
+    for holder in (kept, extra if isinstance(extra, dict) else {}):
+        host = holder.get('host')
+        host = host if isinstance(host, str) else ''
+        for key in ('url', 'uri'):
+            value = holder.get(key)
+            if isinstance(value, str) and value not in ('', '?'):
+                changed |= _mask_again(holder, key, masked_target(value, host))
+        request = holder.get('full_request')
+        if isinstance(request, str) and ' ' in request:
+            words = request.split(' ', 2)       # method, target, what followed
+            words[1] = masked_target(words[1], host)
+            changed |= _mask_again(holder, 'full_request', ' '.join(words))
+    for key in ('value', 'value_masked'):
+        value = kept.get(key)
+        if not isinstance(value, str):
+            continue
+        if kept.get('data_type') == 'HTTP Attack Pattern':
+            # "<attack>: <from> → <to> (<url>)"; a request's URL has no space
+            # in it, so its bracket is the last.
+            head, found, url = value.rpartition(' (')
+        elif 'Digest' in str(kept.get('protocol', '')):
+            # "<user>@<realm> (uri: <uri>)", and any of the three may hold
+            # anything: from the first, so nothing after it is left as it is.
+            head, found, url = value.partition(' (uri: ')
+        else:
+            continue
+        if found and url.endswith(')') and url != '?)':
+            changed |= _mask_again(kept, key, f'{head}{found}{masked_target(url[:-1])})')
+    return changed
+
+
 def http_request_details(payload):
     """
     The Host, method and URL of an HTTP request, for an alert to show. The URL
@@ -863,12 +974,14 @@ def http_request_details(payload):
         host = m.group(1).decode('utf-8', errors='replace')[:200]
     m = HTTP_REQUEST_RE.search(payload)
     if m:
-        from src.file_scan import mask_url
         method = m.group(1).decode('ascii', errors='replace').upper()
-        url = m.group(2).decode('utf-8', errors='replace')[:400]
-        if '://' not in url:
-            url = f"http://{host or 'host'}{url if url.startswith('/') else '/' + url}"
-        request = mask_url(url)[:200]
+        target = m.group(2).decode('utf-8', errors='replace')
+        request = masked_target(target, host)
+        # A target is a whole URL only if it starts as one. "://" anywhere in
+        # it used to count, so "/go?next=http://..." was shown unmasked.
+        if not _ABSOLUTE_URL_RE.match(target):
+            request = f"http://{host if _PLAIN_HOST_RE.fullmatch(host) else 'host'}{request}"
+        request = request[:200]
     return {'host': host, 'method': method, 'request': request}
 
 # Empty or very short user agents are suspicious
@@ -1754,6 +1867,9 @@ class NetworkForensics:
                 host_match = HTTP_HOST_RE.search(payload)
                 if host_match:
                     host = host_match.group(1).decode('utf-8', errors='replace')
+                # The uri is the request's URL, query and all: shown masked.
+                # Only raw_value, for a vault told to keep secrets, has it whole.
+                shown_uri = masked_target(uri, host)[:200] if uri_match else '?'
 
                 # Check if this is a known software update service using Digest Auth
                 # (ESET updates use HTTP Digest Auth by design — not a real credential leak
@@ -1771,16 +1887,16 @@ class NetworkForensics:
                         self._add_credential('HTTP Digest Auth (Update Service)', 'digest_hash',
                             f"{username}@{realm} via {host} (hashed, not plaintext)",
                             src, dst, port, ts,
-                            extra={'host': host, 'realm': realm, 'uri': uri,
+                            extra={'host': host, 'realm': realm, 'uri': shown_uri,
                                    'note': 'Digest Auth sends a hashed response, not the actual '
                                            'password. This is a known software update service '
                                            'using HTTP Digest by design.'},
                             raw_value=raw_digest, risk='LOW')
                 else:
                     self._add_credential('HTTP Digest Auth', 'digest_credentials',
-                        f"{username}@{realm} (uri: {uri})",
+                        f"{username}@{realm} (uri: {shown_uri})",
                         src, dst, port, ts,
-                        extra={'host': host, 'realm': realm, 'uri': uri},
+                        extra={'host': host, 'realm': realm, 'uri': shown_uri},
                         raw_value=raw_digest)
 
             # Bearer / API tokens; Basic and Digest are read above
@@ -1832,7 +1948,8 @@ class NetworkForensics:
                     url = url_match.group(2).decode('utf-8', errors='replace')
                 self._add_credential('HTTP Form', 'password_field',
                     self._mask(value), src, dst, port, ts,
-                    extra={'host': host, 'url': url[:100]}, raw_value=value)
+                    extra={'host': host, 'url': masked_target(url, host)[:100] if url else ''},
+                    raw_value=value)
 
             # Session cookies — only flag on external connections
             # Internal web UIs (UniFi, Pi-hole, HA) legitimately use session cookies
@@ -2551,7 +2668,6 @@ class NetworkForensics:
         # or POST data (which would cause massive false positives)
         url_match = HTTP_REQUEST_RE.search(payload)
         if url_match:
-            request_line = url_match.group(0)
             url_bytes = url_match.group(2)
 
             # Extract just the request line + headers (up to \r\n\r\n or first 2KB)
@@ -2568,7 +2684,10 @@ class NetworkForensics:
                         host_match = HTTP_HOST_RE.search(payload)
                         if host_match:
                             host = host_match.group(1).decode('utf-8', errors='replace')
-                        url = url_bytes.decode('utf-8', errors='replace')[:200]
+                        # Masked: this goes to the vault and, from a capture
+                        # file, into the alert.
+                        url = masked_target(url_bytes.decode('utf-8', errors='replace'),
+                                            host)[:200]
                         details = http_request_details(payload)
 
                         self._add_sensitive_data('HTTP Attack Pattern',
@@ -2597,7 +2716,7 @@ class NetworkForensics:
                                 'source_ip': src,
                                 'destination': f'{host or dst}:{port}',
                                 'url': url,
-                                'full_request': request_line.decode('utf-8', errors='replace')[:200],
+                                'full_request': f"{details['method']} {url}",
                             },
                             'recommendation': (
                                 'This HTTP request contains a known attack pattern. '

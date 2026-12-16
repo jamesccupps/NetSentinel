@@ -241,16 +241,21 @@ class ForensicsDB:
         Findings stored before 1.17.0: masked values that showed the first 3
         characters and the length, and session cookies kept whole (the first
         80 characters of the header, the session itself). Masked as today and
-        cut to the cookies' names, once, and saved.
+        cut to the cookies' names, once, and saved. And the request URLs kept
+        beside a login or an attack pattern, which were not masked at all
+        until forensics.masked_target: masked now, the same way.
         """
         from src.file_scan import remask
-        from src.forensics import cookie_names_value, session_cookie_names
+        from src.forensics import cookie_names_value, mask_kept_urls, session_cookie_names
         creds_changed = sensitive_changed = 0
         for cred in self._credentials:
             masked = cred.get('value_masked')
-            if isinstance(masked, str) and remask(masked) != masked:
+            changed = isinstance(masked, str) and remask(masked) != masked
+            if changed:
                 cred['value_masked'] = remask(masked)
-                creds_changed += 1
+            # A login's URL was kept as it came, a password in its query
+            # included (forensics.masked_target).
+            creds_changed += bool(mask_kept_urls(cred) or changed)
         for item in self._sensitive:
             value = item.get('value')
             if item.get('data_type') == 'Session Cookie' and isinstance(value, str) \
@@ -258,13 +263,15 @@ class ForensicsDB:
                 names = session_cookie_names(value)
                 item['value'] = cookie_names_value(names) if names else 'value not kept'
                 sensitive_changed += 1
+            elif mask_kept_urls(item):
+                sensitive_changed += 1
         if creds_changed:
             self._save_encrypted(self._creds_file, self._credentials)
         if sensitive_changed:
             self._save_encrypted(self._sensitive_file, self._sensitive)
         if creds_changed or sensitive_changed:
-            logger.info("Vault: masked %d stored credentials again and cut %d stored session "
-                        "cookies to their names", creds_changed, sensitive_changed)
+            logger.info("Vault: masked %d stored credentials again, and %d stored session "
+                        "cookies and attack requests", creds_changed, sensitive_changed)
 
     @staticmethod
     def _dedup_key(entry):
