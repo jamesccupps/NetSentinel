@@ -23,12 +23,13 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(1, os.path.dirname(os.path.abspath(__file__)))  # tests/, for _test_support
 
 import _test_support  # noqa: E402,F401
-from _test_support import reset_config  # noqa: E402
+from _test_support import SCAPY_REAL, reset_config  # noqa: E402
 
 from test_bacnet_mode import i_am  # noqa: E402
 from test_card_boundaries import apt_by_hash, card_post  # noqa: E402
 from test_dga_names import GENERATED, ONEDRIVE_SYNC, WEB_PAGES, dga_findings  # noqa: E402
 from test_dns_tunnel import encoded, query  # noqa: E402
+import test_duplicate_frames as twice  # noqa: E402
 from test_fourth_review import confirmed, who_is  # noqa: E402
 from test_gateway_threats import EDGE, _GeoIP, cef  # noqa: E402
 from test_lan_threats import arp, dhcp_payload, name_query, name_response, pkt  # noqa: E402
@@ -475,6 +476,26 @@ class TestAttacksStillAlert(unittest.TestCase):
                 alert = checked_connection(self, process, signature, folder)
                 self.assertRaised([alert], 'IOC-ACTIVE-THREAT', 'CRITICAL')
 
+    @unittest.skipUnless(SCAPY_REAL, 'real scapy unavailable')
+    def test_a_spoofer_on_an_adapter_that_delivers_every_frame_three_times(self):
+        """The capture drops the adapter's copies (capture.DuplicateFrames), not
+        the claim made again two seconds later."""
+        ids, alerts = _Lan(self).engine()
+        for info in twice.captured(twice.capture_engine(), twice.plug_then(claims=2)):
+            ids.inspect_packet(info)
+        self.assertRaised(alerts, 'ARP-SPOOF', 'HIGH')
+
+    @unittest.skipUnless(SCAPY_REAL, 'real scapy unavailable')
+    def test_a_flood_of_one_syn_frame_over_and_over(self):
+        """1,000 a second, byte for byte the same: thinned as copies are, and
+        still far over the rule's 300 in ten seconds."""
+        ids, alerts = ping_engine()
+        one = twice.syn()
+        for info in twice.captured(twice.capture_engine(),
+                                   [(one, T0 + i * 0.001) for i in range(2000)]):
+            ids.inspect_packet(info)
+        self.assertRaised(alerts, 'SYN-FLOOD', 'CRITICAL')
+
     def test_a_backdoor_port_over_udp(self):
         """Sent to from here, or reached here from outside: the first packet says
         whose port it is (capture.UdpRoles)."""
@@ -730,6 +751,16 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
                             ts=T0 + i + 0.01)]
         raised = _Pipeline().feed(*packets)
         self.assertNotIn('Redis No Auth', ' '.join(a.title for a in raised))
+
+    @unittest.skipUnless(SCAPY_REAL, 'real scapy unavailable')
+    def test_one_stale_arp_announcement_the_adapter_delivered_three_times(self):
+        """ARP-SPOOF wants a claim made twice. A plug rejoining Wi-Fi announces,
+        once, the address it had before; a docked laptop's adapter delivered
+        each frame about 2.8 times, which made that a HIGH "ARP Spoofing"."""
+        ids, alerts = _Lan(self).engine()
+        for info in twice.captured(twice.capture_engine(), twice.plug_then(claims=1)):
+            ids.inspect_packet(info)
+        self.assertNotIn('ARP-SPOOF', [a.rule_id for a in alerts])
 
     def test_a_dns_answer_to_this_pcs_own_port_65535(self):
         """A HIGH "Connection to known bad port 65535": a resolver answering the

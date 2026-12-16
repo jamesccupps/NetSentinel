@@ -146,6 +146,61 @@ def _clear_dns(info):
     info.dns_answers = ()
 
 
+# A frame handed over again this soon, byte for byte, is the adapter's copy
+# of one delivery (DuplicateFrames). A sender's own repeat comes far later: a
+# retransmission after 200 ms at the least, an ARP or a multicast announcement
+# after a second.
+DUPLICATE_WINDOW_SEC = 0.003
+# Frames are told apart by this much of their start (the addresses, the IP ID
+# and checksum, the ports and sequence numbers, and a few bytes more) and of
+# their end. Only two that agree in both are compared all through, so the cost
+# does not grow with the frame.
+_DUPLICATE_PREFIX = 96
+_DUPLICATE_SUFFIX = 32
+# Frames held per generation, should the clock not move.
+_DUPLICATE_HELD = 128
+
+
+class DuplicateFrames:
+    """
+    The frames an adapter delivers more than once.
+
+    A driver or filter in the adapter's stack, or a mirror port that copies
+    both directions, hands the capture one frame two or three times,
+    microseconds apart: a capture from the owner's docked laptop held each SYN
+    about 2.8 times. Each copy was counted, so SYN floods, ICMP floods and
+    failed connections came to two or three times what happened, the byte
+    counters with them, and one stale ARP announcement seen twice met
+    ARP-SPOOF's "claimed twice".
+
+    seen() says whether these bytes were delivered within the window, and
+    remembers them if not. The window runs from the copy that was let through,
+    never from one that was dropped, so a flood of one frame over and over is
+    thinned to one a window, not hidden. Two generations of a window each: a
+    frame is found for at least one window and forgotten after two.
+    """
+
+    __slots__ = ('window', '_new', '_old', '_turned')
+
+    def __init__(self, window=DUPLICATE_WINDOW_SEC):
+        self.window = window
+        self._new, self._old = {}, {}
+        self._turned = 0.0
+
+    def seen(self, raw, when):
+        key = (raw[:_DUPLICATE_PREFIX], raw[-_DUPLICATE_SUFFIX:])
+        new = self._new
+        held = new.get(key) or self._old.get(key)
+        if held is not None and abs(when - held[0]) <= self.window and held[1] == raw:
+            return True
+        if not 0 <= when - self._turned < self.window or len(new) >= _DUPLICATE_HELD:
+            self._old, self._new = new, {}
+            self._turned = when
+            new = self._new
+        new[key] = (when, raw)
+        return False
+
+
 def driver_statistics(sock):
     """
     (received, dropped) as the capture driver counts them for a listen socket
@@ -766,6 +821,8 @@ class CaptureEngine:
         self._dropped_cap = 0           # over twice max_pps
         self._dropped_queue = 0         # the queue was full
         self._shed_packets = 0          # bulk data over max_pps: counted, not inspected
+        self._duplicates = DuplicateFrames()
+        self._duplicate_frames = 0      # the adapter's second and third copies
         # Shed bulk not yet reported to the rules, by flow and direction:
         # [the flow's first shed packet, payload bytes shed after it].
         self._shed_flows = {}
@@ -816,6 +873,9 @@ class CaptureEngine:
             'packets_dropped_queue': 0,
             # Bulk data over the cap, counted to its flow and not inspected.
             'packets_shed': 0,
+            # Copies of a frame the adapter delivered again within milliseconds
+            # (DuplicateFrames): dropped on arrival, in no other count here.
+            'packets_duplicate': 0,
             # Packets adaptive sampling kept from the rules. Counted apart from
             # drops: they were captured and tracked, just not inspected.
             'packets_sampled_out': 0,
@@ -1245,6 +1305,20 @@ class CaptureEngine:
         """
         try:
             raw = self._raw_bytes(packet)
+            # The adapter's own copies go first, before anything is read from
+            # them or counted. By the driver's clock, which a busy analysis
+            # thread does not stretch. Nothing shorter than an Ethernet header
+            # is a frame to compare.
+            if len(raw) >= 14:
+                when = getattr(packet, 'time', None)
+                if type(when) is not float:
+                    try:
+                        when = float(when)
+                    except (TypeError, ValueError):
+                        when = time.time()
+                if self._duplicates.seen(raw, when):
+                    self._duplicate_frames += 1
+                    return
             pkt_info = self._extract_packet_info(packet, raw=raw)
 
             # Buffer raw bytes for PCAP writer (before PPS cap for complete captures).
@@ -1272,6 +1346,7 @@ class CaptureEngine:
                     self.stats['bytes_captured'] = self._atomic_bytes
                     self.stats['packets_per_sec'] = self._pps_counter / elapsed
                     self.stats['bytes_per_sec'] = self._bps_counter / elapsed
+                    self.stats['packets_duplicate'] = self._duplicate_frames
                     self._pps_counter = 0
                     self._bps_counter = 0
                     self._last_rate_calc = now
@@ -1789,9 +1864,10 @@ class CaptureEngine:
                 if t is not None and t.is_alive() and t is not threading.current_thread():
                     t.join(timeout=5)
             logger.info("Capture engine stopped. Dropped packets: %d (%d over twice the cap, "
-                        "%d queue full); bulk not inspected: %d; sampled out: %d",
+                        "%d queue full); bulk not inspected: %d; sampled out: %d; "
+                        "duplicate frames: %d",
                         self._dropped_packets, self._dropped_cap, self._dropped_queue,
-                        self._shed_packets, self._sampled_out)
+                        self._shed_packets, self._sampled_out, self._duplicate_frames)
 
     def get_flows_snapshot(self):
         """Return a snapshot of current flows for analysis."""
