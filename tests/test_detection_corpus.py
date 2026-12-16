@@ -36,6 +36,7 @@ import test_duplicate_frames as twice  # noqa: E402
 from test_fourth_review import confirmed, who_is  # noqa: E402
 from test_gateway_threats import EDGE, _GeoIP, cef  # noqa: E402
 import test_ipv6_lan as v6  # noqa: E402
+import test_lan_discovery_fetches as discovery  # noqa: E402
 from test_lan_sweeps import syn, who_has  # noqa: E402
 from test_lan_threats import arp, dhcp_payload, name_query, name_response, pkt  # noqa: E402
 from test_ndp_spoof import neighbor_advert  # noqa: E402
@@ -476,6 +477,21 @@ class TestAttacksStillAlert(unittest.TestCase):
         hits = self.assertRaised(raised, 'FORENSICS-CREDENTIAL', 'HIGH')
         self.assertTrue(all(a.evidence['exposure']['why'] == 'new' for a in hits))
 
+    def test_an_admin_page_on_a_port_that_also_serves_discovery(self):
+        """UPnP and WSD fetches are not a service; anything else asked of the
+        same host and port is."""
+        for port in (2869, 5357):
+            with self.subTest(port=port):
+                pipeline = _Pipeline()
+                host = f'{NAS}:{port}'
+                for n in range(6):
+                    for path, agent in (('/rootDesc.xml', discovery.UPNP_AGENT),
+                                        ('/admin/login', None)):
+                        pipeline.forensics.analyze_packet(tcp(
+                            PC, 50000 + n, NAS, port, http_get(host, path, agent),
+                            server=port, ts=T0 + n * 60))
+                self.assertRaised(pipeline.feed(), 'FORENSICS-INSECURE-SVC', 'LOW')
+
     def test_a_login_form_posted_over_plain_http(self):
         body = b'user=demo&password=example-only-pw'
         post = http_get('printer.example:8090', '/login', method='POST', body=body)
@@ -865,6 +881,25 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
         ids.inspect_packet(v6.advert(v6.OTHER_V6, v6.OTHER_MAC, ts=T0 + 30 * DAY))
         ids.inspect_packet(v6.dhcpv6_reply(v6.OTHER_V6, v6.OTHER_MAC, ts=T0 + 30 * DAY))
         self.assertEqual([a.rule_id for a in alerts if a.rule_id.startswith('ROGUE')], [])
+
+    def test_lan_discovery_fetched_over_http(self):
+        """LOW "Unencrypted HTTP Service" (replay, 2026-12-16): Windows fetching
+        UPnP device descriptions and WSD metadata, over IPv4 and fe80::."""
+        for src, dst in ((PC, NAS), ('fe80::1', 'fe80::21')):
+            with self.subTest(dst=dst):
+                pipeline = _Pipeline()
+                head, body = discovery.wsd_get(f'{dst}:5357')
+                for n in range(6):
+                    for port, payloads in (
+                            (2869, [http_get(dst, '/upnphost/udhisapi.dll?content=uuid:0',
+                                             discovery.UPNP_AGENT)]),
+                            (49152, [http_get(dst, '/description.xml')]),
+                            (5357, [head, body])):
+                        for payload in payloads:
+                            pipeline.forensics.analyze_packet(tcp(
+                                src, 50000 + n, dst, port, payload, server=port,
+                                ts=T0 + n * 60))
+                self.assertEqual([a.rule_id for a in pipeline.feed()], [])
 
     def test_a_token_header_taken_for_a_form_password(self):
         """CRITICAL "Plaintext Credential (HTTP Form)" (replay, 2026-12-16): a

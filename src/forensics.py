@@ -301,6 +301,36 @@ def is_ocsp_get(path):
     return len(der) == int.from_bytes(der[2:2 + width], 'big') + 2 + width
 
 
+# LAN discovery over HTTP (replay, 2026-12-16): Windows fetches UPnP device
+# and service descriptions and Web Services for Devices metadata in plain HTTP,
+# over IPv4 and fe80::, because that is how those protocols work. Each was an
+# "Unencrypted HTTP Service" the owner could do nothing about.
+_UPNP_AGENT_RE = re.compile(rb'^User-Agent:[^\r\n]*\bUPnP/', re.IGNORECASE | re.MULTILINE)
+_UPNP_PATH_PREFIXES = (b'/upnphost/',)
+_UPNP_FILE_ENDINGS = (b'desc.xml', b'description.xml', b'scpd.xml')
+WSD_PORTS = (5357, 5358)
+_WSD_CONTENT_TYPE_RE = re.compile(rb'^Content-Type:[ \t]*application/soap\+xml',
+                                  re.IGNORECASE | re.MULTILINE)
+
+
+def is_discovery_fetch(payload, port):
+    """
+    An HTTP request that is LAN discovery: a UPnP description fetch (a UPnP
+    user agent, or a description's path) on any port, or WSD metadata (a path
+    under /wsd, or a SOAP request) on WSD's own ports.
+    """
+    request = HTTP_REQUEST_RE.match(payload)
+    if not request:
+        return False
+    path = request.group(2).split(b'?')[0].lower()
+    if _UPNP_AGENT_RE.search(payload) or path.startswith(_UPNP_PATH_PREFIXES):
+        return True
+    if path.rsplit(b'/', 1)[-1].endswith(_UPNP_FILE_ENDINGS):
+        return True
+    return port in WSD_PORTS and (path.startswith(b'/wsd')
+                                  or bool(_WSD_CONTENT_TYPE_RE.search(payload)))
+
+
 def is_signed_fetch(host, payload):
     """An HTTP request for something signed: a software update, a revocation
     list, an OCSP check or a certificate."""
@@ -1521,6 +1551,9 @@ class NetworkForensics:
         self._telnet_typing = {}         # {(client, client port, server): (kind, bytes)}
         # (ip, port) sent an HTTP request on a port INSECURE_PROTOCOLS lacks
         self._odd_http_servers = set()
+        # Connections whose last request was LAN discovery (is_discovery_fetch):
+        # the rest of that request, a SOAP body in the next packet, is too.
+        self._discovery_conns = set()    # {(client, client port, server, port)}
         # What LAN servers say they run (headers, greetings), once per server,
         # for the app to check against known exploited vulnerabilities.
         self.software_seen = deque(maxlen=256)
@@ -1582,7 +1615,8 @@ class NetworkForensics:
 
     def _bound_context(self):
         """The session-context maps grow per address; clear them past a cap."""
-        for store in (self._tls_ips, self._odd_http_servers, self._greeted,
+        for store in (self._tls_ips, self._odd_http_servers, self._discovery_conns,
+                      self._greeted,
                       self._cdn_ips, self._ip_to_domains,
                       self._dual_port_ips, self._http_methods, self._http_has_form_fields,
                       self._mdns_responders, self._llmnr_responders,
@@ -1697,12 +1731,12 @@ class NetworkForensics:
                 and 'S' in (pkt_info.flags or '') and 'A' not in (pkt_info.flags or '')):
             self._redis_opened.add((pkt_info.src_ip, pkt_info.src_port, pkt_info.dst_ip))
 
-        # Check for insecure protocols
-        self._check_insecure_protocol(pkt_info)
-
         # Scan payload for credentials and sensitive data — once.
         if payload is None:
             payload = pkt_info._raw_payload
+
+        # Check for insecure protocols
+        self._check_insecure_protocol(pkt_info, payload)
         if payload:
             self._scan_payload_bytes(pkt_info, payload)
         elif pkt_info.payload_size > 0:
@@ -1801,6 +1835,23 @@ class NetworkForensics:
                          'sent to it can be read on the way'),
                 'advice_port': 80}
 
+    def _is_discovery(self, pkt_info, port, payload):
+        """
+        Whether this packet is a LAN discovery request or the rest of one
+        (is_discovery_fetch). Judged per request, so another request on the
+        same host and port, or on the same open connection, is still a service.
+        """
+        if not port or pkt_info.protocol != 'TCP':
+            return False
+        conn = (pkt_info.src_ip, pkt_info.src_port, pkt_info.dst_ip, port)
+        if payload and HTTP_REQUEST_RE.match(payload):
+            if is_discovery_fetch(payload, port):
+                self._discovery_conns.add(conn)
+                return True
+            self._discovery_conns.discard(conn)
+            return False
+        return conn in self._discovery_conns
+
     def _is_own(self, ip):
         """Is ip one of this PC's own addresses?"""
         return bool(ip) and ip in (getattr(self._net_env, 'local_ips', None) or ())
@@ -1828,11 +1879,13 @@ class NetworkForensics:
         one "Unencrypted BACnet Service" per controller, hundreds of them."""
         return self.bacnet_mode == 'workstation' and is_bacnet_traffic(pkt_info)
 
-    def _check_insecure_protocol(self, pkt_info):
+    def _check_insecure_protocol(self, pkt_info, payload=None):
         """Flag insecure protocol usage."""
         if self._bacnet_is_routine(pkt_info):
             return
         port, _ = service_ports(pkt_info)
+        if self._is_discovery(pkt_info, port, payload):
+            return
         service = (INSECURE_PROTOCOLS[port] if port in INSECURE_PROTOCOLS
                    and runs_over(port, pkt_info.protocol) else None)
         if service is None and pkt_info.payload_size > 0:
