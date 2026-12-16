@@ -849,20 +849,43 @@ const DEVICE_COLUMNS = [
 
 // ─── Incidents ───────────────────────────────────────────────────────────
 
+const openIncidents = new Set();   // survives the list being redrawn on every refresh
+
+// An incident, and when opened the alerts in it (its newest 20, which the
+// server sends with it), drawn as the alert list draws them. It showed a
+// count of alerts and never the alerts.
+function incidentItem(i) {
+  const alerts = (i.alerts || []).slice().sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+  const inner = h('div', { class: 'alert-list incident-alerts', hidden: !openIncidents.has(i.id) },
+    alerts.map(alertItem),
+    i.alert_count > alerts.length
+      ? h('div', { class: 'meta' }, `The newest ${alerts.length} of ${fmtNum(i.alert_count)} alerts.`)
+      : null);
+  return h('div', {
+    class: `alert sev-${i.severity}`,
+    onclick: (e) => {
+      if (inner.contains(e.target) || window.getSelection().toString()) return;
+      inner.hidden = !inner.hidden;
+      if (inner.hidden) openIncidents.delete(i.id); else openIncidents.add(i.id);
+    },
+  },
+  h('div', { class: 'head' },
+    h('span', { class: `badge ${i.severity}` }, i.severity),
+    h('span', { class: 'title' }, i.title),
+    h('span', { class: 'time' }, i.created_str || '')),
+  i.narrative ? h('div', { class: 'desc' }, i.narrative) : null,
+  h('div', { class: 'meta' }, [`${i.alert_count || 0} alerts${alerts.length ? ' (click to show)' : ''}`,
+    (i.source_ips || []).slice(0, 5).join(', '),
+    (i.categories || []).join(', ')].filter(Boolean).join('  ·  ')),
+  inner);
+}
+
 async function refreshIncidents() {
   const data = await api('/api/incidents?limit=50');
   const list = $('incident-list');
   list.replaceChildren(...data.incidents.map((i) => typeof i === 'string'
     ? h('div', { class: 'alert' }, i)
-    : h('div', { class: `alert sev-${i.severity}` },
-      h('div', { class: 'head' },
-        h('span', { class: `badge ${i.severity}` }, i.severity),
-        h('span', { class: 'title' }, i.title),
-        h('span', { class: 'time' }, i.created_str || '')),
-      i.narrative ? h('div', { class: 'desc' }, i.narrative) : null,
-      h('div', { class: 'meta' }, [`${i.alert_count || 0} alerts`,
-        (i.source_ips || []).slice(0, 5).join(', '),
-        (i.categories || []).join(', ')].filter(Boolean).join('  ·  ')))));
+    : incidentItem(i)));
   if (!data.incidents.length) list.append(h('div', { class: 'empty' }, 'No correlated incidents.'));
 }
 

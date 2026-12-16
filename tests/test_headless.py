@@ -273,6 +273,22 @@ class TestEndpoints(_ApiTestCase):
         self.assertIn('stats', body)
         self.assertIn('incidents', body)
 
+    def test_an_incident_carries_its_alerts_and_the_page_draws_them(self):
+        from src.alert_correlator import Incident
+        incident = Incident()
+        for alert in self.app.alert_manager.items[:2]:
+            incident.add_alert(alert)
+        self.app.alert_correlator._all_incidents = [incident]
+        self.addCleanup(setattr, self.app.alert_correlator, '_all_incidents', [])
+        [body] = self.get_json('/api/incidents')['incidents']
+        self.assertEqual([a['rule_id'] for a in body['alerts']], ['SYN-FLOOD', 'PORT-SCAN'])
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                               'src', 'webui', 'app.js'), encoding='utf-8') as f:
+            script = f.read()
+        # Drawn as the alert list draws an alert: as text, with its evidence.
+        self.assertIn('alerts.map(alertItem)', script)
+        self.assertIn(': incidentItem(i)', script)
+
     def test_unknown_path_is_404_json(self):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self.get('/does-not-exist')
