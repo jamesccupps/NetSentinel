@@ -109,6 +109,10 @@ class NetSentinelApp:
         # Initialize components
         from src.alerts import AlertManager
         self.alert_manager = AlertManager(self.config)
+        # Off until notify.enabled; then HIGH and CRITICAL alerts are also sent
+        # to the webhook or mailbox the owner set (src/notify.py).
+        from src.notify import Notifier
+        self.notifier = self.alert_manager.notifier = Notifier(self.config)
 
         # Threat Intelligence Engine (downloads and caches threat feeds)
         from src.threat_intel import ThreatIntelEngine

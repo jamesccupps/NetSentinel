@@ -298,6 +298,26 @@ DEFAULT_CONFIG = {
         "severity_filter": "LOW",       # LOW, MEDIUM, HIGH, CRITICAL
         "cooldown_sec": 30,             # Min time between duplicate alerts
     },
+    # Messages about alerts sent off this PC, to a webhook or by email
+    # (src/notify.py). Off until enabled. A message holds the severity, rule
+    # and title; addresses, names and the description only with
+    # include_details. webhook_url and smtp_password are credentials.
+    "notify": {
+        "enabled": False,
+        "min_severity": "HIGH",         # LOW, MEDIUM, HIGH, CRITICAL
+        "include_details": False,
+        "webhook_url": "",
+        "webhook_format": "json",       # json, ntfy, discord, slack
+        "email_to": "",
+        "email_from": "",
+        "smtp_host": "",
+        "smtp_port": 587,
+        "smtp_user": "",
+        "smtp_password": "",
+        "smtp_security": "starttls",    # starttls, ssl, none (this network only)
+        "max_per_hour": 20,
+        "label": "",                    # which NetSentinel this is, in the message
+    },
     "gui": {
         "refresh_rate_ms": 1000,
         "max_log_lines": 500,           # Max rows kept in the live packet log
@@ -475,6 +495,8 @@ def capture_filter(config):
 # negative. A value that is not a number falls back to the default, with a
 # warning in the log.
 SETTING_LIMITS = {
+    ('notify', 'smtp_port'): (1, 65535),
+    ('notify', 'max_per_hour'): (1, 1000),
     ('capture', 'snap_length'): (64, 262144),
     ('capture', 'max_pps'): (1, None),
     ('capture', 'pcap_max_file_mb'): (1, None),

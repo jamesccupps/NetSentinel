@@ -34,6 +34,8 @@ class AlertManager:
         self._alerts = deque(maxlen=self.max_stored)
         self._lock = threading.Lock()
         self._listeners = []  # GUI callbacks
+        # Messages off the PC, when the owner turned them on (src/notify.py).
+        self.notifier = None
 
         # Stats
         self.stats = {
@@ -102,6 +104,9 @@ class AlertManager:
         # Desktop notification for HIGH/CRITICAL (batched)
         if alert_level >= 2 and self.desktop_notify:
             self._batch_notification(alert)
+
+        if self.notifier is not None:
+            self.notifier.submit(alert)     # queues only; decides by its own settings
 
         # Sound for CRITICAL (with cooldown to prevent spam)
         if alert.severity == 'CRITICAL' and self.sound_enabled:
