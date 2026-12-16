@@ -115,7 +115,10 @@ def _common_name(subject):
 # many exfiltration tools send, and the bare words (cdn, edge, lb, pool...) were
 # matched anywhere in the label, so a long base32 string containing "lb" passed
 # as a load balancer. Now a word only counts as a whole leading label word, and
-# the hash-shaped patterns only count under a known cloud or CDN domain.
+# the hash-shaped patterns only count under a known cloud or CDN domain. And a
+# word label only counts when nothing else is left of the registered domain:
+# "v1." in front of 52 hex characters is the tunnel's own choice of first label
+# (AlertVerifier._verify_dns_tunnel).
 CDN_SUBDOMAIN_PATTERNS = [
     r'^(?:cdn|cache|static|assets|media|edge|origin|lb|pool|img|images)(?:\d{0,3}|-[a-z0-9-]{1,20})$',
     r'^v\d{1,3}$',                         # Version labels: v1, v2
@@ -553,19 +556,32 @@ class AlertVerifier:
     # ═══════════════════════════════════════════════════════════════
     # DATA EXFILTRATION
     # ═══════════════════════════════════════════════════════════════
-    def _exfil_program(self, evidence, process):
+    def _program_signature(self, evidence, process, alert=None):
         """
-        The uploading program's signature, through the process verifier: a
-        reason and a score, or None when it cannot be checked (no verifier, no
-        process, or the process gone). Run off the packet path: DATA-EXFIL is
-        verified in the app's deferred queue.
+        What the process verifier found of the program an alert names, or None
+        when it cannot be checked (no verifier, no process, the process gone,
+        signature checks turned off): its 'signature' ('valid', 'does not
+        verify' or 'none'), 'publisher', whether that publisher is 'trusted',
+        and whether the verifier called the file 'malicious'. It hashes the
+        file and runs PowerShell, so only for rules the app verifies in its
+        deferred queue (app._SLOW_VERIFY_RULES), never on the packet path.
+
+        The program is the pid in the evidence. An alert without one gives
+        alert, and its own connection is looked up among the capture's recent
+        ones; that counts only while the connection is still the named
+        program's, since Windows soon reuses a port for another.
         """
         if not self.process_verifier or not process or process == 'Unknown':
             return None
         pid = evidence.get('pid') or None
+        if not (isinstance(pid, int) and pid > 0):
+            pid = None
+            if alert is not None:
+                pid = self._pid_for_connection(alert, process)
+                if pid is None:
+                    return None
         try:
-            result = self.process_verifier.verify_process(
-                process_name=process, pid=pid if isinstance(pid, int) and pid > 0 else None)
+            result = self.process_verifier.verify_process(process_name=process, pid=pid)
         except Exception as e:
             logger.debug("Program check for %s failed: %s", process, e)
             return None
@@ -574,24 +590,63 @@ class AlertVerifier:
         if not sig or sig.get('skipped'):
             return None
         publisher = _common_name(sig.get('publisher', ''))
+        signature = ('valid' if sig.get('valid') else
+                     'does not verify' if sig.get('signed') else 'none')
         evidence['program_check'] = {
             'verdict': result.get('verdict', ''),
             'signed_by': publisher if sig.get('valid') else '',
-            'signature': ('valid' if sig.get('valid') else
-                          'does not verify' if sig.get('signed') else 'none'),
+            'signature': signature,
             'summary': result.get('summary', ''),
         }
-        if result.get('verdict') == 'MALICIOUS':
+        return {'signature': signature, 'publisher': publisher,
+                'trusted': bool(sig.get('valid') and checks.get('trusted_publisher')),
+                'malicious': result.get('verdict') == 'MALICIOUS',
+                'summary': result.get('summary', '')}
+
+    @staticmethod
+    def _pid_for_connection(alert, process):
+        """The pid at this PC's end of an alert's connection, if the capture
+        still has that connection as the named program's; else None."""
+        try:
+            from src.capture import process_for_connection
+        except Exception as e:
+            logger.debug("No connection table: %s", e)
+            return None
+        for local_port, remote in ((alert.src_port, alert.dst_ip),
+                                   (alert.dst_port, alert.src_ip)):
+            if not (local_port and remote):
+                continue
+            try:
+                found = process_for_connection(local_port, remote)
+            except Exception as e:
+                logger.debug("Connection lookup failed: %s", e)
+                continue
+            if found and found[1] and str(found[0]).lower() == process.lower():
+                return found[1]
+        return None
+
+    def _exfil_program(self, evidence, process):
+        """
+        The uploading program's signature, through the process verifier: a
+        reason and a score, or None when it cannot be checked (no verifier, no
+        process, or the process gone). Run off the packet path: DATA-EXFIL is
+        verified in the app's deferred queue.
+        """
+        program = self._program_signature(evidence, process)
+        if program is None:
+            return None
+        publisher = program['publisher']
+        if program['malicious']:
             return {'score': 3, 'reason': f"{process} failed its checks: "
-                                          f"{result.get('summary', '')}"}
-        if sig.get('valid') and checks.get('trusted_publisher'):
+                                          f"{program['summary']}"}
+        if program['trusted']:
             return {'score': -2, 'vouches': True,
                     'reason': f"Sent by {process}, signed by {publisher}"}
-        if sig.get('valid'):
+        if program['signature'] == 'valid':
             return {'score': -1, 'vouches': True,
                     'reason': f"Sent by {process}, signed by {publisher} "
                               f"(a publisher NetSentinel does not list)"}
-        if sig.get('signed'):
+        if program['signature'] == 'does not verify':
             return {'score': 3, 'reason': f"{process} carries a signature that does not "
                                           f"verify: forged or tampered"}
         return {'score': 1, 'reason': f"{process} is not signed"}
@@ -753,9 +808,17 @@ class AlertVerifier:
         parent = '.'.join(parts[-2:]) if len(parts) >= 2 else ''
         parent_is_cloud = bool(self.net_env and self.net_env.is_known_cloud_domain(parent))
 
-        # Check if it matches known CDN patterns: word labels anywhere, hash-shaped
-        # labels only under a known cloud domain (elsewhere they look like a tunnel).
-        patterns = CDN_SUBDOMAIN_PATTERNS + (CDN_HASH_PATTERNS if parent_is_cloud else [])
+        # Check if it matches known CDN patterns: hash-shaped labels only under a
+        # known cloud domain (elsewhere they look like a tunnel), and a word
+        # label only when it is everything left of the registered domain. The
+        # first label is the sender's to choose: 52 hex characters under one
+        # domain were HIGH, and "[LIKELY SAFE]" LOW with "v1." in front.
+        from src.public_suffix import registrable_domain
+        name = query.lower().strip('.')
+        registered = registrable_domain(name) or ''
+        left_of_it = name[:-len(registered) - 1] if registered and name != registered else ''
+        patterns = (CDN_SUBDOMAIN_PATTERNS if left_of_it == subdomain.lower() else []) \
+            + (CDN_HASH_PATTERNS if parent_is_cloud else [])
         for pattern in patterns:
             if re.search(pattern, subdomain, re.IGNORECASE):
                 reasoning.append(f"Subdomain matches CDN/cache pattern: {pattern}")
@@ -848,13 +911,11 @@ class AlertVerifier:
 
         query_count = evidence.get('query_count', 0)
         unique_domains = evidence.get('unique_domains', 0)
-        process = evidence.get('process', '')
 
-        # Browser-generated DNS is normal
-        browser_procs = {'chrome.exe', 'firefox.exe', 'msedge.exe', 'brave.exe', 'opera.exe'}
-        if process.lower() in browser_procs:
-            reasoning.append(f"DNS queries generated by browser ({process})")
-            score -= 2
+        # Not by the program's name: chrome.exe, firefox.exe and three more were
+        # -2 "generated by browser", which cancelled the +2 below for a burst
+        # of mostly unique names, and a name is the sender's to choose. What
+        # the lookups are decides, whoever sent them.
 
         # High unique domain ratio = DGA, low = just chatty app
         if isinstance(unique_domains, int) and query_count > 0:
@@ -1180,16 +1241,37 @@ class AlertVerifier:
 
         reasoning.append(f"Connection to known malicious port {port}")
 
-        # Check the process making the connection
+        # The program making the connection, by its signature through the
+        # process verifier. It was by name: anything called chrome.exe,
+        # firefox.exe, msedge.exe, svchost.exe, system or steam.exe was a
+        # "known application", and this alert "[LIKELY SAFE]" LOW.
         if process and process != 'Unknown':
-            proc_lower = process.lower()
-            safe_procs = {'chrome.exe', 'firefox.exe', 'msedge.exe', 'svchost.exe',
-                          'system', 'steam.exe'}
-            if proc_lower in safe_procs:
-                reasoning.append(f"Connection by known application: {process}")
+            runs_others_code = process.lower() in CODE_RUNNERS
+            program = None if runs_others_code else \
+                self._program_signature(evidence, process, alert)
+            if runs_others_code:
+                reasoning.append(f"Connection by {process}, which runs whatever it is "
+                                 f"handed, so its signature says nothing about this")
+                score += 1
+            elif program is None:
+                reasoning.append(f"Connection by: {process} (its signature could not be "
+                                 f"checked, and a name proves nothing)")
+                score += 1
+            elif program['malicious'] or program['signature'] == 'does not verify':
+                reasoning.append(f"Connection by {process}, which failed its checks: "
+                                 f"{program['summary'] or 'its signature does not verify'}")
+                score += 2
+            elif program['trusted']:
+                reasoning.append(f"Connection by known application: {process}, signed by "
+                                 f"{program['publisher']}")
                 score -= 1
+            elif program['signature'] == 'valid':
+                reasoning.append(f"Connection by: {process}, signed by "
+                                 f"{program['publisher']} (a publisher NetSentinel does "
+                                 f"not list)")
+                score += 1
             else:
-                reasoning.append(f"Connection by: {process}")
+                reasoning.append(f"Connection by: {process}, which is not signed")
                 score += 1
 
         if score >= 2:

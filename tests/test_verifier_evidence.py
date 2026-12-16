@@ -213,6 +213,28 @@ def shared_edge():
     return SimpleNamespace(cloud_ranges=ranges, edge_network=lambda ip: None)
 
 
+def checked_bad_port(process, signature=None, connection=None, port=4444):
+    """A BAD-PORT alert for process's connection to a port malware is known for,
+    after the verifier has been over it: (alert, what the process verifier was
+    asked). connection is what the capture's table has for the alert's own
+    connection, (program, pid), or None."""
+    from src.alert_verify import AlertVerifier
+    from src.ids_engine import Alert
+    alert = Alert('BAD-PORT', 'HIGH', 'Known Malicious Port', 'd', src_ip=PC, src_port=51000,
+                  dst_ip=C2, dst_port=port, protocol='TCP',
+                  evidence={'port': port, 'process': process})
+    checker = _Signature(**signature) if signature else None
+    verifier = AlertVerifier(reset_config(), process_verifier=checker)
+    with mock.patch('src.capture.process_for_connection', return_value=connection):
+        verifier.verify_alert(alert)
+    return alert, (checker.asked if checker else [])
+
+
+def hex_tunnel(prefix=''):
+    """52 hex characters of data under a made-up domain, as dnscat2 sends them."""
+    return prefix + bytes((i * 131 + 7) % 256 for i in range(26)).hex() + '.exfil.example'
+
+
 def raised(alerts, rule):
     return [a for a in alerts if a.rule_id == rule]
 
@@ -466,6 +488,105 @@ class TestAConnectionToAListedAddress(unittest.TestCase):
         same = self.open_connection('chrome.exe', SIGNED_GOOGLE, PROGRAM_FILES, feed=feed,
                                     remote_port=8443)
         self.assertEqual(sev(same), 'CRITICAL')
+
+
+class TestStringsTheSenderChooses(unittest.TestCase):
+    """A process name and a first DNS label, both the sender's to choose, each
+    took a HIGH alert to "[LIKELY SAFE]" LOW."""
+
+    BY_NAME = ('svchost.exe', 'System', 'chrome.exe', 'firefox.exe', 'msedge.exe', 'steam.exe')
+
+    def test_a_trusted_name_alone_does_not_lower_a_bad_port(self):
+        for process in self.BY_NAME:
+            with self.subTest(process=process):
+                alert, _ = checked_bad_port(process)
+                self.assertNotIn('FALSE_POSITIVE', verdict_of(alert))
+                self.assertEqual(sev(alert), 'HIGH')
+                self.assertNotIn('LIKELY SAFE', alert.title)
+
+    def test_a_browser_whose_signature_verifies_still_does(self):
+        alert, asked = checked_bad_port('chrome.exe', signature=GOOGLE,
+                                        connection=('chrome.exe', 4242))
+        self.assertEqual(asked, [('chrome.exe', 4242)])
+        self.assertEqual(verdict_of(alert), 'LIKELY_FALSE_POSITIVE')
+        self.assertEqual(sev(alert), 'LOW')
+        self.assertIn('signed by Google LLC', reasons(alert))
+        self.assertEqual(alert.evidence['program_check']['signed_by'], 'Google LLC')
+
+    def test_a_program_only_named_like_a_browser_does_not(self):
+        for signature in (UNSIGNED, dict(publisher='CN=Google LLC', valid=False),
+                          dict(publisher='CN=Example Software Ltd')):
+            with self.subTest(signature=signature):
+                alert, _ = checked_bad_port('chrome.exe', signature=signature,
+                                            connection=('chrome.exe', 4242))
+                self.assertEqual(verdict_of(alert), 'LIKELY_THREAT')
+                self.assertEqual(sev(alert), 'HIGH')
+
+    def test_a_program_that_cannot_be_checked_is_not_lowered(self):
+        """The connection is gone from the table, or its port is another
+        program's by now: nobody is asked, and nothing is lowered."""
+        for connection in (None, ('other.exe', 999)):
+            with self.subTest(connection=connection):
+                alert, asked = checked_bad_port('chrome.exe', signature=GOOGLE,
+                                                connection=connection)
+                self.assertEqual(asked, [])
+                self.assertEqual(sev(alert), 'HIGH')
+                self.assertIn('could not be checked', reasons(alert))
+
+    def test_a_signed_script_host_on_a_bad_port_gets_no_credit(self):
+        alert, _ = checked_bad_port('powershell.exe', signature=MICROSOFT,
+                                    connection=('powershell.exe', 4242))
+        self.assertEqual(verdict_of(alert), 'LIKELY_THREAT')
+        self.assertEqual(sev(alert), 'HIGH')
+
+    def test_the_bad_port_check_runs_off_the_packet_path(self):
+        """It reads a program's signature now, which takes PowerShell seconds."""
+        from src import app
+        self.assertIn('BAD-PORT', app._SLOW_VERIFY_RULES)
+
+    def tunnel(self, query):
+        from src.dns_analysis import domain_entropy
+        from src.ids_engine import Alert
+        alert = Alert('DNS-TUNNEL', 'HIGH', 'Possible DNS Tunneling', 'd', src_ip=PC, evidence={
+            'full_query': query, 'query_length': len(query),
+            'subdomain_entropy': round(domain_entropy(query.rsplit('.', 2)[0].replace('.', '')),
+                                       2)})
+        verify(alert, net_env=cloud_env())
+        return alert
+
+    def test_a_first_label_does_not_excuse_the_data_behind_it(self):
+        plain = self.tunnel(hex_tunnel())
+        self.assertEqual(sev(plain), 'HIGH')
+        for prefix in ('v1.', 'us.', 'eu2.', 'cdn-eu.', 'static.', 'edge-7.'):
+            with self.subTest(prefix=prefix):
+                alert = self.tunnel(hex_tunnel(prefix))
+                self.assertEqual(verdict_of(alert), verdict_of(plain))
+                self.assertEqual(sev(alert), 'HIGH')
+                self.assertNotIn('CDN', reasons(alert))
+
+    def test_a_cdn_label_that_is_the_whole_subdomain_still_counts(self):
+        alert = self.tunnel('cdn-03.assets.example')
+        self.assertIn('CDN', reasons(alert))
+
+    def flood(self, process, unique):
+        from src.ids_engine import Alert
+        alert = Alert('DNS-FLOOD', 'MEDIUM', 'Excessive DNS Queries', 'd', src_ip=PC, evidence={
+            'query_count': 60, 'unique_domains': unique, 'process': process})
+        verify(alert)
+        return alert
+
+    def test_a_browsers_name_does_not_explain_a_burst_of_new_names(self):
+        named, unnamed = self.flood('chrome.exe', 58), self.flood('updater_x.exe', 58)
+        self.assertEqual(verdict_of(named), 'LIKELY_THREAT')
+        self.assertEqual(verdict_of(named), verdict_of(unnamed))
+        self.assertNotIn('browser', reasons(named).lower())
+
+    def test_repeated_lookups_are_still_an_app_polling(self):
+        for process in ('chrome.exe', 'updater_x.exe', 'Unknown'):
+            with self.subTest(process=process):
+                alert = self.flood(process, 12)
+                self.assertEqual(verdict_of(alert), 'LIKELY_FALSE_POSITIVE')
+                self.assertEqual(sev(alert), 'LOW')
 
 
 if __name__ == '__main__':

@@ -39,9 +39,9 @@ from test_third_review import T0, DAY, http_get, tcp, udp  # noqa: E402
 from test_upload_history import engine as upload_engine, exfil, upload  # noqa: E402
 from test_verifier_evidence import (GOOGLE, MICROSOFT, NOT_SIGNED, PROGRAM_FILES,  # noqa: E402
                                     SIGNED_GOOGLE, SIGNED_MICROSOFT, SYSTEM32, UNSIGNED,
-                                    checked_connection, checked_upload, connect,
-                                    engine as cloud_engine, resolve, scanner_list,
-                                    shared_edge)
+                                    checked_bad_port, checked_connection, checked_upload,
+                                    connect, engine as cloud_engine, hex_tunnel, resolve,
+                                    scanner_list, shared_edge)
 
 PC = '192.168.10.32'
 GATEWAY = '192.168.10.1'
@@ -245,6 +245,26 @@ class TestAttacksStillAlert(unittest.TestCase):
         ids = IDSEngine(reset_config(), alert_callback=alerts.append)
         ids.inspect_packet(query(PC, f'{encoded(40)}.t.tunnel-domain.example'))
         self.assertRaised(alerts, 'DNS-TUNNEL', 'MEDIUM')
+
+    def test_a_dns_tunnel_whose_names_start_like_a_cdns(self):
+        """"[LIKELY SAFE]" LOW: 52 hex characters of data with "v1." in front."""
+        from src.ids_engine import IDSEngine
+        for prefix in ('', 'v1.', 'us.', 'cdn-eu.'):
+            with self.subTest(prefix=prefix):
+                alerts = []
+                ids = IDSEngine(reset_config(), alert_callback=alerts.append)
+                ids.inspect_packet(query(PC, hex_tunnel(prefix)))
+                self.assertRaised(verified(alerts), 'DNS-TUNNEL', 'HIGH')
+
+    def test_a_backdoor_connection_from_a_program_named_like_a_browser(self):
+        """"[LIKELY SAFE]" LOW for anything named chrome.exe, svchost.exe or
+        system, signed or not."""
+        for process, signature in (('chrome.exe', None), ('svchost.exe', None),
+                                   ('chrome.exe', UNSIGNED)):
+            with self.subTest(process=process, signature=signature):
+                alert, _ = checked_bad_port(process, signature=signature,
+                                            connection=(process, 4242))
+                self.assertRaised([alert], 'BAD-PORT', 'HIGH')
 
     def test_a_port_scan(self):
         from src.ids_engine import IDSEngine
@@ -594,6 +614,12 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
         connections already open when monitoring starts."""
         alert = checked_connection(self, 'Discord.exe', NOT_SIGNED, {}, feed=scanner_list(),
                                    ids=shared_edge())
+        self.assertEqual(sev(alert), 'LOW')
+
+    def test_a_browser_on_a_port_malware_is_known_for(self):
+        """Still LOW, now that its signature is what is checked, not its name."""
+        alert, _ = checked_bad_port('chrome.exe', signature=GOOGLE,
+                                    connection=('chrome.exe', 4242))
         self.assertEqual(sev(alert), 'LOW')
 
     def test_a_path_monitor_mapping_its_routes(self):

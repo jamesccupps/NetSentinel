@@ -39,6 +39,8 @@ _SLOW_VERIFY_RULES = frozenset({
     'IOC-SUSPICIOUS-PROC', 'IOC-PROC-NAME', 'IOC-LISTEN-PORT', 'IOC-ACTIVE-THREAT',
     # Its check reads the uploading program's signature (alert_verify._exfil_program).
     'DATA-EXFIL',
+    # And this one the connecting program's (alert_verify._verify_bad_port).
+    'BAD-PORT',
 })
 
 # What NetSentinel's own network audit looks like to its own IDS: a port scan
