@@ -850,6 +850,17 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
             tcp(NAS, 21, PC, 50001, b'230 User logged in, proceed.\r\n', server=21))
         self.assertEqual([a.rule_id for a in raised if a.rule_id == 'FORENSICS-CREDENTIAL'], [])
 
+    def test_a_print_job(self):
+        """Found by the whole-program review: each packet of a print job was a
+        finding and a row in the vault, 3,000 for one 4.4 MB job."""
+        from src.forensics import NetworkForensics
+        f = NetworkForensics()
+        for i in range(3000):
+            f.analyze_packet(tcp(PC, 50000, '192.168.10.50', 9100, b'x' * 1400, server=9100,
+                                 ts=T0 + i * 0.001))
+        self.assertEqual(len([d for d in f.sensitive_data
+                              if d['data_type'] == 'Network Printer']), 1)
+
     def test_tailscale_timing_its_relay_servers(self):
         """160 HIGH "ICMP Flood" alerts on 11-10: 29 relays, a few pings a second each."""
         ids, alerts = ping_engine()

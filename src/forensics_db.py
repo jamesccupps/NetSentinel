@@ -79,6 +79,14 @@ NOT_CREDENTIALS = frozenset({
 # vault every minute per device (outside review, 2026-11-14, N10).
 VAULT_SAVE_EVERY_SEC = 30
 
+# Credentials and sensitive findings kept, each, at most; past it the oldest
+# go. Every save re-encrypts the whole list, so it cannot grow without end.
+MAX_VAULT_ENTRIES = 20000
+
+# Retention ran only at startup, so a vault left running kept everything.
+# save_pending, called every few seconds, applies it this often.
+RETENTION_EVERY_SEC = 3600
+
 KEY_SOURCE_PASSPHRASE = 'passphrase(scrypt)'
 KEY_SOURCE_MACHINE = 'machine-derived(obfuscation only)'
 
@@ -227,6 +235,7 @@ class ForensicsDB:
         self._service_index = {f"{s['ip']}:{s['port']}": s for s in self._services}
 
         removed = self._enforce_retention()
+        self._last_retention = time.monotonic()
 
         logger.info(
             "ForensicsDB initialized: %d credentials, %d services, %d sensitive items "
@@ -350,6 +359,10 @@ class ForensicsDB:
 
             self._credentials.append(entry)
             self._cred_index[key] = entry
+            if len(self._credentials) > MAX_VAULT_ENTRIES:
+                # A tenth at a time, so the index is not rebuilt on every add.
+                self._credentials = self._credentials[-(MAX_VAULT_ENTRIES * 9 // 10):]
+                self._cred_index = {self._dedup_key(c): c for c in self._credentials}
             # Written with its log line, by _add_log's _save_soon just below.
             self._pending.add('creds')
 
@@ -403,6 +416,8 @@ class ForensicsDB:
         }
         with self._lock:
             self._sensitive.append(entry)
+            if len(self._sensitive) > MAX_VAULT_ENTRIES:
+                self._sensitive = self._sensitive[-(MAX_VAULT_ENTRIES * 9 // 10):]
             # Written with its log line, by _add_log's _save_soon just below.
             self._pending.add('sensitive')
 
@@ -490,14 +505,21 @@ class ForensicsDB:
 
     def clear_all(self):
         """Clear all forensics data."""
-        self._credentials = []
-        self._services = []
-        self._sensitive = []
-        self._log = []
-        self._save_encrypted(self._creds_file, [])
-        self._save_json(self._services_file, [])
-        self._save_encrypted(self._sensitive_file, [])
-        self._save_json(self._log_file, [])
+        with self._lock:
+            self._credentials = []
+            self._services = []
+            self._sensitive = []
+            self._log = []
+            # The indexes too: left behind, a credential seen before Clear was a
+            # duplicate after it and never stored again until a restart.
+            self._cred_index = {}
+            self._service_index = {}
+            self._pending.clear()
+            self._dirty_creds = False
+            self._save_encrypted(self._creds_file, [])
+            self._save_json(self._services_file, [])
+            self._save_encrypted(self._sensitive_file, [])
+            self._save_json(self._log_file, [])
         logger.info("Forensics database cleared.")
 
     # ─── Internal ─────────────────────────────────────────────
@@ -524,6 +546,9 @@ class ForensicsDB:
         """Write new findings not yet written. The app calls this every few
         seconds, so a crash loses at most that much."""
         with self._lock:
+            if time.monotonic() - self._last_retention >= RETENTION_EVERY_SEC:
+                self._last_retention = time.monotonic()
+                self._enforce_retention()
             if self._pending:
                 self._write_pending()
 

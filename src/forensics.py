@@ -2539,15 +2539,20 @@ class NetworkForensics:
                     src, dst, port, ts, risk='MEDIUM')
 
         # ─── Elasticsearch ───────────────────────────────────
+        # This and the printer below are standing conditions: once a day per
+        # sender, server and port. Per packet, one print job was 3,000 findings
+        # and as many rows in the vault.
         if port == 9200 or sport == 9200:
-            if b'/_search' in payload or b'/_cat' in payload or b'/_cluster' in payload:
+            if ((b'/_search' in payload or b'/_cat' in payload or b'/_cluster' in payload)
+                    and not self._seen_today(('Elasticsearch', src, dst, port), ts)):
                 self._add_sensitive_data('Elasticsearch',
                     'Elasticsearch API access without TLS — database queries visible',
                     src, dst, port, ts, risk='CRITICAL')
 
         # ─── Printer ─────────────────────────────────────────
         if port in (515, 631, 9100):
-            if pkt_info.payload_size > 100:
+            if (pkt_info.payload_size > 100
+                    and not self._seen_today(('Network Printer', src, dst, port), ts)):
                 self._add_sensitive_data('Network Printer',
                     f'Unencrypted print data ({pkt_info.payload_size} bytes) — document contents visible',
                     src, dst, port, ts, risk='MEDIUM')
