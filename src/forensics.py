@@ -465,8 +465,11 @@ IRC_PASS_RE = re.compile(rb'PASS\s+(\S+)', re.IGNORECASE)
 # Modbus/SCADA (any traffic on these ports is concerning)
 # No specific credential pattern — the protocol itself has no auth
 
-# Private keys in transit
-PRIVATE_KEY_RE = re.compile(rb'-----BEGIN\s+(?:RSA\s+)?PRIVATE\s+KEY-----')
+# Private keys in transit: every PEM kind file_scan knows (src/file_scan.py:
+# _PEM_KEY), OpenSSH's own (what ssh-keygen writes) and an armored PGP key.
+PRIVATE_KEY_RE = re.compile(
+    rb'-----BEGIN\s+(?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED)\s+)?PRIVATE\s+KEY-----'
+    rb'|-----BEGIN\s+PGP\s+PRIVATE\s+KEY\s+BLOCK-----')
 
 # Credit card patterns (basic). The number must stand on its own: 16 digits in
 # the middle of a hash, a longer number or a word are not a card. Apt's by-hash

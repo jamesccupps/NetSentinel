@@ -455,6 +455,12 @@ class TestAttacksStillAlert(unittest.TestCase):
                                                body=body), server=80))
         self.assertRaised(raised, 'FORENSICS-SENSITIVE-DATA', 'HIGH', title='Credit Card')
 
+    def test_an_openssh_private_key_sent_in_the_clear(self):
+        raised = _Pipeline().feed(tcp(PC, 50000, NAS, 21,
+                                      b'-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n',
+                                      server=21))
+        self.assertRaised(raised, 'FORENSICS-SENSITIVE-DATA', 'HIGH', title='Private Key')
+
     def test_a_redis_that_answers_anyone(self):
         """Judged on a connection seen from its start: one open before capture
         started authenticated where nobody saw it."""

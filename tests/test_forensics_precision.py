@@ -191,5 +191,30 @@ class TestEveryCardShapedNumberIsChecked(unittest.TestCase):
         self.assertEqual(self.cards(b'order=4000000000000001&ref=4000000000000003&cvv=123'), [])
 
 
+
+class TestEveryKindOfPrivateKey(unittest.TestCase):
+    """Only "PRIVATE KEY" and "RSA PRIVATE KEY" were seen: an OpenSSH key, the
+    format ssh-keygen writes, went by in the clear unnoticed. Headers only:
+    the bodies here are not keys."""
+
+    def keys(self, *headers):
+        f = forensics()
+        for i, header in enumerate(headers):
+            f.analyze_packet(tcp(PC, 50000 + i, NAS, 21,
+                                 f'STOR id\r\n-----BEGIN {header}-----\nAAAA\n'.encode(),
+                                 server=21, ts=T0 + i))
+        return len(found(f, 'Private Key'))
+
+    def test_each_kind(self):
+        for header in ('PRIVATE KEY', 'RSA PRIVATE KEY', 'OPENSSH PRIVATE KEY',
+                       'EC PRIVATE KEY', 'DSA PRIVATE KEY', 'ENCRYPTED PRIVATE KEY',
+                       'PGP PRIVATE KEY BLOCK'):
+            self.assertEqual(self.keys(header), 1, header)
+
+    def test_public_halves_are_not(self):
+        self.assertEqual(self.keys('PUBLIC KEY', 'CERTIFICATE', 'PGP PUBLIC KEY BLOCK',
+                                   'OPENSSH PUBLIC KEY'), 0)
+
+
 if __name__ == '__main__':
     unittest.main()
