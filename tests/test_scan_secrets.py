@@ -7,12 +7,17 @@ looks like, a real credential in the source.
 """
 
 import base64
+import io
 import json
 import os
 import random
+import re
 import string
 import sys
+import time
 import unittest
+import zipfile
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(1, os.path.dirname(os.path.abspath(__file__)))  # tests/, for _test_support
@@ -425,6 +430,137 @@ class TestVolume(unittest.TestCase):
         token = 'ghp_' + rand(36, seed='once')
         r = scan(f'GITHUB_TOKEN={token}\n', '.env')
         self.assertEqual(kinds(r), ['github_token'])
+
+
+# The patterns _strip_tags, _key_blocks and _xml_password_elements replaced,
+# with their bounds as parameters so that short samples reach them.
+def old_tags(limit):
+    return re.compile(r'<[^>]{0,%d}>' % limit)
+
+
+def old_pem(limit):
+    return re.compile(r'-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----'
+                      r'(?:[\s\S]{0,%d}?-----END [A-Z ]{0,40}-----)?' % limit)
+
+
+def old_putty(limit):
+    return re.compile(r'PuTTY-User-Key-File-\d+:[^\r\n]{0,200}'
+                      r'(?:[\s\S]{0,%d}?Private-MAC:[^\r\n]*)?' % limit)
+
+
+def old_xml_password(attrs, inner):
+    return re.compile(r'(?is)<((?:[\w-]+:)?(?:AdministratorPassword|AdminPassword|Password|'
+                      r'Passwd|Pass|Pwd))(\s[^>]{0,%d})?>(.{0,%d}?)</\1\s*>' % (attrs, inner))
+
+
+class TestBoundedSpans(unittest.TestCase):
+    """The spans the old regexes matched, found in one reading of the text."""
+
+    def samples(self, pieces, seed, count=4000, longest=24):
+        rng = random.Random(seed)
+        for _ in range(count):
+            yield ''.join(rng.choice(pieces) for _ in range(rng.randrange(1, longest)))
+
+    def test_tags_are_dropped_as_the_regex_dropped_them(self):
+        for limit in (0, 3, 2000):
+            old = old_tags(limit)
+            with mock.patch.object(file_scan, '_TAG_MAX', limit):
+                for text in self.samples(['<', '>', 'a', 'bc', ' ', '<w:t>', '</w:t>'], limit):
+                    self.assertEqual(file_scan._strip_tags(text), old.sub(' ', text), text)
+        for text in ('<' + 'a' * 2000 + '>x', '<' + 'a' * 2001 + '>x', '<<' + 'a' * 2000 + '>x',
+                     '<a>' * 3 + '<' * 5000 + '>' + '<b>', ''):
+            self.assertEqual(file_scan._strip_tags(text), old_tags(2000).sub(' ', text))
+
+    def test_key_blocks_are_the_ones_the_regex_matched(self):
+        pem = ['-----BEGIN PRIVATE KEY-----', '-----BEGIN RSA PRIVATE KEY-----', '-----END PRIVATE KEY-----',
+               '-----END ', '-----', 'MIIE', '\n', ' ', 'PRIVATE KEY BLOCK-----', '-----BEGIN PGP ']
+        putty = ['PuTTY-User-Key-File-2:', 'PuTTY-User-Key-File-3: ssh-ed25519', 'Private-MAC:', 'Private-MAC: 0f',
+                 'AAAA', '\n', '\r\n', ' ', 'x' * 150]
+        for limit in (0, 20, 12000):
+            for begin, end, old, pieces in (
+                    (file_scan._PEM_BEGIN, file_scan._PEM_END, old_pem(limit), pem),
+                    (file_scan._PUTTY_BEGIN, file_scan._PUTTY_END, old_putty(limit), putty)):
+                with mock.patch.object(file_scan, '_KEY_BLOCK_MAX', limit):
+                    for text in self.samples(pieces, limit):
+                        self.assertEqual(
+                            list(file_scan._key_blocks(text, begin.finditer(text), end)),
+                            [m.span() for m in old.finditer(text)], text)
+
+    def test_password_elements_are_the_ones_the_regex_matched(self):
+        pieces = ['<Pwd>', '</Pwd>', '<Password>', '</password >', '<ns:Pass a="1">', '</ns:Pass>',
+                  '<Pass', '</Pass', '>', '<', ' ', '\n', 'x', 'hunter', '<Value>', '</Value>',
+                  '<AdministratorPassword\tb="2" >', '</AdministratorPassword>', '<Passwd x', 'ns:']
+        for attrs, inner in ((500, 4000), (4, 9), (0, 0)):
+            old = old_xml_password(attrs, inner)
+            with mock.patch.object(file_scan, '_XML_ATTRS_MAX', attrs), \
+                    mock.patch.object(file_scan, '_XML_INNER_MAX', inner):
+                for text in self.samples(pieces, attrs):
+                    self.assertEqual(
+                        list(file_scan._xml_password_elements(text, file_scan._XML_OPEN.finditer(text))),
+                        [(m.group(1), m.group(2) or '', m.start(3), m.end(3)) for m in old.finditer(text)],
+                        text)
+
+
+class TestHostileText(unittest.TestCase):
+    """
+    Text built to make a pattern slow: one opening repeated, with nothing to
+    close it. A regex search holds the GIL, so a slow one stops capture, the
+    GUI and the dashboard for as long as it runs. Every pattern with a bounded
+    wildcard in it has its opening here; a new one should add its own.
+
+    Times are measured against ordinary text of the same size on the same
+    machine, so a slow CI runner does not flake them. The slowest of these
+    takes about 5 times as long as ordinary text; the patterns this was
+    written for (tags, password elements, private-key blocks) took 30 times.
+    """
+
+    SIZE = 128 * 1024
+    TIMES_ORDINARY = 12
+    OPENINGS = [
+        '<', '<a ', '<Pwd>', '<Pwd><', '<x:Pwd>', '<Password a="', '</Pwd>', '<Pwd></Pwd', '<Pwd><Value>',
+        '-----BEGIN PRIVATE KEY-----', '-----BEGIN RSA PRIVATE KEY-----\n', '-----END ', '-----',
+        '-----BEGIN PRIVATE KEY----------END', 'PuTTY-User-Key-File-2:', 'PuTTY-User-Key-File-2:\n',
+        'Private-MAC:', '"private_key":"-----BEGIN', '<keyMaterial>', '<keyMaterial>x', 'cpassword="',
+        '"auth":"', '_authToken=', 'password=', 'password = "', 'x_password_', 'aPassword', 'aTokenKey = ',
+        'convertto-securestring "', 'net user a ', 'http://a:', 'https://a/a;', 'https://a?a=',
+        'authorization: basic ', 'authorization: bearer ', 'twilio_', 'https://discord.com/api/webhooks/',
+        'eyJaaaaaaaa.', 'a.', 'a-', 'a_', 'a=', 'aa=', 'AA=', 'a@', 'a@a.', '1.', 'ff:', '00-', '4111 ',
+        '123-45-', B * 2 + 'a' + B, B * 4 + 'a', 'host=', 'data source', 'stream\n', 'pass,', 'pass\n',
+        'export SECRET=', 'SECRET="', ' ', '\n', '\t', 'A', '=', '"', "'", '\x00', 'a\x00',
+        'powershell -', 'pwsh ', 'certutil ', 'regsvr32 ', 'rundll32 ', 'bitsadmin ', 'set-mppreference ',
+        'i' 'ex ', '| i' 'ex', 'invoke-' 'expression', '.download' 'string(', 'mshta ', '-enc AAAA', '-e ',
+        '<EventID', '<Data Name="a">',
+    ]
+
+    @staticmethod
+    def seconds(name, data):
+        started = time.perf_counter()
+        file_scan.scan_bytes(name, data)
+        return time.perf_counter() - started
+
+    def repeated(self, token):
+        return (token * (self.SIZE // len(token) + 1))[:self.SIZE].encode('latin-1')
+
+    def test_no_opening_repeated_takes_long(self):
+        ordinary = self.repeated('2026-11-05 09:14:07 INFO  job 4411 finished: 12 files copied to the archive\n')
+        unit = min(self.seconds('notes.txt', ordinary) for _ in range(3))
+        limit = max(unit * self.TIMES_ORDINARY, 0.25)
+        for token in self.OPENINGS:
+            data = self.repeated(token)
+            for name in ('notes.txt', 'unattend.xml') if token.startswith('<') else ('notes.txt',):
+                with self.subTest(token=token, name=name):
+                    # the better of two tries, so that one pause on a busy machine is not a failure
+                    took = self.seconds(name, data)
+                    if took >= limit:
+                        took = min(took, self.seconds(name, data))
+                    self.assertLess(took, limit)
+
+    def test_a_document_part_of_nothing_but_tag_openings(self):
+        # a 4 KB .docx whose document.xml was 4 MB of '<' held the GIL for ten seconds
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('word/document.xml', '<' * (4 * 1024 * 1024))
+        self.assertLess(self.seconds('minutes.docx', buf.getvalue()), 3.0)
 
 
 if __name__ == '__main__':

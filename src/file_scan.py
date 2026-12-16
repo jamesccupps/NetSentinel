@@ -25,6 +25,7 @@ import os
 import re
 import zipfile
 import zlib
+from array import array
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from io import BytesIO
@@ -224,9 +225,14 @@ _TRIGGERS.update({
 
 # ─── Structured secrets ─────────────────────────────────────────────────
 
-_PEM_KEY = re.compile(r'-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----'
-                      r'(?:[\s\S]{0,12000}?-----END [A-Z ]{0,40}-----)?')
-_PUTTY_KEY = re.compile(r'PuTTY-User-Key-File-\d+:[^\r\n]{0,200}(?:[\s\S]{0,12000}?Private-MAC:[^\r\n]*)?')
+# A private key is its opening line and, where a closing line starts within
+# _KEY_BLOCK_MAX characters of it, everything up to the end of that
+# (_key_blocks).
+_PEM_BEGIN = re.compile(r'-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----')
+_PEM_END = re.compile(r'-----END [A-Z ]{0,40}-----')
+_PUTTY_BEGIN = re.compile(r'PuTTY-User-Key-File-\d+:[^\r\n]{0,200}')
+_PUTTY_END = re.compile(r'Private-MAC:[^\r\n]*')
+_KEY_BLOCK_MAX = 12000
 _GCP_MARKER = re.compile(r'"type"\s*:\s*"service_account"')
 _GCP_KEY = re.compile(r'"private_key"\s*:\s*"(-----BEGIN[^"]{0,12000})"')
 _CPASSWORD = re.compile(r'(?i)\bcpassword\s*=\s*"([A-Za-z0-9+/=]{8,})"')
@@ -235,8 +241,13 @@ _CPASSWORD = re.compile(r'(?i)\bcpassword\s*=\s*"([A-Za-z0-9+/=]{8,})"')
 # domain. It is not a secret of ours; it is why cpassword is a leak.
 _GPP_KEY = bytes.fromhex('4e9906e8fcb66cc9faf49310620ffee8f496e806cc057990209b09a433b66c1b')
 _UNATTEND_MARK = re.compile(r'(?i)urn:schemas-microsoft-com:unattend|<unattend\b')
-_XML_PASSWORD = re.compile(r'(?is)<((?:[\w-]+:)?(?:AdministratorPassword|AdminPassword|Password|'
-                           r'Passwd|Pass|Pwd))(\s[^>]{0,500})?>(.{0,4000}?)</\1\s*>')
+# A password element is <NAME attributes>, at most _XML_INNER_MAX characters,
+# and the first </NAME> after them (_xml_password_elements).
+_XML_NAME = r'((?:[\w-]+:)?(?:AdministratorPassword|AdminPassword|Password|Passwd|Pass|Pwd))'
+_XML_OPEN = re.compile(r'(?i)<' + _XML_NAME + r'(?=[\s>])')
+_XML_CLOSE = re.compile(r'(?i)</' + _XML_NAME + r'\s*>')
+_XML_ATTRS_MAX = 500
+_XML_INNER_MAX = 4000
 _XML_VALUE = re.compile(r'(?is)<(?:[\w-]+:)?Value(?:\s[^>]{0,200})?>([^<]{1,2048})</(?:[\w-]+:)?Value\s*>')
 _XML_PLAIN = re.compile(r'(?is)<(?:[\w-]+:)?PlainText\s*>\s*(true|false)\s*<')
 _WIFI_KEY = re.compile(r'(?is)<keyMaterial>\s*([^<\s][^<]{0,511}?)\s*</keyMaterial>')
@@ -273,8 +284,8 @@ _NO_ENTROPY_EXTS = ('.min.js', '.min.css', '.map', '.lock', '.sum', '.svg', '.pe
                     '.o', '.obj', '.lib', '.a', '.wasm', '.pdf')
 
 _TRIGGERS.update({
-    _PEM_KEY: ('PRIVATE KEY',), _PUTTY_KEY: ('PuTTY-User-Key-File',), _CPASSWORD: ('cpassword',),
-    _XML_PASSWORD: ('pass', 'pwd'), _WIFI_KEY: ('keymaterial',), _NPMRC: ('_auth', '_password'),
+    _PEM_BEGIN: ('PRIVATE KEY',), _PUTTY_BEGIN: ('PuTTY-User-Key-File',), _CPASSWORD: ('cpassword',),
+    _XML_OPEN: ('pass', 'pwd'), _WIFI_KEY: ('keymaterial',), _NPMRC: ('_auth', '_password'),
     _EXPORT_HEADER: ('pass',), _UNC: ('\\\\',),
     _HOST_SETTING: ('host', 'server', 'source', 'computer', 'machine', 'controller'),
 })
@@ -435,6 +446,84 @@ def _looks_secret(s):
     if _secret_shaped(s):
         return True
     return '.' not in s and looks_random(s)
+
+
+# ─── Bounded spans, read once ───────────────────────────────────────────
+#
+# Each of these was one regex with a bounded wildcard in the middle
+# ('<[^>]{0,2000}>', a lazy '[\s\S]{0,12000}?' up to a key's closing line,
+# '.{0,4000}?' up to a closing tag). Where the end never came, the regex read
+# the whole bound again from every opening: megabytes of '<', of '<Pwd>' or of
+# '-----BEGIN PRIVATE KEY-----' took 2 to 9 seconds each, and a search holds
+# the GIL, so capture, the GUI and the dashboard stopped with it. These give
+# the same spans and read the text once.
+
+_TAG_MAX = 2000
+
+
+def _strip_tags(text):
+    """The text with every <...> of up to _TAG_MAX characters replaced by a space."""
+    pieces, pos = [], 0
+    start = text.find('<')
+    while start >= 0:
+        end = text.find('>', start + 1)
+        if end < 0:
+            break
+        if end - start - 1 > _TAG_MAX:
+            # that '>' is too far for this '<'; the next '<' that can match
+            # is the first one near enough to it
+            start = text.find('<', max(start + 1, end - _TAG_MAX - 1))
+            continue
+        pieces.append(text[pos:start])
+        pos = end + 1
+        start = text.find('<', pos)
+    pieces.append(text[pos:])
+    return ' '.join(pieces)
+
+
+def _key_blocks(text, openings, closing):
+    """
+    (start, end) of each private-key block, given the matches of its opening
+    line: as far as the end of the first closing line, if that starts within
+    _KEY_BLOCK_MAX characters of the opening line's end, else that line alone.
+    """
+    resume, found = 0, None
+    for m in openings:
+        if m.start() < resume:
+            continue            # inside the block before it
+        if found is None or (found and found.start() < m.end()):
+            # the first closing line after this opening is also the first
+            # after every later opening that ends before it: searched for once
+            found = closing.search(text, m.end()) or False
+        resume = m.end()
+        if found and found.start() - resume <= _KEY_BLOCK_MAX:
+            resume = found.end()
+        yield m.start(), resume
+
+
+def _xml_password_elements(text, openings):
+    """
+    (tag name, attributes, content start, content end) of each password
+    element, given the matches of _XML_OPEN.
+    """
+    closers = {}
+    for m in _XML_CLOSE.finditer(text):
+        closers.setdefault(m.group(1).lower(), array('Q')).append(m.start())
+    if not closers:
+        return
+    resume = 0
+    for m in openings:
+        starts = closers.get(m.group(1).lower())
+        if m.start() < resume or not starts:
+            continue
+        # '>' at once, or white space and up to _XML_ATTRS_MAX characters first
+        gt = text.find('>', m.end(), m.end() + _XML_ATTRS_MAX + 2)
+        if gt < 0:
+            continue
+        i = bisect_left(starts, gt + 1)
+        if i < len(starts) and starts[i] - (gt + 1) <= _XML_INNER_MAX:
+            resume = _XML_CLOSE.match(text, starts[i]).end()
+            yield m.group(1), text[m.end():gt], gt + 1, starts[i]
 
 
 # ─── URLs ───────────────────────────────────────────────────────────────
@@ -635,7 +724,7 @@ def _extract(name, data, options, notes):
                     with zf.open(info) as f:
                         chunk = f.read(budget)
                     budget -= len(chunk)
-                    parts.append(re.sub(r'<[^>]{0,2000}>', ' ', chunk.decode('utf-8', 'replace')))
+                    parts.append(_strip_tags(chunk.decode('utf-8', 'replace')))
             text = '\n'.join(parts)
             if vba:
                 return _append(text, '\n'.join(vba))
@@ -712,8 +801,9 @@ def _iter_pdf_streams(data):
 
 
 _EVT_DATA = re.compile(r'<Data Name="([^"<>]{1,80})"\s*>([^<]*)</Data>')
-_EVT_NAMED = re.compile(r'<(EventID|Computer|Channel)\b[^>]*>([^<]*)<')
-_TAGS = re.compile(r'<[^>]{0,2000}>')
+# [^<>]*, not [^>]*: with no '>' to find, that read to the end of the record
+# from every '<EventID' in it
+_EVT_NAMED = re.compile(r'<(EventID|Computer|Channel)\b[^<>]*>([^<]*)<')
 
 
 def _evtx_text(data, max_records, notes):
@@ -751,7 +841,7 @@ def _evtx_text(data, max_records, notes):
 def _flatten_event(xml):
     s = _EVT_DATA.sub(lambda m: f' {m.group(1)}: {m.group(2)};', xml)
     s = _EVT_NAMED.sub(lambda m: f' {m.group(1)}: {m.group(2)}; <', s)
-    s = html.unescape(_TAGS.sub(' ', s))
+    s = html.unescape(_strip_tags(s))
     return ' '.join(s.split())
 
 
@@ -1039,11 +1129,11 @@ class _TextScan:
             for m in _GCP_KEY.finditer(text):
                 self.add_secret('gcp_service_account', 'GCP service-account key', 'CRITICAL',
                                 m.start(1), m.end(1), m.group(1))
-        for m in self._find(_PEM_KEY):
-            self.add_secret('private_key', 'Private key', 'CRITICAL', m.start(), m.end(), m.group(0))
-        for m in self._find(_PUTTY_KEY):
-            self.add_secret('private_key', 'Private key (PuTTY)', 'CRITICAL', m.start(), m.end(),
-                            m.group(0))
+        for start, end in _key_blocks(text, self._find(_PEM_BEGIN), _PEM_END):
+            self.add_secret('private_key', 'Private key', 'CRITICAL', start, end, text[start:end])
+        for start, end in _key_blocks(text, self._find(_PUTTY_BEGIN), _PUTTY_END):
+            self.add_secret('private_key', 'Private key (PuTTY)', 'CRITICAL', start, end,
+                            text[start:end])
         for m in self._find(_CPASSWORD):
             # decrypted and masked in one step: the clear value is never kept
             clear = _gpp_decrypt(m.group(1))
@@ -1079,9 +1169,9 @@ class _TextScan:
         text = self.text
         unattend = bool(_UNATTEND_MARK.search(text[:65536])) or os.path.basename(
             self.name.replace('\\', '/')).lower() in ('unattend.xml', 'autounattend.xml', 'sysprep.xml')
-        for m in self._find(_XML_PASSWORD):
-            tag = m.group(1).split(':')[-1].lower()
-            inner, base = m.group(3), m.start(3)
+        for name, attributes, base, stop in _xml_password_elements(text, self._find(_XML_OPEN)):
+            tag = name.split(':')[-1].lower()
+            inner = text[base:stop]
             v = _XML_VALUE.search(inner)
             if v:
                 raw, start = v.group(1), base + v.start(1)
@@ -1101,7 +1191,7 @@ class _TextScan:
                                 'CRITICAL', start, end, clear, mask('unattend_password', clear))
             else:
                 clear = stripped
-                if 'base64' in (m.group(2) or '').lower():
+                if 'base64' in attributes.lower():
                     clear = _b64_text(stripped, 'utf-8') or stripped
                 self.add_secret('password', 'Password or secret in a setting', 'HIGH', start, end,
                                 clear, mask('password', clear))
