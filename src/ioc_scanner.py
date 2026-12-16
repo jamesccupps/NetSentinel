@@ -199,6 +199,13 @@ _DIGIT_EDGE_BITS = -3.0
 # -9.5, "sophosxl" -8.5, "nflxvideo" -8.
 DGA_SCORE_THRESHOLD = -10.0
 DGA_MIN_LABEL_LENGTH = 8
+# A name of words with their vowels left out ("crwdcntrl", crowd control) is
+# all consonant pairs, which score as random. Read with the vowel that suits
+# each pair best put back between them, its pairs average this many bits or
+# more; random letters without a vowel seldom do. Measured on random labels
+# of 8, 10, 12, 16 and 20 letters, it spares 0.06, 0.03, 0.01, 0.01 and 0
+# points of those caught; it spares "crwdcntrl", "cntrlpnl", "pstmrkcdn".
+_VOWELLESS_BITS_PER_PAIR = 1.2
 # Not names on the internet, so no DGA's: a home router's search suffix makes
 # a browser's random probes for DNS hijacking (three at each start and each
 # change of network) "xkqzvbnmq.lan", and the lan label scores as random.
@@ -232,12 +239,26 @@ def dga_score(label):
     return bits if judged else None
 
 
+def _words_without_vowels(label):
+    """Whether a label of consonants alone reads as words with their vowels
+    left out (_VOWELLESS_BITS_PER_PAIR)."""
+    if len(label) < 2 or not (label.isascii() and label.isalpha()) or \
+            any(c in 'aeiou' for c in label):
+        return False
+    bits = 0.0
+    for a, b in zip(label, label[1:]):
+        bits += max(_PAIR_BITS[a + b],
+                    max(min(_PAIR_BITS[a + v], _PAIR_BITS[v + b]) for v in 'aeiou'))
+    return bits / (len(label) - 1) >= _VOWELLESS_BITS_PER_PAIR
+
+
 def looks_generated(label):
     """Whether a registered label reads as random letters rather than words."""
     if len(label) < DGA_MIN_LABEL_LENGTH:
         return False
     score = dga_score(label)
-    return score is not None and score < DGA_SCORE_THRESHOLD
+    return score is not None and score < DGA_SCORE_THRESHOLD and \
+        not _words_without_vowels(label.lower())
 
 # Domains/patterns that look like DGA but are legitimate.
 # These generate high-entropy subdomains by design.
@@ -312,6 +333,22 @@ DGA_WHITELIST_SUFFIXES = {
 
 # Full domain exact matches that are legitimate
 DGA_WHITELIST_EXACT = set()
+
+# Registered domains whose names mean nothing on purpose, or read as random
+# letters: an affiliate network's link domains, a tracker's, a brand's. A page
+# of affiliate links looks up five in a minute. Matched on the registered
+# domain alone: a DGA cannot register a name that is taken, and a name that
+# merely ends in one of these is another domain.
+DGA_MEANINGLESS_DOMAINS = frozenset({
+    # Commission Junction (CJ Affiliate)'s link domains
+    'anrdoezrs.net', 'awltovhc.com', 'dpbolvw.net', 'jdoqocy.com', 'kqzyfj.com',
+    'tkqlhce.com', 'ftjcfx.com', 'lduhtrp.net', 'tqlkg.com', 'yceml.net', 'apmebf.com',
+    'emjcd.com',
+    # Lotame's audience data ("crowd control")
+    'crwdcntrl.net',
+    # EZVIZ cameras' cloud
+    'ezvizlife.com',
+})
 
 # OneDrive keeps files in numbered Azure storage accounts
 # (onedriveclubproddm20046.blob.core.windows.net), and a sync looks up several
@@ -552,6 +589,10 @@ class IOCScanner:
                 is_whitelisted = True
 
             if not is_whitelisted and domain.rstrip('.').endswith(_LOCAL_SUFFIXES):
+                is_whitelisted = True
+
+            if not is_whitelisted and \
+                    registrable_domain(domain.rstrip('.')) in DGA_MEANINGLESS_DOMAINS:
                 is_whitelisted = True
 
             if not is_whitelisted:

@@ -30,7 +30,7 @@ import test_beacon_tracker as beacons  # noqa: E402
 import test_brute_force_logins as logins  # noqa: E402
 from test_card_boundaries import apt_by_hash, card_post  # noqa: E402
 from test_dga_names import (  # noqa: E402
-    GENERATED, ONEDRIVE_SYNC, READABLE, WEB_PAGES, dga_findings, random_names)
+    AFFILIATE_PAGE, GENERATED, ONEDRIVE_SYNC, READABLE, WEB_PAGES, dga_findings, random_names)
 from test_dns_tunnel import encoded, query  # noqa: E402
 import test_duplicate_frames as twice  # noqa: E402
 from test_fourth_review import confirmed, who_is  # noqa: E402
@@ -1029,6 +1029,11 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
         search suffix, must stay quiet."""
         probes = [n.replace('.com', '.lan') for n in random_names(9, 12)]
         self.assertEqual(dga_findings(READABLE) + dga_findings(probes), [])
+
+    def test_a_page_of_affiliate_links(self):
+        """Commission Junction's link domains are meaningless on purpose, and with
+        Lotame's "crwdcntrl" and EZVIZ's "ezvizlife" five scored as generated."""
+        self.assertEqual(dga_findings(AFFILIATE_PAGE), [])
 
     def test_an_ad_servers_pool_in_one_answer(self):
         """A HIGH "Fast-Flux Hosting": an ad server's name answered once with 67

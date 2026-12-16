@@ -147,5 +147,47 @@ class TestGeneratedNamesOfTypicalLength(unittest.TestCase):
         self.assertEqual(dga_findings(random_names(20, 7)), [])
 
 
+# A page of affiliate links and a camera app: Commission Junction's link
+# domains are meaningless on purpose, Lotame's is "crowd control" without its
+# vowels, and EZVIZ's is a brand.
+AFFILIATE_PAGE = ['www.anrdoezrs.net', 'www.awltovhc.com', 'bcp.crwdcntrl.net',
+                  'tags.crwdcntrl.net', 'apiius.ezvizlife.com', 'www.dpbolvw.net',
+                  'www.jdoqocy.com', 'www.kqzyfj.com', 'www.tkqlhce.com', 'click.anrdoezrs.net']
+
+
+class TestNamesThatAreMeaninglessOnPurpose(unittest.TestCase):
+
+    def test_a_page_of_affiliate_links(self):
+        """Four of these scored as generated, and five in ten minutes is a HIGH."""
+        self.assertEqual(dga_findings(AFFILIATE_PAGE), [])
+
+    def test_the_allowance_is_for_those_domains_only(self):
+        """A generated name that ends in one of them is another registered
+        domain, and still judged."""
+        names = [n.replace('.com', '-anrdoezrs.com') for n in random_names(10, 12)]
+        self.assertTrue(dga_findings(names))
+        self.assertTrue(dga_findings(GENERATED + ['www.anrdoezrs.net']))
+
+    def test_words_with_their_vowels_left_out(self):
+        from src.ioc_scanner import looks_generated
+        for label in ('crwdcntrl', 'cntrlpnl', 'pstmrkcdn'):
+            self.assertFalse(looks_generated(label), label)
+        for label in ('xkqzvbnmtrwplh', 'qwrtzpsdfghjkl', 'zxcvbnmlkjhgfd', 'bcdfghjklmnp'):
+            self.assertTrue(looks_generated(label), label)
+
+    def test_the_catch_rate_for_random_labels(self):
+        """What the pair score caught when it was brought in (70, 82, 90, 97 and
+        99% at 8, 10, 12, 16 and 20 letters), less no more than a tenth of a
+        point for the names that read as words without their vowels."""
+        import random
+        from src.ioc_scanner import looks_generated
+        r = random.Random(7)
+        for length, floor in ((8, 0.695), (10, 0.82), (12, 0.89), (16, 0.96), (20, 0.985)):
+            labels = [''.join(r.choices('abcdefghijklmnopqrstuvwxyz', k=length))
+                      for _ in range(20000)]
+            caught = sum(map(looks_generated, labels)) / len(labels)
+            self.assertGreaterEqual(caught, floor, length)
+
+
 if __name__ == '__main__':
     unittest.main()
