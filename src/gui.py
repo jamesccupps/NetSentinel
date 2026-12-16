@@ -328,6 +328,28 @@ _TEXT_SHAPES = {
     'syslog.allowed_senders': (
         lambda v: all(_is_address(a) for a in re.split(r'[,\s]+', v) if a),
         'must be addresses, such as 192.168.1.1, separated by commas'),
+    'notify.smtp_host': (
+        lambda v: _is_address(v) or bool(_HOST.match(v)),
+        'must be a name or an address, such as mail.example.com'),
+}
+
+
+def _email_problem(text):
+    if all(_EMAIL.match(part.strip()) for part in text.split(',')):
+        return ''
+    return 'must be an email address, such as me@example.com'
+
+
+def _webhook_problem(text):
+    from src.notify import webhook_problem
+    return webhook_problem(text)
+
+
+# Text settings checked by a function that says why: '' when it is right.
+_TEXT_CHECKS = {
+    'notify.webhook_url': _webhook_problem,
+    'notify.email_to': _email_problem,
+    'notify.email_from': _email_problem,
 }
 
 
@@ -388,6 +410,11 @@ def settings_from_form(raw, reasons=None):
         if shape is not None and text and not shape[0](text):
             wrong(key, shape[1])
             continue
+        check = _TEXT_CHECKS.get(key)
+        why = check(text) if check is not None and text else ''
+        if why:
+            wrong(key, why)
+            continue
         if key == 'alerts.severity_filter':
             text = text.upper()
         values[key] = text
@@ -425,6 +452,21 @@ def list_entries(text):
 # name of letters (a leading dot, as in .example.com, is allowed).
 _DOMAIN = re.compile(r'^\.?(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)+'
                      r'[a-z][a-z0-9-]{0,62}$', re.IGNORECASE)
+# A host name: dot-separated labels, one label allowed (a name on this network).
+_HOST = re.compile(r'^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+                   r'(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$', re.IGNORECASE)
+_EMAIL = re.compile(r'^[^@\s,]+@[^@\s,]+\.[^@\s,]+$')
+
+
+class _FormConfig:
+    """The Settings form's values where a Config is expected: Send test
+    sends with what is in the form, not what was saved."""
+
+    def __init__(self, values):
+        self._values = values
+
+    def get(self, *keys, default=None):
+        return self._values.get('.'.join(keys), default)
 
 
 # ─── Start with Windows ────────────────────────────────────────────────────────
@@ -2852,6 +2894,10 @@ class NetSentinelGUI:
         for key, label, default in alert_settings:
             self._add_setting_row(alert_card, key, label, default)
 
+        notify_card = Card(scroll_frame, title="NOTIFICATIONS")
+        notify_card.pack(fill='x', padx=8, pady=(0, 8))
+        self._build_notify_settings(notify_card)
+
         start_card = Card(scroll_frame, title="STARTING")
         start_card.pack(fill='x', padx=8, pady=(0, 8))
         self._build_autostart(start_card)
@@ -3157,6 +3203,111 @@ class NetSentinelGUI:
 
         threading.Thread(target=work, name='restart-into-copy', daemon=True).start()
 
+    # ─── Notifications (src/notify.py) ───────────────────────────────────
+
+    def _setting_hint(self, parent, text):
+        tk.Label(parent, text=text, font=('Segoe UI', 8), fg=COLORS['text_dim'],
+                 bg=COLORS['bg_card'], anchor='w', justify='left',
+                 wraplength=px(560)).pack(fill='x')
+
+    def _build_notify_settings(self, parent):
+        from src.notify import FORMATS
+        self._add_setting_toggle(
+            parent, 'notify.enabled',
+            'Send alerts to a webhook or by email, for when I am away from this PC', False)
+        self._add_setting_choice(parent, 'notify.min_severity', 'Lowest severity sent',
+                                 [(s, s) for s in ('LOW', 'MEDIUM', 'HIGH', 'CRITICAL')],
+                                 'HIGH')
+        self._add_setting_toggle(parent, 'notify.include_details',
+                                 'Include addresses, names and the description', False)
+        self._setting_hint(parent, "Without it, only the severity, the rule and its title "
+                                   "leave this PC.")
+        self._add_setting_secret(parent, 'notify.webhook_url', 'Webhook address')
+        # Why the address cannot be used, as it is typed. webhook_problem's
+        # words never repeat the address, which is a credential.
+        self._webhook_problem = tk.Label(parent, text='', font=('Segoe UI', 8),
+                                         fg=COLORS['orange'], bg=COLORS['bg_card'], anchor='w',
+                                         justify='left', wraplength=px(560))
+        self._webhook_problem.pack(fill='x')
+        self._secret_widgets['notify.webhook_url'].bind(
+            '<KeyRelease>', lambda e: self._show_webhook_problem())
+        self._show_webhook_problem()
+        self._add_setting_choice(parent, 'notify.webhook_format', 'Webhook format',
+                                 [(f, f) for f in FORMATS], 'json')
+        self._setting_hint(parent, "json suits Home Assistant and most others; ntfy, discord "
+                                   "and slack send what those services expect.")
+        for key, label, default in (
+                ('notify.email_to', 'Email to', ''),
+                ('notify.email_from', 'Email from (blank: the user name)', ''),
+                ('notify.smtp_host', 'Mail server', ''),
+                ('notify.smtp_port', 'Mail server port', '587'),
+                ('notify.smtp_user', 'Mail user name', '')):
+            self._add_setting_row(parent, key, label, default)
+        self._add_setting_secret(parent, 'notify.smtp_password', 'Mail password')
+        self._add_setting_choice(parent, 'notify.smtp_security', 'Mail security',
+                                 (('starttls', 'STARTTLS'), ('ssl', 'SSL'),
+                                  ('none', 'None (only a server on this network)')),
+                                 'starttls')
+        self._add_setting_row(parent, 'notify.max_per_hour', 'At most this many an hour', '20')
+        self._add_setting_row(parent, 'notify.label', 'Name for this PC in messages', '')
+        row = tk.Frame(parent, bg=COLORS['bg_card'])
+        row.pack(fill='x', pady=4)
+        self._notify_test_button = tk.Button(
+            row, text="Send test", font=('Segoe UI', 9), bg=COLORS['bg_input'],
+            fg=COLORS['text'], relief='flat', padx=12, cursor='hand2',
+            command=self._notify_send_test)
+        self._notify_test_button.pack(side='left')
+        self._notify_test_result = tk.Label(
+            row, text="Sends one message with what is in this form, saved or not.",
+            font=('Segoe UI', 8), fg=COLORS['text_dim'], bg=COLORS['bg_card'], anchor='w',
+            justify='left', wraplength=px(440))
+        self._notify_test_result.pack(side='left', fill='x', padx=8)
+
+    def _show_webhook_problem(self):
+        text = self._secret_widgets['notify.webhook_url'].get().strip()
+        self._webhook_problem.config(text=_webhook_problem(text) if text else '')
+
+    def _form_value(self, key):
+        widget = self._setting_widgets.get(key) or self._secret_widgets[key]
+        return bool(widget.get()) if isinstance(widget, tk.BooleanVar) else widget.get()
+
+    def _notify_send_test(self):
+        """One message, with what is in the form, after Save's checks: off the
+        Tk thread, since a mail server can take its time."""
+        from src import notify
+        keys = [k for k in list(self._setting_widgets) + list(self._secret_widgets)
+                if k.startswith('notify.')]
+        reasons = {}
+        values, bad = settings_from_form({k: self._form_value(k) for k in keys}, reasons)
+        if bad:
+            # The field and why, never what it holds: two of them are secrets.
+            self._notify_test_result.config(
+                text="Not sent. " + "; ".join(
+                    f"{self._setting_labels.get(k, k)}: {reasons.get(k, 'is not right')}"
+                    for k in bad), fg=COLORS['red'])
+            return
+        form = _FormConfig(values)
+        self._notify_test_button.config(state='disabled')
+        self._notify_test_result.config(text="Sending...", fg=COLORS['text_dim'])
+
+        def work():
+            try:
+                why = notify.Notifier(form).send_test()
+            except Exception as e:
+                why = e.__class__.__name__      # never its text: it can hold the address
+            self._ui.call(done, why)
+
+        def done(why):
+            try:
+                self._notify_test_button.config(state='normal')
+                self._notify_test_result.config(
+                    text=f"Not sent: {presentation.truncate_middle(why, 200)}" if why
+                    else "Sent.", fg=COLORS['red'] if why else COLORS['green'])
+            except tk.TclError:
+                pass                # the window is closing
+
+        threading.Thread(target=work, name='notify-test', daemon=True).start()
+
     def _add_setting_row(self, parent, key, label, default):
         row = tk.Frame(parent, bg=COLORS['bg_card'])
         row.pack(fill='x', pady=3)
@@ -3188,6 +3339,7 @@ class NetSentinelGUI:
         entry.insert(0, str(self.app.config.get(*key.split('.'), default='') or ''))
         entry.pack(side='left', padx=8)
         self._secret_widgets[key] = entry
+        self._setting_labels[key] = label
 
     def _show_threat_data(self):
         """Each source: in use or not, and why not (src/data_sources.py)."""
@@ -3234,16 +3386,19 @@ class NetSentinelGUI:
 
     def _save_settings(self):
         """Save all settings from the UI to config."""
-        raw = {key: (bool(entry.get()) if isinstance(entry, tk.BooleanVar) else entry.get())
-               for key, entry in self._setting_widgets.items()}
+        raw = {key: self._form_value(key)
+               for key in list(self._setting_widgets) + list(self._secret_widgets)}
         reasons = {}
         values, bad = settings_from_form(raw, reasons)
         bl_ips, bl_domains, bl_bad = list_entries(self._blacklist_text.get('1.0', 'end'))
         if bad or bl_bad:
             # Nothing is saved until all of it is right.
             labels = getattr(self, '_setting_labels', {})
-            lines = [f"  {labels.get(key, key)}: {reasons.get(key, 'is not right')} "
-                     f"(it says {presentation.truncate_middle(str(raw[key]), 40)!r})"
+            # What a field says is repeated, except a secret's (a webhook
+            # address is a credential too).
+            lines = [f"  {labels.get(key, key)}: {reasons.get(key, 'is not right')}"
+                     + ('' if key in self._secret_widgets else
+                        f" (it says {presentation.truncate_middle(str(raw[key]), 40)!r})")
                      for key in bad]
             lines += [f"  Blacklist: {presentation.truncate_middle(entry, 60)!r} is not an "
                       "address, a network or a domain" for entry in bl_bad[:10]]
@@ -3254,14 +3409,20 @@ class NetSentinelGUI:
             return
         for key, val in values.items():
             self.app.config.set(*key.split('.'), val, save=False)
-        for key, entry in self._secret_widgets.items():
-            self.app.config.set(*key.split('.'), entry.get().strip(), save=False)
 
         # Addresses and networks are blacklists.ips; domains, blacklists.domains.
         self.app.config.set('blacklists', 'ips', bl_ips, save=False)
         self.app.config.set('blacklists', 'domains', bl_domains, save=False)
 
         self.app.config.save()
+        # Notifications apply now: an alert in the next minute should go where
+        # the form says.
+        notifier = getattr(self.app, 'notifier', None)
+        if notifier is not None:
+            try:
+                notifier.configure(self.app.config)
+            except Exception as e:
+                logger.warning("Notification settings not applied: %s", e.__class__.__name__)
         # Several settings (priority, review mode, GeoIP, thresholds) are read when
         # NetSentinel starts, so offer the restart that applies them.
         if messagebox.askyesno(
