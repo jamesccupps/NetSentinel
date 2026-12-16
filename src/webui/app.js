@@ -123,6 +123,7 @@ function fmtRate(v) {
 }
 const fmtPps = (v) => `${fmtRate(v)} pkt/s`;
 const fmtBps = (v) => `${fmtBytes(v)}/s`;
+const fmtDay = (t) => new Date(t * 1000).toLocaleDateString([], { weekday: 'short', day: 'numeric' });
 const fmtClock = (t, seconds) => new Date(t * 1000).toLocaleTimeString([],
   seconds ? { hour: '2-digit', minute: '2-digit', second: '2-digit' } : { hour: '2-digit', minute: '2-digit' });
 
@@ -133,7 +134,7 @@ function niceStep(max, ticks) {
   const unit = raw / power;
   return (unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 5 ? 5 : 10) * power;
 }
-const TIME_STEPS = [60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600];
+const TIME_STEPS = [60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400];
 
 // A time series on a time axis: the average per bucket as a filled line, the
 // peak as a faint line above it, and a readout under the pointer. The line
@@ -201,7 +202,9 @@ class TimeChart {
     // Time axis: the smallest round step that leaves room for each label.
     const span = Math.max(1, this.to - this.from);
     const room = Math.max(2, Math.floor((f.right - f.left) / 78));
-    const tstep = TIME_STEPS.find((s) => span / s <= room) || 21600;
+    const tstep = TIME_STEPS.find((s) => span / s <= room) || 86400;
+    // Past a day, a clock time alone does not say which day.
+    const stamp = span > 86400 ? fmtDay : fmtClock;
     const offset = new Date().getTimezoneOffset() * 60;   // label on local round times
     g.textAlign = 'center'; g.textBaseline = 'top';
     for (let t = Math.ceil((this.from - offset) / tstep) * tstep + offset; t <= this.to; t += tstep) {
@@ -209,7 +212,7 @@ class TimeChart {
       if (xx < f.left + 16 || xx > f.right - 16) continue;
       g.strokeStyle = '#1e242c';
       g.beginPath(); g.moveTo(xx, f.top); g.lineTo(xx, f.bottom); g.stroke();
-      g.fillStyle = '#7d8590'; g.fillText(fmtClock(t), xx, f.bottom + 7);
+      g.fillStyle = '#7d8590'; g.fillText(stamp(t), xx, f.bottom + 7);
     }
 
     if (!this.points.length) {
@@ -280,8 +283,9 @@ class TimeChart {
     const p = this.points[this.hover];
     if (!p) { this.tip.hidden = true; return; }
     const f = this.frame();
-    const when = this.bucket > 5
-      ? `${fmtClock(p.t - this.bucket + 5, true)} – ${fmtClock(p.t, true)}` : fmtClock(p.t, true);
+    const day = this.to - this.from > 86400 ? `${fmtDay(p.t)} ` : '';
+    const when = day + (this.bucket > 5
+      ? `${fmtClock(p.t - this.bucket + 5, true)} – ${fmtClock(p.t, true)}` : fmtClock(p.t, true));
     // replaceChildren writes a null as the text "null"; h() skips it.
     this.tip.replaceChildren(...[
       h('div', { class: 'when' }, when),
@@ -297,7 +301,7 @@ class TimeChart {
 }
 
 const charts = {};
-const RANGES = [[15, '15 min'], [60, '1 hour'], [360, '6 hours'], [1440, '24 hours']];
+const RANGES = [[15, '15 min'], [60, '1 hour'], [360, '6 hours'], [1440, '24 hours'], [10080, '7 days']];
 const chartView = { minutes: 60, fetched: 0 };
 try {
   const saved = Number(localStorage.getItem('ns-range'));
@@ -433,7 +437,8 @@ function evidenceView(ev) {
 
 function alertItem(a) {
   const key = a.id || `${a.timestamp}|${a.rule_id}|${a.title}`;
-  const evidence = h('div', { class: 'evidence-wrap', hidden: !expanded.has(key) }, evidenceView(a.evidence));
+  const evidence = h('div', { class: 'evidence-wrap', hidden: !expanded.has(key) },
+    evidenceView(a.evidence), captureButton(a));
   // With the UniFi console's names, when it knows the hosts.
   const ev = a.evidence || {};
   const named = (ip, name) => (name ? `${ip} (${name})` : ip);
@@ -456,6 +461,19 @@ function alertItem(a) {
   a.description ? h('div', { class: 'desc' }, a.description) : null,
   h('div', { class: 'meta' }, [where, a.rule_id, a.category].filter(Boolean).join('  ·  ')),
   evidence);
+}
+
+// The traffic saved around an alert, for Wireshark.
+function captureButton(a) {
+  if (!(a.evidence || {}).packet_capture || !overview || !overview.controls || a.id == null) return null;
+  return h('button', {
+    type: 'button', class: 'secondary',
+    title: 'Raw traffic: it can hold what the alert shows masked. Keep it on this PC.',
+    onclick: (e) => {
+      e.stopPropagation();
+      downloadFrom(`/api/alerts/capture?id=${encodeURIComponent(a.id)}`, `netsentinel-alert-${a.id}.pcap`);
+    },
+  }, 'Download capture');
 }
 
 function table(headers, rows) {
@@ -548,14 +566,53 @@ async function refreshRecentAlerts() {
 
 // ─── Alerts ──────────────────────────────────────────────────────────────
 
-const alertView = { severity: 'ALL', search: '', alerts: [] };
+const ALERT_PAGE = 300;
+const alertView = { severity: 'ALL', search: '', minutes: 0, openOnly: false, limit: ALERT_PAGE,
+  alerts: [], total: 0, stored: 0, counts: {} };
+
+// The search runs on the server, over every alert stored and its evidence:
+// the page used to fetch the newest 1,000 and look through six of their fields.
+function alertQuery(limit, offset) {
+  const q = new URLSearchParams({ limit, offset: offset || 0 });
+  if (alertView.severity !== 'ALL') q.set('severity', alertView.severity);
+  if (alertView.search) q.set('q', alertView.search);
+  if (alertView.openOnly) q.set('open', '1');
+  if (alertView.minutes) q.set('since', Math.floor(Date.now() / 1000 - alertView.minutes * 60));
+  return `/api/alerts?${q}`;
+}
 
 async function refreshAlerts() {
-  const data = await api('/api/alerts?limit=1000');
-  alertView.alerts = data.alerts;
+  const data = await api(alertQuery(alertView.limit));
+  Object.assign(alertView, { alerts: data.alerts, total: data.total, stored: data.stored,
+    counts: data.matching_by_severity || {} });
   renderAlerts();
   if ($('rule-record').open) await refreshRuleRecord();
   if ($('verdict-list').open) await refreshVerdicts();
+}
+
+const ALERT_COLUMNS = ['time_str', 'severity', 'rule_id', 'title', 'description', 'src_ip', 'src_port',
+  'dst_ip', 'dst_port', 'protocol', 'category', 'acknowledged'];
+
+async function exportAlerts() {
+  const button = $('alert-export');
+  button.disabled = true;
+  try {
+    const rows = [];
+    for (let offset = 0; ; offset += 1000) {
+      const data = await api(alertQuery(1000, offset));
+      rows.push(...data.alerts);
+      if (rows.length >= data.total || !data.alerts.length) break;
+    }
+    if (!rows.length) { toast('No alerts match, so there is nothing to export.'); return; }
+    download('netsentinel-alerts.csv', csv([[...ALERT_COLUMNS, 'your_verdict', 'evidence'],
+      ...rows.map((a) => [...ALERT_COLUMNS.map((c) => a[c]),
+        (a.evidence || {}).your_verdict || '', JSON.stringify(a.evidence || {})])]), 'text/csv');
+    toast(`${fmtNum(rows.length)} alerts exported.`);
+  } catch (e) {
+    toast(`Could not export: ${e.message}`);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function refreshRuleRecord() {
@@ -592,23 +649,31 @@ async function refreshVerdicts() {
   if (!d.verdicts.length) $('verdict-table').replaceChildren(h('tr', null, h('td', null, 'No verdicts: nothing is silenced.')));
 }
 
+function alertFilterChanged() {
+  alertView.limit = ALERT_PAGE;
+  refreshAlerts().catch((e) => toast(e.message));
+}
+
 function renderAlerts() {
-  const counts = { ALL: alertView.alerts.length };
-  for (const a of alertView.alerts) counts[a.severity] = (counts[a.severity] || 0) + 1;
+  const counts = Object.assign({}, alertView.counts);
+  counts.ALL = SEVERITIES.reduce((n, s) => n + (counts[s] || 0), 0);
   $('severity-chips').replaceChildren(...['ALL', ...SEVERITIES].map((s) => h('button', {
     type: 'button', class: `chip${alertView.severity === s ? ' on' : ''}`,
-    onclick: () => { alertView.severity = s; renderAlerts(); },
+    onclick: () => { alertView.severity = s; alertFilterChanged(); },
   }, s === 'ALL' ? 'All' : s[0] + s.slice(1).toLowerCase(), h('span', { class: 'n' }, counts[s] || 0))));
 
-  const q = alertView.search.toLowerCase();
-  const shown = alertView.alerts.filter((a) =>
-    (alertView.severity === 'ALL' || a.severity === alertView.severity) &&
-    (!q || [a.title, a.description, a.src_ip, a.dst_ip, a.rule_id, a.category]
-      .some((f) => String(f || '').toLowerCase().includes(q))));
   const list = $('alert-list');
-  list.replaceChildren(...shown.slice(0, 300).map(alertItem));
-  if (!shown.length) list.append(h('div', { class: 'empty' }, 'No alerts match.'));
-  else if (shown.length > 300) list.append(h('div', { class: 'empty' }, `Showing 300 of ${shown.length}. Narrow the filter to see the rest.`));
+  list.replaceChildren(...alertView.alerts.map(alertItem));
+  if (!alertView.alerts.length) {
+    list.append(h('div', { class: 'empty' }, alertView.stored ? 'No alerts match.' : 'No alerts. Quiet is good.'));
+  } else if (alertView.total > alertView.alerts.length) {
+    list.append(h('div', { class: 'empty' },
+      `Showing the newest ${fmtNum(alertView.alerts.length)} of ${fmtNum(alertView.total)}. `,
+      alertView.limit < 900 ? h('button', {
+        type: 'button', class: 'secondary',
+        onclick: () => { alertView.limit += ALERT_PAGE; refreshAlerts().catch((e) => toast(e.message)); },
+      }, 'Show more') : 'Narrow the search to see older ones, or export them all.'));
+  }
 }
 
 // ─── Exposures ───────────────────────────────────────────────────────────
@@ -1366,7 +1431,15 @@ document.addEventListener('DOMContentLoaded', () => {
   charts.bw = new TimeChart($('chart-bw'), { colour: '#39d2c0', format: fmtBps, axis: fmtBytes, base: 1024 });
   renderRanges();
   window.addEventListener('resize', () => { charts.pps.draw(); charts.bw.draw(); });
-  $('alert-search').addEventListener('input', (e) => { alertView.search = e.target.value; renderAlerts(); });
+  let searching = null;
+  $('alert-search').addEventListener('input', (e) => {
+    alertView.search = e.target.value.trim();
+    clearTimeout(searching);
+    searching = setTimeout(alertFilterChanged, 250);   // not a request per keystroke
+  });
+  $('alert-range').addEventListener('change', (e) => { alertView.minutes = Number(e.target.value) || 0; alertFilterChanged(); });
+  $('alert-open').addEventListener('change', (e) => { alertView.openOnly = e.target.checked; alertFilterChanged(); });
+  $('alert-export').addEventListener('click', exportAlerts);
   $('device-search').addEventListener('input', (e) => { deviceView.search = e.target.value; renderDevices(); });
   $('exposure-search').addEventListener('input', (e) => { exposureView.search = e.target.value; renderExposures(); });
   $('rule-record').addEventListener('toggle', () => { if ($('rule-record').open) refreshRuleRecord().catch(() => {}); });

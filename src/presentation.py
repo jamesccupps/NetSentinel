@@ -154,7 +154,7 @@ def top_talkers(talkers, limit=10):
 
 
 def filter_alerts(alerts, severity=None, category=None, since=None,
-                  acknowledged=None, search=None):
+                  acknowledged=None, search=None, until=None):
     """
     Apply display filters. `severity` is an exact match, matching the GUI dropdown;
     use severity_at_least for a threshold.
@@ -166,6 +166,8 @@ def filter_alerts(alerts, severity=None, category=None, since=None,
         result = [a for a in result if _get(a, 'category') == category]
     if since is not None:
         result = [a for a in result if (_get(a, 'timestamp') or 0) >= since]
+    if until is not None:
+        result = [a for a in result if (_get(a, 'timestamp') or 0) <= until]
     if acknowledged is not None:
         result = [a for a in result if bool(_get(a, 'acknowledged')) is acknowledged]
     if search:
@@ -203,10 +205,34 @@ def _get(alert, field):
     return getattr(alert, field, None)
 
 
+# How much of one alert's evidence a search reads: an alert can carry a list
+# of hundreds of names, and the search runs over thousands of alerts.
+_EVIDENCE_SEARCHED = 4000
+
+
 def _searchable(alert):
+    """
+    What a search reads: the alert's own fields and what its evidence holds,
+    so the domain, the program or the device's name finds it. It used to be
+    six fields, and "why did chrome.exe alert" found nothing.
+    """
     parts = [_get(alert, f) for f in
              ('title', 'description', 'src_ip', 'dst_ip', 'category', 'rule_id')]
-    return ' '.join(str(p) for p in parts if p).lower()
+    text = ' '.join(str(p) for p in parts if p)
+    evidence = _get(alert, 'evidence')
+    if isinstance(evidence, dict):
+        extra, size = [], 0
+        for value in evidence.values():
+            for item in (value if isinstance(value, (list, tuple, set)) else
+                         value.values() if isinstance(value, dict) else (value,)):
+                if isinstance(item, (str, int, float)) and not isinstance(item, bool):
+                    item = str(item)
+                    extra.append(item)
+                    size += len(item)
+            if size > _EVIDENCE_SEARCHED:
+                break
+        text += ' ' + ' '.join(extra)[:_EVIDENCE_SEARCHED]
+    return text.lower()
 
 
 # ─── Addresses and the forensics vault ───────────────────────────────────────

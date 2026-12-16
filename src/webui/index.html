@@ -65,7 +65,16 @@
   <section class="page" id="page-alerts" hidden>
     <div class="toolbar">
       <div class="chips" id="severity-chips"></div>
-      <input type="search" id="alert-search" placeholder="Filter by title, IP or rule">
+      <input type="search" id="alert-search" placeholder="Search alerts and their evidence">
+      <select id="alert-range" title="How far back">
+        <option value="0">All stored</option>
+        <option value="60">Last hour</option>
+        <option value="1440">Last 24 hours</option>
+        <option value="10080">Last 7 days</option>
+        <option value="43200">Last 30 days</option>
+      </select>
+      <label class="check"><input type="checkbox" id="alert-open"> Open only</label>
+      <button type="button" id="alert-export" class="secondary" title="Save the alerts this search matches as a CSV file">Export</button>
       <button type="button" id="ack-all" class="secondary" hidden>Acknowledge all</button>
       <button type="button" id="build-bundle" class="secondary" hidden>Build review bundle</button>
     </div>

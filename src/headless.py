@@ -67,7 +67,9 @@ Endpoints
     GET /health           liveness, for a supervisor or container probe
     GET /api/overview     what the dashboard's overview shows
     GET /api/status       capture, IDS, ML and alert counters
-    GET /api/alerts       recent alerts, ?limit= and ?severity=
+    GET /api/alerts       alerts, newest first: ?limit= ?offset= ?severity= ?q=
+                          ?open=1 ?since= ?until=
+    GET /api/alerts/capture  the traffic saved around an alert, ?id= (loopback only)
     GET /api/exposures    standing conditions, one per device and issue
     GET /api/rules        per rule: alerts, and how many were judged real or false
     GET /api/verdicts     the false-positive verdicts in force, and what each silences
@@ -90,6 +92,7 @@ Endpoints
 
 import hmac
 import http.cookies
+import math
 import json
 import logging
 import os
@@ -133,7 +136,7 @@ logger = logging.getLogger("NetSentinel.Headless")
 
 __all__ = ['HeadlessServer', 'run_headless']
 
-# Anything above this is almost certainly a mistake rather than a request.
+# The most alerts one answer holds; ?offset= reaches the rest.
 MAX_ALERT_LIMIT = 1000
 
 
@@ -427,6 +430,7 @@ class HeadlessServer:
             '/api/scan': self._route_scan,
             '/api/status': self._route_status,
             '/api/alerts': self._route_alerts,
+            '/api/alerts/capture': self._route_alert_capture,
             '/api/exposures': self._route_exposures,
             '/api/rules': self._route_rules,
             '/api/verdicts': self._route_verdicts,
@@ -759,9 +763,9 @@ class HeadlessServer:
         return _FileBody(receiver.day_path(day)), 'application/x-ndjson; charset=utf-8'
 
     def _route_history(self, params):
-        """Traffic rates for the charts: ?minutes= up to a day (src/metrics_history.py)."""
+        """Traffic rates for the charts: ?minutes= up to a week (src/metrics_history.py)."""
         history = getattr(self.app, 'metrics_history', None)
-        minutes = _int_param(params, 'minutes', 60, 24 * 60)
+        minutes = _int_param(params, 'minutes', 60, 7 * 24 * 60)
         if history is None:
             return {'interval': 5, 'bucket_sec': 5, 'points': [], 'fields': []}, 'application/json'
         return history.series(minutes), 'application/json'
@@ -1023,18 +1027,62 @@ class HeadlessServer:
         return data, 'application/json'
 
     def _route_alerts(self, params):
+        """
+        ?limit= (up to MAX_ALERT_LIMIT) and ?offset=, newest first, of the
+        alerts matching ?severity=, ?category=, ?q= (searched in the alert and
+        its evidence), ?open=1 (not acknowledged), ?since= and ?until= (epoch
+        seconds). Over every alert stored: it used to look only at the newest
+        1,000 of up to 5,000, so an older one could not be found.
+        """
         limit = _int_param(params, 'limit', default=50, maximum=MAX_ALERT_LIMIT)
-        severity = _str_param(params, 'severity')
-        category = _str_param(params, 'category')
-
-        alerts = self.app.alert_manager.get_alerts(limit=MAX_ALERT_LIMIT)
-        alerts = presentation.filter_alerts(alerts, severity=severity, category=category)
-        alerts = presentation.sort_alerts(alerts)[:limit]
+        offset = _int_param(params, 'offset', default=0, maximum=10 ** 9, minimum=0)
+        stored = self.app.alert_manager.get_alerts(limit=10 ** 9)
+        matching = presentation.filter_alerts(
+            stored, category=_str_param(params, 'category'),
+            search=_str_param(params, 'q'),
+            acknowledged=False if _str_param(params, 'open') in ('1', 'true') else None,
+            since=_float_param(params, 'since'), until=_float_param(params, 'until'))
+        by_severity = presentation.summarise_alert_counts(matching)
+        matching = presentation.sort_alerts(presentation.filter_alerts(
+            matching, severity=_str_param(params, 'severity')))
+        alerts = matching[offset:offset + limit]
         return {
             'count': len(alerts),
+            'total': len(matching),
+            'stored': len(stored),
             'counts_by_severity': presentation.summarise_alert_counts(alerts),
+            # Of everything the search matches, whatever severity is chosen:
+            # what the page's severity buttons count.
+            'matching_by_severity': by_severity,
             'alerts': [a.to_dict() for a in alerts],
         }, 'application/json'
+
+    def _route_alert_capture(self, params):
+        """
+        ?id=: the traffic saved around that alert, as a capture file for
+        Wireshark. Loopback only, like the controls: it is raw traffic, and
+        can hold what the alerts themselves show masked.
+        """
+        if not self.controls_allowed:
+            raise RequestRefused('Captures are only served while the dashboard is bound '
+                                 'to localhost.')
+        try:
+            alert = self.app.alert_manager.get_alert(int(_str_param(params, 'id') or ''))
+        except ValueError:
+            raise RequestRefused('Which alert? Pass ?id=.', 400) from None
+        path = ((getattr(alert, 'evidence', None) or {}).get('packet_capture')
+                if alert is not None else None)
+        if not path or not isinstance(path, str):
+            raise RequestRefused('No capture was saved for that alert.', 404)
+        # Only from the folders alert captures are written to, wherever the
+        # stored alert says its file is.
+        roots = [getattr(getattr(self.app, 'pcap_writer', None), 'alert_dir', None),
+                 getattr(getattr(self.app, 'review', None), 'snippet_dir', None)]
+        real = os.path.realpath(path)
+        inside = any(root and os.path.dirname(real) == os.path.realpath(root) for root in roots)
+        if not inside or not os.path.isfile(real):
+            raise RequestRefused('That capture is no longer there.', 404)
+        return _FileBody(real), 'application/vnd.tcpdump.pcap'
 
     def _route_incidents(self, params):
         limit = _int_param(params, 'limit', default=25, maximum=200)
@@ -1124,14 +1172,24 @@ class HeadlessServer:
         return "\n".join(lines) + "\n", 'text/plain; version=0.0.4; charset=utf-8'
 
 
-def _int_param(params, name, default, maximum):
+def _int_param(params, name, default, maximum, minimum=1):
     values = params.get(name)
     if not values:
         return default
     try:
-        return max(1, min(int(values[0]), maximum))
+        return max(minimum, min(int(values[0]), maximum))
     except (TypeError, ValueError):
         return default
+
+
+def _float_param(params, name):
+    """A finite number, or None when absent or not one."""
+    values = params.get(name)
+    try:
+        value = float(values[0]) if values else None
+    except (TypeError, ValueError):
+        return None
+    return value if value is not None and math.isfinite(value) else None
 
 
 def _str_param(params, name):

@@ -218,7 +218,9 @@ class NetSentinelApp:
 
         # The dashboard's charts: a day of traffic rates, sampled every 5 s.
         from src.metrics_history import MetricsHistory
-        self.metrics_history = MetricsHistory(self._history_counters)
+        from src.config import DB_DIR
+        self.metrics_history = MetricsHistory(
+            self._history_counters, path=os.path.join(DB_DIR, 'traffic_history.json'))
         self.metrics_history.start()
 
         # IOC Scanner — also uses the verified gateway
@@ -1421,6 +1423,9 @@ class NetSentinelApp:
             self.forensics_db.flush()
         except Exception as e:
             logger.debug("Forensics DB flush error: %s", e)
+        history = getattr(self, 'metrics_history', None)
+        if history is not None:
+            history.save()
 
     def _history_counters(self):
         """The counters metrics_history turns into rates; None while stopped."""
