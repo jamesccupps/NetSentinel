@@ -411,6 +411,20 @@ class TestDashboard(_ApiTestCase):
         self.assertTrue(o['monitoring'])
         self.assertNotIn('health', self.get_json('/health'))
 
+    def test_the_page_has_the_health_panel_and_the_pill_says_so(self):
+        page = self.get('/')[2]
+        for element in ('id="health-panel"', 'id="health-problems"', 'id="health"'):
+            self.assertIn(element, page)
+        from src.headless import WEBUI_DIR
+        with open(os.path.join(WEBUI_DIR, 'app.js'), encoding='utf-8') as f:
+            script = f.read()
+        self.assertIn("'Nothing needs attention'", script)
+        self.assertIn('renderHealth(o.health)', script)
+        self.assertIn("problem${problems.length === 1 ? '' : 's'}", script)
+        body = script[script.index('function renderHealth'):]
+        body = body[:body.index('\n}\n')]
+        self.assertNotIn('innerHTML', body)
+
     def test_a_foreign_host_name_is_refused(self):
         """DNS rebinding: evil.example resolving to 127.0.0.1 must not read the API."""
         status, _ = self.request('/api/status', headers={'Host': f'evil.example:{self.port}'})

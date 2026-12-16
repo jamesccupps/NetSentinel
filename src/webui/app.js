@@ -496,9 +496,17 @@ async function refreshOverview() {
     return;
   }
   const o = overview;
-  status.className = o.monitoring ? 'status live' : 'status';
-  status.querySelector('.label').textContent = o.monitoring ? `Monitoring · ${fmtDuration(o.uptime_sec)}` : 'Stopped';
+  // Monitoring with something wrong (a capture that stopped, a save that keeps
+  // failing) says so: "Monitoring" alone hid both for weeks.
+  const problems = (o.health && o.health.problems) || [];
+  const warn = o.monitoring && problems.length > 0;
+  status.className = o.monitoring ? `status live${warn ? ' warn' : ''}` : 'status';
+  status.title = warn ? problems.join('\n\n') : '';
+  status.querySelector('.label').textContent = !o.monitoring ? 'Stopped'
+    : warn ? `Monitoring · ${problems.length} problem${problems.length === 1 ? '' : 's'}`
+      : `Monitoring · ${fmtDuration(o.uptime_sec)}`;
   renderControls(o);
+  renderHealth(o.health);
 
   const sev = o.alerts.by_severity || {};
   const open = o.alerts.unacknowledged;
@@ -555,6 +563,18 @@ async function refreshOverview() {
   $('engine').replaceChildren(...facts.flatMap((f) => typeof f === 'string'
     ? [h('div', { class: 'group' }, f)]
     : [h('dt', null, f[0]), h('dd', { title: f[2] || null }, f[1])]));
+}
+
+// What is wrong, in the server's words (NetSentinelApp.problems), and the rows
+// under it (presentation.health_rows), as text.
+function renderHealth(health) {
+  const problems = (health && health.problems) || [];
+  $('health-panel').classList.toggle('attention', problems.length > 0);
+  $('health-problems').replaceChildren(...(problems.length
+    ? problems.map((p) => h('li', null, p))
+    : [h('li', { class: 'ok' }, 'Nothing needs attention')]));
+  $('health').replaceChildren(...((health && health.rows) || []).flatMap(([label, value, hint]) =>
+    [h('dt', null, label), h('dd', { title: hint || null }, value)]));
 }
 
 async function refreshRecentAlerts() {
