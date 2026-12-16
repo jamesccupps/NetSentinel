@@ -236,5 +236,72 @@ class TestListSettings(unittest.TestCase):
                                'whitelists.dga_whitelist_suffixes': [None, 3]}))
 
 
+# ─── Networks in the address blacklist ───────────────────────────────────────
+
+class TestBlacklistedNetworks(unittest.TestCase):
+
+    LISTED = ['203.0.113.0/24', '2001:db8:bad::/48', '198.51.100.7', '198.51.100.99/32',
+              '2001:DB8:0:0:0:0:0:1']
+
+    def blacklisted(self, src, dst, **settings):
+        ids, alerts = engine(**{'blacklists.ips': self.LISTED, **settings})
+        ids.inspect_packet(tcp(src, 50000, dst, 443, flags='S', server=443))
+        return [a for a in alerts if a.rule_id.startswith('BL-IP')]
+
+    def test_an_address_inside_a_listed_network(self):
+        """'203.0.113.0/24' was compared with each packet's address as a string,
+        so it matched nothing, and nothing said so."""
+        [alert] = self.blacklisted('203.0.113.77', PC)
+        self.assertEqual(alert.rule_id, 'BL-IP-SRC')
+        self.assertEqual(alert.evidence['blacklisted_ip'], '203.0.113.77')
+        self.assertEqual(alert.evidence['blacklist_entry'], '203.0.113.0/24')
+        [alert] = self.blacklisted(PC, '203.0.113.9')
+        self.assertEqual(alert.rule_id, 'BL-IP-DST')
+        self.assertEqual(alert.evidence['blacklist_entry'], '203.0.113.0/24')
+        [alert] = self.blacklisted('2001:db8:bad:0:1::5', '2001:db8::32')
+        self.assertEqual(alert.evidence['blacklist_entry'], '2001:db8:bad::/48')
+
+    def test_an_address_outside_every_listed_network(self):
+        self.assertEqual(self.blacklisted('203.0.114.77', PC), [])
+        self.assertEqual(self.blacklisted('2001:db8:bae::5', '2001:db8::32'), [])
+        self.assertEqual(self.blacklisted('192.0.2.1', PC), [])
+
+    def test_single_addresses_still_match(self):
+        self.assertEqual(len(self.blacklisted('198.51.100.7', PC)), 1)
+        self.assertEqual(len(self.blacklisted(PC, '198.51.100.99')), 1)
+        self.assertEqual(self.blacklisted('198.51.100.8', PC), [])
+
+    def test_an_address_typed_another_way_round(self):
+        """An IPv6 address is compared as the packet writes it."""
+        self.assertEqual(len(self.blacklisted('2001:db8::1', '2001:db8::32')), 1)
+
+    def test_a_network_with_host_bits_is_its_network(self):
+        [alert] = self.blacklisted('192.0.2.200', PC, **{'blacklists.ips': ['192.0.2.5/24']})
+        self.assertEqual(alert.evidence['blacklist_entry'], '192.0.2.0/24')
+
+    def test_an_entry_that_is_neither_is_logged_once(self):
+        listed = {'blacklists.ips': ['198.51.100.0/24', 'bad.example.net', '10.0.0.300',
+                                    '192.0.2.0/33']}
+        with self.assertLogs('NetSentinel.IDS', 'WARNING') as logged:
+            ids, _ = engine(**listed)
+        [line] = [m for m in logged.output if 'blacklists.ips' in m]
+        for entry in ('bad.example.net', '10.0.0.300', '192.0.2.0/33'):
+            self.assertIn(entry, line)
+        self.assertNotIn('198.51.100.0/24', line)
+        self.assertEqual(ids.blacklist_ips, set())
+        self.assertEqual([str(n) for n in ids.blacklist_networks], ['198.51.100.0/24'])
+        with self.assertNoLogs('NetSentinel.IDS', 'WARNING'):
+            engine(**listed)
+
+    def test_a_network_in_the_whitelist_is_said_not_to_match(self):
+        """whitelists.ips is matched by address only: a network there skips
+        nothing, which the log now says."""
+        with self.assertLogs('NetSentinel.IDS', 'WARNING') as logged:
+            ids, _ = engine(**{'whitelists.ips': ['192.168.10.0/24', '192.168.10.9']})
+        [line] = [m for m in logged.output if 'whitelists.ips' in m]
+        self.assertIn('192.168.10.0/24', line)
+        self.assertIn('192.168.10.9', ids.whitelist_ips)
+
+
 if __name__ == '__main__':
     unittest.main()

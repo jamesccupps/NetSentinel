@@ -6,6 +6,7 @@ brute force attempts, suspicious payloads, and protocol anomalies.
 """
 
 import copy
+import ipaddress
 import os
 import sys
 import json
@@ -224,6 +225,52 @@ def _tld_of(domain):
     return domain.rsplit('.', 1)[-1] if '.' in domain else ''
 
 
+_warned_address_lists = set()
+
+
+def _address_entries(entries, name, networks=True):
+    """
+    An address list from the settings as (addresses, networks): the address
+    strings to match as they are, and an ipaddress network for each CIDR entry.
+
+    Entries were compared with a packet's address as strings, so 203.0.113.0/24
+    in blacklists.ips matched nothing, as did an IPv6 address not written the
+    way a packet's is, and nothing said so. An address is kept as typed and as
+    ipaddress writes it. An entry that is neither an address nor a network is
+    logged, once. `networks=False` is for a list matched by address only.
+    """
+    addresses, nets, unusable = set(), [], []
+    for entry in entries:
+        try:
+            if '/' in entry:
+                net = ipaddress.ip_network(entry, strict=False)
+                if net.num_addresses == 1:
+                    addresses.add(str(net.network_address))
+                elif networks:
+                    nets.append(net)
+                else:
+                    unusable.append(entry)
+            else:
+                addresses.add(str(ipaddress.ip_address(entry)))
+                addresses.add(entry)
+        except ValueError:
+            unusable.append(entry)
+    if unusable and (name, tuple(unusable)) not in _warned_address_lists:
+        _warned_address_lists.add((name, tuple(unusable)))
+        logger.warning(
+            "Setting %s: %d entr%s ignored, %s: %s%s", name, len(unusable),
+            'y' if len(unusable) == 1 else 'ies',
+            'neither an address nor a network (such as 203.0.113.0/24)' if networks
+            else 'not an address (this list is matched by address only, not by network)',
+            ', '.join(repr(e)[:60] for e in unusable[:10]),
+            ', ...' if len(unusable) > 10 else '')
+    return addresses, nets
+
+
+# Verdicts on addresses checked against the blacklist's networks, kept per engine.
+_BLACKLIST_CACHE_MAX = 8192
+
+
 def _is_address(value):
     """An IPv4/IPv6 literal (a DNS answer that is an address, not a CNAME)."""
     if not isinstance(value, str) or not value:
@@ -428,12 +475,15 @@ class IDSEngine:
         def ports(value, name):
             return as_list(value, int, lo=0, hi=65535, name=name)
 
-        self.whitelist_ips = set(names(
-            config.get('whitelists', 'ips', default=[]), 'whitelists.ips'))
+        self.whitelist_ips, _ = _address_entries(names(
+            config.get('whitelists', 'ips', default=[]), 'whitelists.ips'),
+            'whitelists.ips', networks=False)
         self.whitelist_ports = set(ports(
             config.get('whitelists', 'ports', default=[]), 'whitelists.ports'))
-        self.blacklist_ips = set(names(
-            config.get('blacklists', 'ips', default=[]), 'blacklists.ips'))
+        # Addresses, and networks written as CIDR (see _blacklist_entry).
+        self.blacklist_ips, self.blacklist_networks = _address_entries(names(
+            config.get('blacklists', 'ips', default=[]), 'blacklists.ips'), 'blacklists.ips')
+        self._blacklist_checked = {}    # address -> the network it is in, or None
         self.blacklist_ports = set(ports(
             config.get('blacklists', 'ports', default=[]), 'blacklists.ports'))
         # Domain and process lists existed in DEFAULT_CONFIG but were never consulted,
@@ -1207,14 +1257,17 @@ class IDSEngine:
                 alerts.append(self._alert_from_dns_finding(finding, pkt_info))
 
         # === Rule 3: Blacklisted IP ===
-        if pkt_info.src_ip in self.blacklist_ips:
+        listed = self._blacklist_entry(pkt_info.src_ip)
+        if listed:
             alerts.append(self._create_alert(
                 "BL-IP-SRC", Severity.HIGH,
                 "Blacklisted Source IP",
-                f"Traffic from blacklisted IP: {pkt_info.src_ip}",
+                f"Traffic from blacklisted IP: {pkt_info.src_ip}"
+                + (f" (in {listed})" if listed != pkt_info.src_ip else ""),
                 pkt_info,
                 evidence={
                     'blacklisted_ip': pkt_info.src_ip,
+                    'blacklist_entry': listed,
                     'direction': 'inbound',
                     'destination': f"{pkt_info.dst_ip}:{pkt_info.dst_port}",
                     'protocol': pkt_info.protocol,
@@ -1222,14 +1275,17 @@ class IDSEngine:
                 },
                 category="Blacklist"
             ))
-        if pkt_info.dst_ip in self.blacklist_ips:
+        listed = self._blacklist_entry(pkt_info.dst_ip)
+        if listed:
             alerts.append(self._create_alert(
                 "BL-IP-DST", Severity.HIGH,
                 "Blacklisted Destination IP",
-                f"Traffic to blacklisted IP: {pkt_info.dst_ip}",
+                f"Traffic to blacklisted IP: {pkt_info.dst_ip}"
+                + (f" (in {listed})" if listed != pkt_info.dst_ip else ""),
                 pkt_info,
                 evidence={
                     'blacklisted_ip': pkt_info.dst_ip,
+                    'blacklist_entry': listed,
                     'direction': 'outbound',
                     'source': f"{pkt_info.src_ip}:{pkt_info.src_port}",
                     'protocol': pkt_info.protocol,
@@ -1852,6 +1908,35 @@ class IDSEngine:
             cooldown_key=f"THREAT-INTEL-INBOUND:{listed_ip}",
             hold_sec=3600,
         )
+
+    def _blacklist_entry(self, ip):
+        """
+        The blacklists.ips entry an address is under: the address itself, the
+        network (as CIDR) it is in, or None. With no networks listed this is
+        the set lookup it always was; with some, each address is parsed and
+        compared once and the answer kept.
+        """
+        if ip in self.blacklist_ips:
+            return ip
+        if not self.blacklist_networks or not ip:
+            return None
+        checked = self._blacklist_checked
+        if ip in checked:
+            return checked[ip]
+        entry = None
+        try:
+            address = ipaddress.ip_address(ip)
+        except ValueError:
+            address = None
+        if address is not None:
+            for net in self.blacklist_networks:
+                if net.version == address.version and address in net:
+                    entry = str(net)
+                    break
+        if len(checked) >= _BLACKLIST_CACHE_MAX:
+            checked.clear()
+        checked[ip] = entry
+        return entry
 
     def _is_path_probe(self, pkt_info):
         """A traceroute-style probe from this network to the internet (see
