@@ -2,7 +2,7 @@
 """
 NetSentinel - Network Monitoring & Intrusion Detection System
 =============================================================
-A lightweight, AI-powered network security monitor for Windows.
+A lightweight network security monitor for Windows.
 Monitors all traffic, detects anomalies, and alerts on suspicious activity.
 """
 
@@ -184,7 +184,7 @@ def parse_args(argv=None):
     from src.headless import DEFAULT_PORT
     parser = argparse.ArgumentParser(
         prog='netsentinel',
-        description='AI-powered network monitor and intrusion detection system.',
+        description='Network monitor and intrusion detection system.',
         epilog='With no arguments, starts the desktop interface.')
     parser.add_argument('--headless', action='store_true',
                         help='run without a GUI, serving the browser dashboard and '
@@ -200,6 +200,9 @@ def parse_args(argv=None):
     parser.add_argument('--monitor', action='store_true',
                         help='start monitoring as soon as the window opens (headless '
                              'mode always monitors)')
+    parser.add_argument('--minimized', action='store_true',
+                        help='start in the tray without showing the window (what the '
+                             'sign-in task uses, with --monitor)')
     parser.add_argument('--review', metavar='DIR',
                         help='review mode for this run: save the traffic behind every '
                              'alert to DIR, for a review bundle')
@@ -387,7 +390,9 @@ def main(argv=None):
             app.web_server = None
 
     start_update_checks(app)
-    app.start_on_launch = args.monitor
+    app.start_on_launch = args.monitor or bool(
+        app.config.get('gui', 'monitor_on_start', default=False))
+    app.start_minimized = args.minimized
     try:
         app.run(tk_root=tk_root)
     finally:

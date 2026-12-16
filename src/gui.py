@@ -890,9 +890,15 @@ class NetSentinelGUI:
         # this one stopped (src/shutdown.py).
         self.root.after(1000, self._poll_stop_request)
 
-        # --monitor, which a restart passes when it was monitoring.
+        # --monitor, which a restart passes when it was monitoring, or the
+        # setting that says to (gui.monitor_on_start).
         if getattr(self.app, 'start_on_launch', False):
             self.root.after(300, self._toggle_monitoring)
+
+        # --minimized, from the sign-in task: in the tray from the start. With
+        # no tray icon the window is the only way to reach it, so it stays.
+        if getattr(self.app, 'start_minimized', False) and self._tray is not None:
+            self.root.withdraw()
 
         # Start update loop
         self._schedule_update()

@@ -23,7 +23,9 @@ def relaunch_command(argv=None, executable=None, frozen=None, monitor=False):
     argv = list(sys.argv if argv is None else argv)
     executable = executable or sys.executable
     frozen = getattr(sys, 'frozen', False) if frozen is None else frozen
-    args = [a for a in argv[1:] if a != '--monitor']
+    # --minimized is how the sign-in task starts it; a restart someone asked
+    # for from the window should come back with the window.
+    args = [a for a in argv[1:] if a not in ('--monitor', '--minimized')]
     if monitor:
         args.append('--monitor')
     if frozen:

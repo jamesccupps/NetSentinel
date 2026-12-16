@@ -304,6 +304,9 @@ DEFAULT_CONFIG = {
         # Closing the window hides it to the tray and monitoring carries on; the
         # tray icon's menu quits. Off, closing quits.
         "close_to_tray": True,
+        # Start monitoring as soon as NetSentinel opens, as --monitor does.
+        # Opened after a restart, the window used to sit idle until Start.
+        "monitor_on_start": False,
     },
     "performance": {
         # Below-normal CPU and I/O priority, so the desktop wins over the monitor.
