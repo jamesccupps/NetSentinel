@@ -18,15 +18,14 @@ Checks:
 6. Unusual listening ports
 7. DNS over HTTPS to non-standard providers (potential DNS bypass)
 8. Connections during times the user is idle
-9. High-entropy domain connections (DGA indicators)
+9. Lookups of random-looking domain names (DGA indicators)
 10. Outbound connections on non-standard protocols
 """
 
 import time
-import math
 import logging
 import re
-from collections import Counter, defaultdict
+from collections import defaultdict
 
 from src.config import as_list
 from src.public_suffix import registrable_domain
@@ -155,10 +154,90 @@ WINDOWS_SYSTEM_PROCESSES = {
     'nahimicservice.exe', 'raikiservice.exe',
 }
 
-# Maximum entropy for a "normal" domain's longest label
-# DGA domains tend to have entropy > 3.5 for labels > 10 chars
-DGA_ENTROPY_THRESHOLD = 3.8
-DGA_MIN_LABEL_LENGTH = 10
+# Whether a registered label was generated is judged by its letter pairs: how
+# much likelier each pair is in English than among random letters (log2 of
+# that ratio, in bits), summed over the label. Words and names made of words
+# score above zero; random letters about 2.3 bits a pair below it. Shannon
+# entropy could not tell them apart at these lengths: an n-letter label cannot
+# score above log2(n), so 3.8 bits needed 14 letters all different, and no
+# typical generated name of 8 to 13 letters could reach it, while a long
+# readable name ("mycompanyintranetwebsite2024", 3.94) did.
+#
+# The table: one row per first letter, one letter per second, 'a' for -6 bits
+# (the floor, so one odd pair in a brand name does not decide it) up to 'u'
+# for +4, in half bits. Counted from 4.6 million letters of English prose (the
+# project's documentation and the comments and documentation of the Python
+# packages it uses), words run together as labels run them, with half a count
+# added to every pair. Measured on random labels, 8, 10, 12, 16 and 20 letters
+# long: 72, 82, 90, 96 and 99% score as generated (85, 94, 97, 99.5 and 100%
+# with digits among the letters). Of the registered labels of the names in
+# net_detect's lists and those in the source and tests, none.
+_PAIR_ROWS = (
+    'dlnmbhkamaiqmqclapoqkkegla', 'odhgreaaolaqgeofamlhqcaapa',
+    'qcjgqeapmaondcrgalipldcaha', 'omkmrlghqddkijojaknonilaha',
+    'nioplmjgmbdmlpkliqqohkjkga', 'ogkhnnddraclhiriaolpnehaja',
+    'njkjrkipoacmjnnjaonongkafc', 'qfggtfbdpaafhgpfajinhcfafa',
+    'llollmlabafnmrojakqpakaiai', 'oaehtgbclbdebfpiackdsaeaea',
+    'oijislgfpaelimliaippifmaia', 'pijnrifeqabpgfokaimmnihana',
+    'rlggsgccoabhlipqafmkmdfaea', 'ninpokpfmbhkhjojahpqljiaja',
+    'kklmjoidjbhmnrkmcrlonkmdab', 'qehiqfbjmabpkdpnapjnobeaoa',
+    'ndeddecfgaahiebhdkgnvacaad', 'phklrjjfpajjmlpjamnokijala',
+    'nimjqlfmpaijjkomdiormfkaha', 'nijhqidspabjhhpianmmkfkala',
+    'lmlkoilalaaqnpfnapqqaaafaa', 'raeeubaapaadealcabhbbabaaa',
+    'qegfqfaqsaagflofalljddgaaa', 'ohpjpjeiqccgkhjqahjrggjmha',
+    'nlmlllhiodgklloqcopqihmadf', 'qabfueafnaaghdkgadifeddakg',
+)
+_PAIR_BITS = {
+    chr(97 + i) + chr(97 + j): (ord(code) - 97) / 2 - 6
+    for i, row in enumerate(_PAIR_ROWS) for j, code in enumerate(row)
+}
+# A letter next to a digit: a name has a number on the end or two, a random
+# string of letters and digits changes between them at every other character.
+_DIGIT_EDGE_BITS = -3.0
+# Below this a label is taken for generated: four or five bad pairs. The
+# worst real names measured are at or above it: "crazyegg" -10, "buzzfeed"
+# -9.5, "sophosxl" -8.5, "nflxvideo" -8.
+DGA_SCORE_THRESHOLD = -10.0
+DGA_MIN_LABEL_LENGTH = 8
+# Not names on the internet, so no DGA's: a home router's search suffix makes
+# a browser's random probes for DNS hijacking (three at each start and each
+# change of network) "xkqzvbnmq.lan", and the lan label scores as random.
+_LOCAL_SUFFIXES = ('.lan', '.home', '.localdomain', '.internal', '.intranet',
+                   '.corp', '.private', '.localhost', '.home.arpa', '.test',
+                   '.invalid', '.example')
+_LETTERS_OR_DIGITS = re.compile(r'[a-z]+|[0-9]+')
+
+
+def dga_score(label):
+    """
+    How English-like a label's letter pairs are, in bits: below zero is less
+    so than random letters (_PAIR_ROWS). None when there is nothing to judge.
+    Hyphens separate words, so no pair is taken across one.
+    """
+    label = (label or '').lower()
+    if label.startswith('xn--'):
+        return None             # an internationalized name, in punycode
+    bits, judged = 0.0, 0
+    for part in label.split('-'):
+        runs = _LETTERS_OR_DIGITS.findall(part)
+        for i, run in enumerate(runs):
+            if run[0].isdigit():
+                continue
+            for pair in zip(run, run[1:]):
+                bits += _PAIR_BITS[pair[0] + pair[1]]
+                judged += 1
+            edges = (i > 0) + (i < len(runs) - 1)
+            bits += edges * _DIGIT_EDGE_BITS
+            judged += edges
+    return bits if judged else None
+
+
+def looks_generated(label):
+    """Whether a registered label reads as random letters rather than words."""
+    if len(label) < DGA_MIN_LABEL_LENGTH:
+        return False
+    score = dga_score(label)
+    return score is not None and score < DGA_SCORE_THRESHOLD
 
 # Domains/patterns that look like DGA but are legitimate.
 # These generate high-entropy subdomains by design.
@@ -472,6 +551,9 @@ class IOCScanner:
             if not is_whitelisted and DGA_ONEDRIVE_STORAGE.match(domain):
                 is_whitelisted = True
 
+            if not is_whitelisted and domain.rstrip('.').endswith(_LOCAL_SUFFIXES):
+                is_whitelisted = True
+
             if not is_whitelisted:
                 # Only the label someone registered. A DGA's names have to be
                 # registered to be of use, so its randomness is there; random
@@ -480,38 +562,38 @@ class IOCScanner:
                 # frames, Claude's artifact frames. Scoring every label made a
                 # OneDrive sync and an evening of web pages HIGH alerts.
                 label = _registered_label(domain)
-                if len(label) >= DGA_MIN_LABEL_LENGTH:
-                    ent = self._label_entropy(label)
-                    if ent >= DGA_ENTROPY_THRESHOLD:
-                        recent = self._note_high_entropy(pkt_info.src_ip, domain, now)
-                        # Only alert if one host produced several in a short time
-                        # (one-off could be a CDN hash, but a pattern = DGA)
-                        total_dga = len(recent)
-                        if total_dga >= DGA_MIN_DOMAINS:
-                            # Reset, so the next alert needs a fresh burst.
-                            self._dga_by_source.pop(pkt_info.src_ip, None)
-                            findings.append({
-                                'rule_id': 'IOC-DGA',
-                                'severity': 'HIGH',
-                                'title': 'Domain Generation Algorithm Detected',
-                                'description': f'{total_dga} high-entropy domains detected — '
-                                               f'possible DGA malware',
-                                'evidence': {
-                                    'latest_domain': domain,
-                                    'domain_entropy': round(ent, 2),
-                                    'total_dga_domains': total_dga,
-                                    'window_seconds': DGA_WINDOW_SEC,
-                                    'requesting_ip': pkt_info.src_ip,
-                                    'sample_domains': recent[:15],
-                                    'description': 'Domain Generation Algorithms (DGA) are used by '
-                                        'malware to generate random-looking domain names for C2 '
-                                        'communication. A high number of high-entropy domains is '
-                                        'a strong indicator of an active DGA-based infection.',
-                                    'recommendation': 'This is a strong malware indicator. '
-                                        'Check running processes, scan with anti-malware tools, '
-                                        'and consider isolating this machine from the network.',
-                                },
-                            })
+                if looks_generated(label):
+                    score = dga_score(label)
+                    recent = self._note_high_entropy(pkt_info.src_ip, domain, now)
+                    # Only alert if one host produced several in a short time
+                    # (one-off could be a CDN hash, but a pattern = DGA)
+                    total_dga = len(recent)
+                    if total_dga >= DGA_MIN_DOMAINS:
+                        # Reset, so the next alert needs a fresh burst.
+                        self._dga_by_source.pop(pkt_info.src_ip, None)
+                        findings.append({
+                            'rule_id': 'IOC-DGA',
+                            'severity': 'HIGH',
+                            'title': 'Domain Generation Algorithm Detected',
+                            'description': f'{total_dga} random-looking domains looked up — '
+                                           f'possible DGA malware',
+                            'evidence': {
+                                'latest_domain': domain,
+                                # Bits; real names score above zero (dga_score).
+                                'name_score_bits': round(score, 1),
+                                'total_dga_domains': total_dga,
+                                'window_seconds': DGA_WINDOW_SEC,
+                                'requesting_ip': pkt_info.src_ip,
+                                'sample_domains': recent[:15],
+                                'description': 'Domain Generation Algorithms (DGA) are used by '
+                                    'malware to generate random-looking domain names for C2 '
+                                    'communication. Many random-looking names from one host are '
+                                    'a strong indicator of an active DGA-based infection.',
+                                'recommendation': 'This is a strong malware indicator. '
+                                    'Check running processes, scan with anti-malware tools, '
+                                    'and consider isolating this machine from the network.',
+                            },
+                        })
 
         # ─── DNS bypass (DoH to non-configured providers) ─────
         if pkt_info.dst_port == 443 and pkt_info.dst_ip in DOH_ENDPOINTS and not (
@@ -718,15 +800,6 @@ class IOCScanner:
                         'Feeds are cached and will work offline after first download.',
                 },
             })
-
-    @staticmethod
-    def _label_entropy(label):
-        """Shannon entropy of a DNS label."""
-        if not label:
-            return 0
-        freq = Counter(label.lower())
-        length = len(label)
-        return -sum((c/length) * math.log2(c/length) for c in freq.values())
 
     def get_stats(self):
         return {

@@ -27,7 +27,8 @@ from _test_support import SCAPY_REAL, reset_config  # noqa: E402
 
 from test_bacnet_mode import i_am  # noqa: E402
 from test_card_boundaries import apt_by_hash, card_post  # noqa: E402
-from test_dga_names import GENERATED, ONEDRIVE_SYNC, WEB_PAGES, dga_findings  # noqa: E402
+from test_dga_names import (  # noqa: E402
+    GENERATED, ONEDRIVE_SYNC, READABLE, WEB_PAGES, dga_findings, random_names)
 from test_dns_tunnel import encoded, query  # noqa: E402
 import test_duplicate_frames as twice  # noqa: E402
 from test_fourth_review import confirmed, who_is  # noqa: E402
@@ -461,6 +462,12 @@ class TestAttacksStillAlert(unittest.TestCase):
         """Generated names, including under co.uk and a dynamic-DNS provider."""
         self.assertRaised(as_alerts(dga_findings(GENERATED)), 'IOC-DGA', 'HIGH')
 
+    def test_a_dga_of_the_usual_lengths(self):
+        """Eight to twelve letters: under fourteen, entropy could never reach its bar."""
+        for length in (8, 10, 12):
+            self.assertRaised(as_alerts(dga_findings(random_names(20, length))), 'IOC-DGA',
+                              'HIGH')
+
     def test_fast_flux_on_home_machines(self):
         """Three addresses an answer, never the same twice, all over the internet."""
         ids, alerts = ping_engine()
@@ -826,6 +833,13 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
         SharePoint, Azure SignalR, and the UUIDs and hashes in Claude's and Google's
         frame hosts."""
         self.assertEqual(dga_findings(ONEDRIVE_SYNC) + dga_findings(WEB_PAGES), [])
+
+    def test_long_readable_names_and_a_browsers_hijack_probes(self):
+        """Names are judged by their letter pairs now, from eight letters: long
+        readable ones, and a browser's random probes sent with the router's
+        search suffix, must stay quiet."""
+        probes = [n.replace('.com', '.lan') for n in random_names(9, 12)]
+        self.assertEqual(dga_findings(READABLE) + dga_findings(probes), [])
 
     def test_an_ad_servers_pool_in_one_answer(self):
         """A HIGH "Fast-Flux Hosting": an ad server's name answered once with 67

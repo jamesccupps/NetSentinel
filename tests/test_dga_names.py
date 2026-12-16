@@ -79,5 +79,73 @@ class TestDgaNames(unittest.TestCase):
         self.assertEqual(_registered_label('co.uk'), '')
 
 
+def random_names(count, length, seed=20261216, alphabet='abcdefghijklmnopqrstuvwxyz',
+                 suffix='.com'):
+    """Made-up generated names, as a DGA draws them."""
+    import random
+    r = random.Random(seed)
+    return [''.join(r.choices(alphabet, k=length)) + suffix for _ in range(count)]
+
+
+# Readable names longer than a DGA's, and names of the kind a person reads as
+# a brand: whole words run together, a number on the end, a hyphen.
+READABLE = ['mycompanyintranetwebsite2024.com', 'gardensupplyoutlet.net',
+            'thebackgroundcheckers.org', 'northwindtraders.com', 'contosopharmacy.com',
+            'cloudphotostorage.net', 'fabrikamgroup-portal.com', 'learnwithpictures.org']
+
+
+class TestGeneratedNamesOfTypicalLength(unittest.TestCase):
+    """
+    Shannon entropy needed 3.8 bits, and an n-letter label cannot score above
+    log2(n): no name under 14 letters could reach it, so a DGA of the usual
+    8 to 13 letters raised nothing, while readable long names did.
+    """
+
+    def test_forty_random_twelve_letter_names(self):
+        found = dga_findings(random_names(40, 12))
+        self.assertGreaterEqual(len(found), 1)
+        self.assertGreaterEqual(found[0]['evidence']['total_dga_domains'], 5)
+        self.assertLess(found[0]['evidence']['name_score_bits'], -10)
+
+    def test_eight_and_ten_letters_and_with_digits(self):
+        for names in (random_names(20, 8), random_names(20, 10),
+                      random_names(20, 10, alphabet='abcdefghijklmnopqrstuvwxyz0123456789')):
+            self.assertTrue(dga_findings(names), names[:3])
+
+    def test_readable_names_are_not_generated(self):
+        from src.ioc_scanner import looks_generated
+        self.assertEqual([n for n in READABLE if looks_generated(n.split('.')[0])], [])
+        self.assertEqual(dga_findings(READABLE), [])
+
+    def test_ordinary_words_are_not_random(self):
+        """What dividing entropy by log2(n) got wrong: "background" scored as random."""
+        from src.ioc_scanner import looks_generated
+        for word in ('background', 'questionnaire', 'housekeeping', 'jukebox',
+                     'microsoftonline', 'office365', 'xda-developers', 'w3schools'):
+            self.assertFalse(looks_generated(word), word)
+
+    def test_random_letters_score_below_words(self):
+        from src.ioc_scanner import dga_score
+        self.assertLess(dga_score('xkqzvbnmtrwplh'), -10)
+        self.assertGreater(dga_score('mycompanyintranetwebsite'), 0)
+        self.assertLess(dga_score('xj4k9wqzp2mvb7'), dga_score('xjkwqzpmvb'))
+        self.assertIsNone(dga_score(''))
+        self.assertIsNone(dga_score('2024'))
+
+    def test_a_browsers_hijack_probes_under_the_routers_suffix(self):
+        """Three random names at each start and change of network, which
+        Windows sends with the router's search suffix: two network changes
+        and a second browser made nine."""
+        names = [n.replace('.com', suffix) for n, suffix in zip(
+            random_names(9, 10), ('.lan', '.home', '.localdomain') * 3)]
+        self.assertEqual(dga_findings(names), [])
+
+    def test_internationalized_names(self):
+        self.assertEqual(dga_findings([f'xn--{n}' for n in random_names(8, 12)]), [])
+
+    def test_too_short_to_judge(self):
+        self.assertEqual(dga_findings(random_names(20, 7)), [])
+
+
 if __name__ == '__main__':
     unittest.main()
