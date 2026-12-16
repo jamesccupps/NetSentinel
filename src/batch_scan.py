@@ -469,7 +469,9 @@ def scan(paths, analyzer, skip=(), on_alert=None, on_progress=None, cancelled=No
     items, skipped = collect(paths, skip, max_files)
     report = {'files': [], 'skipped': skipped, 'alerts': [], 'credentials': [],
               'secrets': [], 'findings': [], 'cancelled': False}
-    run = _Run(analyzer, report, file_scan.ScanOptions.from_config(config, ignore), settings,
+    options = file_scan.ScanOptions.from_config(config, ignore)
+    options.cancelled = cancelled       # so Cancel stops a long file part-way, not after it
+    run = _Run(analyzer, report, options, settings,
                on_alert, on_progress, cancelled, max_files, max_member_bytes)
 
     with low_priority(settings['low_priority']), \
@@ -818,7 +820,12 @@ class _Run:
     def _scan_file(self, item, path, entry):
         data, sha = _read_for_scan(path, file_scan.MAX_TEXT_BYTES, item.sha256)
         entry['sha256'] = sha
-        result = file_scan.scan_bytes(item.name, data, self.options)
+        try:
+            result = file_scan.scan_bytes(item.name, data, self.options)
+        except file_scan.ScanCancelled:
+            raise _Cancelled() from None
+        if result['partial']:
+            entry['partial'] = True
         for kind, values in result['indicators'].items():
             for value, info in values.items():
                 info = dict(info)

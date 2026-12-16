@@ -349,6 +349,50 @@ class TestGivingWay(_Case):
             self.scan(self.file('a.txt', b'x'), config=Config())
         lower.assert_not_called()
 
+    # A long file: many lines that each give the patterns something to do.
+    LONG = ''.join(f'host{i}.example.com 192.0.2.{i % 250} user{i}@example.org\n'
+                   for i in range(20000))
+
+    def fake_clock(self, step):
+        now = [0.0]
+
+        def clock():
+            now[0] += step
+            return now[0]
+        return mock.patch.object(file_scan, '_monotonic', clock)
+
+    def test_a_file_past_its_time_is_reported_as_partly_scanned(self):
+        class Config:
+            def get(self, section, key, default=None):
+                return 30 if (section, key) == ('file_scan', 'max_seconds_per_file') else default
+        path = self.file('big.log', self.LONG)
+        with self.fake_clock(1.0):      # every look at the clock is a second later
+            report = self.scan(path, config=Config())
+        (entry,) = report['files']
+        self.assertTrue(entry['partial'])
+        self.assertIn('partly scanned', entry['note'])
+        self.assertIn('30 seconds', entry['note'])
+        self.assertFalse(report['cancelled'])
+        with self.fake_clock(0.0):
+            (entry,) = self.scan(path, config=Config())['files']
+        self.assertNotIn('partial', entry)
+
+    def test_the_time_limit_is_a_setting(self):
+        from src.config import DEFAULT_CONFIG
+        self.assertEqual(DEFAULT_CONFIG['file_scan']['max_seconds_per_file'], 120)
+        self.assertEqual(file_scan.ScanOptions().max_seconds, 120)
+
+    def test_cancel_takes_effect_inside_a_long_file(self):
+        # cancel was looked at only between files, so one large file ran to its end
+        asked = []
+
+        def cancelled():
+            asked.append(1)
+            return len(asked) > 1       # not before the file starts, but straight after
+        report = self.scan(self.file('big.log', self.LONG), cancelled=cancelled)
+        self.assertTrue(report['cancelled'])
+        self.assertGreater(len(asked), 1)
+
     def test_progress_names_archive_members(self):
         zbuf = io.BytesIO()
         with zipfile.ZipFile(zbuf, 'w') as zf:

@@ -406,6 +406,7 @@ DEFAULT_CONFIG = {
         "internal_domains": [],         # Extra suffixes that are internal (never sent to feeds)
         "yara_rules_dir": "",           # Your own YARA rules, used if yara-python is installed
         "evtx_max_records": 200000,     # Event log records read per file
+        "max_seconds_per_file": 120,    # A file still being searched after this is reported partly scanned
         "archive_max_depth": 3,         # How deep nested archives are opened
         "archive_max_bytes": 8589934592,  # Decompressed bytes per archive (8 GiB)
         "archive_max_ratio": 250,       # Expansion past this is treated as a zip bomb

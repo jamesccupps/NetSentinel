@@ -23,6 +23,7 @@ import ipaddress
 import math
 import os
 import re
+import time
 import zipfile
 import zlib
 from array import array
@@ -38,6 +39,10 @@ MAX_SECRETS_PER_KIND = 50    # secrets of one kind listed per file; the rest are
 MAX_PDF_BYTES = MAX_TEXT_BYTES   # inflated from all of one PDF's streams together
 MAX_MACRO_BYTES = 8 * 1024 * 1024
 MAX_EVTX_RECORDS = 200_000
+# A file still being searched after this long is reported as partly scanned:
+# one hostile or enormous file must not hold a folder scan, or the GIL, for ever.
+MAX_SECONDS_PER_FILE = 120
+_monotonic = time.monotonic     # the tests give it a clock of their own
 MAX_DECODE_DEPTH = 2         # encoded PowerShell inside encoded PowerShell, and no deeper
 
 INDICATOR_KINDS = ('ipv4', 'ipv6', 'domain', 'host', 'unc', 'url', 'email', 'mac')
@@ -789,8 +794,10 @@ class ScanOptions:
 
     def __init__(self, entropy=True, max_secrets_per_kind=MAX_SECRETS_PER_KIND,
                  internal_domains=(), yara_rules_dir='', evtx_max_records=MAX_EVTX_RECORDS,
-                 ignore=None):
+                 ignore=None, max_seconds=MAX_SECONDS_PER_FILE, cancelled=None):
         self.entropy = entropy
+        self.max_seconds = max_seconds        # per file; 0 or None for no limit
+        self.cancelled = cancelled            # cancelled() -> True stops the scan (ScanCancelled)
         self.max_secrets_per_kind = max_secrets_per_kind
         self.internal_domains = tuple(internal_domains or ())
         self.yara_rules_dir = yara_rules_dir or ''
@@ -809,7 +816,9 @@ class ScanOptions:
             yara_rules_dir=config.get('file_scan', 'yara_rules_dir', default='') or '',
             evtx_max_records=int(config.get('file_scan', 'evtx_max_records',
                                             default=MAX_EVTX_RECORDS)),
-            ignore=ignore)
+            ignore=ignore,
+            max_seconds=float(config.get('file_scan', 'max_seconds_per_file',
+                                         default=MAX_SECONDS_PER_FILE) or 0))
 
 
 # ─── Text extraction ────────────────────────────────────────────────────
@@ -1044,17 +1053,20 @@ def scan_bytes(name, data, options=None):
     data = data[:MAX_TEXT_BYTES]
     result = {'indicators': {k: {} for k in INDICATOR_KINDS}, 'secrets': [], 'findings': [],
               'secret_counts': {}, 'finding_counts': {}, 'ignored': 0, 'notes': [],
-              'truncated': truncated}
+              'truncated': truncated, 'partial': False}
+    clock = _Clock(options, result)
 
     if data[:8] in _KEEPASS_MAGIC or name.lower().endswith(('.kdbx', '.kdb')):
         # encrypted: nothing inside to read, but the file is itself the finding
-        _TextScan(name, '', options, result).add_secret(
+        _TextScan(name, '', options, result, clock=clock).add_secret(
             'keepass_db', 'KeePass password database', 'MEDIUM', 0, 0, name)
         return result
 
     text, macro_at = _extract(name, data, options, result['notes'])
-    scan = _TextScan(name, text, options, result)
+    scan = _TextScan(name, text, options, result, clock=clock)
     scan.run()
+    if clock.out:
+        return result
     if macro_at is not None:
         for kind, label, severity, shown in script_rules.macro_findings(text[macro_at:]):
             # ignoring a macro finding means this file's macros, not every macro
@@ -1123,10 +1135,51 @@ class _Spans:
         return sorted(out)
 
 
+class ScanCancelled(Exception):
+    """ScanOptions.cancelled() said to stop, part-way through a file."""
+
+
+class _OutOfTime(Exception):
+    """This file's time is up; what was found so far stands."""
+
+
+class _Clock:
+    """
+    One file's time limit and the cancel button, looked at between passes and
+    every few hundred matches within one. A single regex pass cannot be
+    stopped part-way, but every pattern here is linear, so a pass is short.
+    """
+
+    def __init__(self, options, result):
+        self.max_seconds = options.max_seconds or 0
+        self.stop_at = _monotonic() + self.max_seconds if self.max_seconds > 0 else None
+        self.cancelled = options.cancelled
+        self.result = result
+        self.out = False
+        self._n = 0
+
+    def check(self):
+        if self.cancelled is not None and self.cancelled():
+            raise ScanCancelled()
+        if not self.out and self.stop_at is not None and _monotonic() > self.stop_at:
+            self.out = True
+            self.result['partial'] = True
+            self.result['notes'].insert(0, f'partly scanned: stopped after {self.max_seconds:g} '
+                                           'seconds (file_scan.max_seconds_per_file)')
+        if self.out:
+            raise _OutOfTime()
+
+    def tick(self):
+        self._n += 1
+        if not self._n & 255:
+            self.check()
+
+
 class _TextScan:
     """One pass over one text: the file, or a command decoded out of it."""
 
-    def __init__(self, name, text, options, result, depth=0, line=None):
+    def __init__(self, name, text, options, result, depth=0, line=None, clock=None):
+        self.clock = clock if clock is not None else _Clock(options, result)
         self.name = name
         self.text = text
         self.options = options
@@ -1215,16 +1268,21 @@ class _TextScan:
                  lambda: self._table(_GENERIC), lambda: self._table(_PII)]
         if self.options.entropy:
             steps.append(self._entropy)
-        for step in steps:
-            step()
+        steps += [self._scripts, self._indicators]
+        try:
+            for step in steps:
+                self.clock.check()
+                step()
+                self._spans.commit()
+        except _OutOfTime:
             self._spans.commit()
-        self._scripts()
-        self._indicators()
 
     def _table(self, table):
         for kind, label, severity, pattern, groups in table:
             self._spans.commit()
+            self.clock.check()
             for m in self._find(pattern):
+                self.clock.tick()
                 g = next((g for g in (groups if isinstance(groups, tuple) else (groups,))
                           if m.group(g) is not None), None)
                 if g is None:
@@ -1452,6 +1510,7 @@ class _TextScan:
         if base in _LOCKFILES or base.endswith(_NO_ENTROPY_EXTS) or _looks_binary(text):
             return
         for m in _ASSIGNMENT.finditer(text):
+            self.clock.tick()
             key, value = m.group(1), m.group(2)
             if _ENTROPY_SKIP_KEYS.search(key) or not looks_random(value):
                 continue
@@ -1467,6 +1526,7 @@ class _TextScan:
     def _scripts(self):
         text = self.text
         for start, end, kind, label, severity, shown in script_rules.find(text, self.lowered):
+            self.clock.tick()
             # Keyed on this file and the whole line, not the match: for many rules
             # the match is the call itself (IEX $, FromBase64String), the same in
             # every script, so ignoring one finding turned the rule off everywhere.
@@ -1484,7 +1544,7 @@ class _TextScan:
             line = self.line_of(start)
             self.add_finding('ps_encoded', 'Encoded PowerShell command', 'HIGH', start,
                              f'{len(decoded):,}-character script, decoded and scanned', raw=decoded)
-            _TextScan(self.name, decoded, self.options, self.result,
+            _TextScan(self.name, decoded, self.options, self.result, clock=self.clock,
                       depth=self.depth + 1, line=line).run()
 
     # ── indicators ──
@@ -1496,6 +1556,7 @@ class _TextScan:
         check_ignore = ignore is not None and ignore.has_values
 
         def add(kind, value, match=None, **info):
+            self.clock.tick()
             if match is not None and self.overlaps(match.start(), match.end()):
                 return
             bucket = indicators[kind]
