@@ -125,7 +125,7 @@
     <div>
       <div class="brand"><img src="images/icon.png" width="64" height="64" alt=""><h1>NetSentinel</h1></div>
       <p class="tagline">Network monitoring and intrusion detection for Windows.</p>
-      <p class="facts">NetSentinel captures your PC's traffic, learns what normal looks like for your network, and alerts you when something isn't: malware calling home on a schedule, port scans, ARP spoofing, DNS tunneling, data leaving the network, hosts on threat lists. Everything is analyzed on your own machine, and nothing about your traffic is sent anywhere.</p>
+      <p class="facts">NetSentinel captures your PC's traffic, learns what normal looks like for your network, and alerts you when something isn't: malware calling home on a schedule, port scans, ARP spoofing, DNS tunneling, data leaving the network, hosts on threat lists. Everything is analyzed on your own machine, and nothing about your traffic is sent anywhere unless you turn on alerts by webhook or email.</p>
       <div class="actions">
         <a class="btn" id="primary" href="https://github.com/jamesccupps/NetSentinel/releases/latest/download/NetSentinel.exe">Download for Windows <small id="primary-note">NetSentinel.exe</small></a>
         <a class="btn ghost" href="https://npcap.com/">Get Npcap</a>
@@ -148,10 +148,11 @@
   <section class="watch">
     <h2>What it watches for</h2>
     <div class="grid four">
-      <div class="card"><h3>Beaconing</h3><p>Traffic that keeps a schedule, even with the jitter C2 frameworks add.</p></div>
-      <div class="card"><h3>Attacks</h3><p>Port scans, brute force, SYN and ICMP floods.</p></div>
+      <div class="card"><h3>Beaconing</h3><p>A device checking in on a schedule for an hour, even with the jitter C2 frameworks add. Its first day it learns what is normal here.</p></div>
+      <div class="card"><h3>Attacks</h3><p>Port scans, ARP and port sweeps, brute force, SYN floods from one source or many, ICMP floods.</p></div>
       <div class="card"><h3>DNS abuse</h3><p>Tunneling, domain-generation bursts and fast-flux hosting.</p></div>
-      <div class="card"><h3>LAN threats</h3><p>ARP spoofing, rogue DHCP and router adverts, LLMNR poisoning, lateral movement.</p></div>
+      <div class="card"><h3>LAN threats</h3><p>ARP and IPv6 neighbor spoofing, rogue DHCP and router adverts, LLMNR poisoning, lateral movement.</p></div>
+      <div class="card"><h3>Remote access</h3><p>A device's first use of a remote-control tool (AnyDesk, TeamViewer, ScreenConnect), a tunnel such as ngrok, or a paste or file-drop site.</p></div>
       <div class="card"><h3>Data leaving</h3><p>Uploads far above a host's baseline.</p></div>
       <div class="card"><h3>Known-bad hosts</h3><p>Botnet C2s, malware URLs and attackers from public threat lists.</p></div>
       <div class="card"><h3>Insecure services</h3><p>Unencrypted SMB and printing, default SNMP communities, credentials sent in plaintext.</p></div>
@@ -167,9 +168,10 @@
       <div class="card"><h3>Learns your network</h3><p>For the first hours it records what's normal here: destinations, ports, schedules. Then an Isolation Forest flags what's far from that. Learning stops when the window closes, so nothing an attacker does later can whitelist itself.</p></div>
       <div class="card"><h3>Incidents, not alert floods</h3><p>Related alerts are grouped into incidents, and escalation chains such as reconnaissance then attack, or a threat-list hit then exfiltration, read as one story.</p></div>
       <div class="card"><h3>Evidence you can open</h3><p>A ring buffer of raw packets: save the last five minutes on demand, or record continuously. Serious alerts keep the traffic that raised them, narrowed to the hosts involved, ready for Wireshark.</p></div>
-      <div class="card"><h3>Every device, passively</h3><p>Devices on your network are found and classified from ARP, DHCP, mDNS and their traffic, with their vendor. With a UniFi console it uses your own device names, and software versions they announce are checked against CISA's list of exploited vulnerabilities.</p></div>
-      <div class="card"><h3>A browser dashboard, or headless</h3><p>A dashboard at <code>127.0.0.1:8737</code> shows traffic, alerts with their evidence, devices and incidents. <code>--headless</code> runs the same engine with no window, as a sensor on a server or a Raspberry Pi on a mirror port.</p></div>
+      <div class="card"><h3>Every device, passively</h3><p>Devices on your network are found and classified from ARP, DHCP, mDNS and their traffic, with their vendor and the name each gives itself. With a UniFi console it uses your own device names, and software versions they announce are checked against CISA's list of exploited vulnerabilities.</p></div>
+      <div class="card"><h3>A browser dashboard, or headless</h3><p>A dashboard at <code>127.0.0.1:8737</code> shows a week of traffic, alerts you can search and export with their evidence, devices, incidents, and what needs attention. <code>--headless</code> runs the same engine with no window, as a sensor on a server or a Raspberry Pi on a mirror port.</p></div>
       <div class="card"><h3>Network audit, when you ask</h3><p>Off until you turn it on: finds the devices on your own networks, checks 83 common ports at a limited rate, reads TLS certificates and shows what changed. A gentle mode for building and industrial controllers. It never tries a password.</p></div>
+      <div class="card"><h3>Tells you when you're away</h3><p>Off until you turn them on: serious alerts to a webhook (Home Assistant, ntfy, Discord, Slack) or by email, and a start at sign-in, monitoring, from Program Files.</p></div>
       <div class="card"><h3>Scan files for leaks</h3><p>Drop logs, configs, documents, zips or packet captures on the dashboard: every address, domain and URL in them, anything on the threat lists, and any password, key or card number that looks leaked, masked.</p></div>
     </div>
   </section>
@@ -188,7 +190,7 @@
   <section>
     <h2>Private by design</h2>
     <div class="grid four">
-      <div class="card"><h3>Analyzed here</h3><p>Threat lists (abuse.ch, Spamhaus, Emerging Threats, CISA KEV and more) are downloaded whole and matched on your machine. Nothing about your traffic is sent out.</p></div>
+      <div class="card"><h3>Analyzed here</h3><p>Threat lists (abuse.ch, Spamhaus, Emerging Threats, CISA KEV and more) are downloaded whole and matched on your machine. Nothing about your traffic is sent out, unless you turn on alerts by webhook or email: then each serious alert's severity, rule and title go where you point them.</p></div>
       <div class="card"><h3>Careful with what it finds</h3><p>Credentials seen in plaintext protocols are stored masked by default, in an encrypted vault you can lock with your own passphrase, or not scanned for at all.</p></div>
       <div class="card"><h3>A dashboard only you can drive</h3><p>The dashboard binds to localhost by default, refuses requests for other host names, and opens only from NetSentinel itself, so no other program on the computer can read it or use its controls.</p></div>
       <div class="card"><h3>Updates you can trust</h3><p>It checks GitHub once a day, sending only its version. An update installs on your click, and only if the release carries the Ed25519 signature built into NetSentinel and the download matches its signed hash.</p></div>
@@ -202,8 +204,8 @@
         <h3>Windows</h3>
         <ol>
           <li>Install <a href="https://npcap.com/">Npcap</a>, ticking <em>WinPcap API-compatible mode</em>.</li>
-          <li><a href="https://github.com/jamesccupps/NetSentinel/releases/latest/download/NetSentinel.exe">Download NetSentinel.exe</a> and run it. It asks for Administrator, which packet capture needs.</li>
-          <li>Click <strong>Start monitoring</strong>. It learns your network for two hours, then anomaly detection turns on by itself.</li>
+          <li><a href="https://github.com/jamesccupps/NetSentinel/releases/latest/download/NetSentinel.exe">Download NetSentinel.exe</a> and run it. It asks for Administrator.</li>
+          <li>Click <strong>Start monitoring</strong>. It learns your network for two hours, then anomaly detection turns on by itself. To have it start with Windows, tick it in Settings.</li>
         </ol>
         <p class="note">NetSentinel.exe is code-signed by James Cupps, so its administrator prompt names the publisher. A new release can still get a SmartScreen warning at first: <strong>More info</strong> shows the publisher, then <strong>Run anyway</strong>. Each release lists its SHA-256 in <code>NetSentinel.exe.sha256</code>.</p>
       </div>
