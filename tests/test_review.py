@@ -400,6 +400,18 @@ class TestVerdicts(unittest.TestCase):
         mdns.dst_ip = 'ff02::fb'
         self.assertEqual(alert_subjects(mdns), [('src_ip', '192.168.10.40')])
 
+    def test_a_sweep_is_about_the_sweeper(self):
+        """A sweep's alert names one of the many hosts it reached as its
+        destination. PING-SWEEP was left out when the other sweeps were made
+        about their source, so a verdict on it was tied to that one host, and
+        never matched the next sweep, which reached another one first."""
+        sweeper = '192.168.10.40'
+        for rule in ('PING-SWEEP', 'ARP-SWEEP', 'PORT-SWEEP'):
+            with self.subTest(rule=rule):
+                sweep = Alert(rule, 'MEDIUM', 't', 'd', src_ip=sweeper, dst_ip='192.168.10.77',
+                              category='Reconnaissance')
+                self.assertEqual(alert_subjects(sweep)[0], ('src_ip', sweeper))
+
     def test_domains_come_from_the_traffic_not_from_a_guess(self):
         guessed = an_alert('DATA-EXFIL', destination_domains=['innocent.example'])
         self.assertNotIn(('domain', 'innocent.example'), alert_subjects(guessed))
