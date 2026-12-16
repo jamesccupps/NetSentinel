@@ -58,7 +58,7 @@ What changes in network mode:
 - **Port scans** count only what the end that started a connection sends. A
   reply never counts: access points answering their controller's checks from
   port 10001, each to a new port of the controller's, were "port scans". A scan
-  from source port 53 (`nmap -g 53`), which a host took for replies, now counts.
+  sent from source port 53 (`nmap -g 53`) counts, in either mode.
 - **Alerts read the way the connection went:** source is the end that started
   it. A server's reply to an attacker is not the server reaching out.
 - **ARP.** A router's MAC answering for an address on every network is not "One
@@ -82,6 +82,32 @@ What changes in network mode:
 - **Known-bad ports** between two devices of this network (a camera and its
   recorder on 6666) are LOW, once a day per pair. To or from the internet they
   stay HIGH.
+- **Frames delivered twice.** A mirror that copies both directions can hand
+  over one frame two or three times, microseconds apart. A frame that is byte
+  for byte one handed over in the last 3 ms is dropped before anything counts
+  it, so floods, brute force and the ARP rules see what happened once. Health
+  shows how many were dropped as duplicates. A real repeat (a retransmission,
+  an announcement sent again) comes far later and still counts.
+- **Rules about every device.** On a mirror the rules below cover the network,
+  where on one PC they see only that PC's own traffic:
+  - **PORT-SWEEP**: one device trying one port on 24 hosts here in five minutes,
+    at least half of them addresses that have sent nothing. **ARP-SWEEP** and **NDP-SPOOF**
+    read broadcast and multicast messages, so they see what the mirror carries
+    of each network. The routers' MACs (`router_macs`, and the pinned gateway's)
+    may answer for the IPv6 router's address without being NDP-SPOOF.
+  - **BRUTE-FORCE** between any two devices: logins a service refused, or
+    connections no bigger than a refusal from a client with no session there
+    in the last hour.
+  - **BEACON** and **REMOTE-SERVICE** per device: each device's check-in
+    schedules, and its first use of each remote-control tool, tunnel or drop
+    service (`data/remote_services.json`).
+  - **SYN-FLOOD-TARGET**: over 1,000 SYNs in ten seconds at one host here from
+    two or more sources.
+  - Each device's own name, from its DHCP, mDNS, LLMNR and NetBIOS messages,
+    on the device list.
+
+  The sweeps judge nothing for the first five minutes of a run: an address
+  counts as unused only once NetSentinel has listened that long.
 
 `/api/status` shows what the sensor has worked out under `ids.sensor`: the
 router addresses, resolvers and published services. Two limits to know: a

@@ -68,3 +68,61 @@ file starts again; `since` says from when. Devices are listed busiest first.
 two), and `null` for a device on another network, whose frames carry the
 router's MAC. Times are UTC. `devices_not_kept` counts devices past 4,096 in an
 hour, and `hostnames_truncated` says a device's list is not all it named.
+
+## Remote-control tools, tunnels and drop services
+
+`data/remote_services.json` is the memory of the REMOTE-SERVICE rule (see the
+README's feature list): for each device and each watched service it has used
+(remote-control tools, tunnels and tunnel addresses, bot, chat, paste and
+file-drop sites, attack-test callbacks, "what is my IP" services), when it was
+first and last used. It is how a device's use of a tool alerts once and not
+again after a restart, and it is also there for another program on this PC to
+read.
+
+It differs from `activity.json` in four ways:
+
+- It is written whenever the rule is on, which it is by default
+  (`remote_services.enabled`); turned off, nothing is recorded and the file is
+  not written. `activity.json` is written only with `activity.enabled`.
+- It holds only the services on the rule's list, not every site a device
+  named.
+- It keeps each device and service across restarts, not the last 24 hours:
+  up to 10,000 pairs, the longest unused dropped first (`pairs_not_kept` counts
+  them, and a dropped pair alerts again if it comes back).
+- It is written at most every two minutes when something changed, and at stop,
+  whole and then swapped in. A file that cannot be read is set aside as
+  `remote_services.json.broken-<date>`, not written over.
+
+A device is its MAC where its frames carry its own, else its address: in host
+mode this PC, on a mirror port every device whose frames are not the router's.
+A use is the server name in its TLS or QUIC handshake or the Host of its plain
+HTTP request, or, for remote control, tunnels and callbacks only, a name it
+looked up itself. Nothing in it leaves the PC.
+
+```json
+{
+  "format": 1, "generator": "NetSentinel 1.19.2",
+  "generated": "2026-12-16T15:05:00Z",
+  "table": "IDS-Pi bin/ids-analyze.py, commit 505695a (2026-12-16)",
+  "pairs_not_kept": 0,
+  "devices": [{
+    "device": "00:00:5e:00:53:20", "ip": "192.0.2.20", "mac": "00:00:5e:00:53:20",
+    "services": [{
+      "id": "anydesk.com", "name": "AnyDesk", "kind": "remote-control",
+      "class": "remote", "first": "2026-12-16T09:15:40Z",
+      "last": "2026-12-16T15:04:58Z", "count": 14,
+      "hosts": ["relay-1.net.anydesk.com"], "how": ["dns", "tls"],
+      "alerted": true, "baseline": false}]
+  }]
+}
+```
+
+`kind` is `remote-control`, `tunnel`, `drop`, `callback` or `ip-lookup`;
+`class` is the finer one from the list (`remote`, `tunnel`, `hosted`, `bot`,
+`shared`, `callback`, `iplookup`). `hosts` holds a few of the names that showed
+the use, and `how` whether they came from a lookup (`dns`), a handshake
+(`tls`) or a plain request (`http`). `alerted` says whether its first use
+raised an alert; `baseline`, that it was first used while the baseline was
+learning (and so did not). `mac` is `null` for a device whose frames carry the
+router's. Times are UTC. Devices are sorted by `device`, services by first
+use.

@@ -7,23 +7,30 @@ For working on NetSentinel itself. Installing and using it is in the
 ## Architecture
 
 ```
-Scapy Capture → Queue → Worker Thread → IDS Engine       → Alert Verifier → Alert Manager → GUI
-                                       → IOC Scanner      ↗                 → Correlator
-                                       → Forensics Engine                   → Desktop Notify
-                                       → Device Learner
-                                       → Baseline Whitelist
+Scapy Capture → Duplicate drop → Queue → Worker Thread → IDS Engine + LAN monitor → Alert Verifier → Alert Manager → GUI, dashboard
+                                                        → IOC Scanner              ↗                 → Correlator
+                                                        → Forensics Engine                           → Desktop notification
+                                                        → Device Learner                             → Notifier (webhook, email; opt-in)
+                                                        → Baseline Whitelist
+                                                        → Beacon Tracker (check-in times)
+                                                        → Remote Services Watch (REMOTE-SERVICE)
                            ↓
-                     ML Analysis Loop → Anomaly Detector → (alerts via same gateway)
+                     Analysis Loop → Anomaly Detector, BEACON check → (alerts via same gateway)
                            ↓
                      PCAP Ring Buffer → On-demand export
 ```
 
 All detection engines feed through a single verified alert gateway that enriches, verifies, and deduplicates before the user sees anything.
+The capture callback drops a frame that is byte for byte one it was handed in
+the last 3 ms (an adapter or a mirror port delivering it twice) before anything
+counts it. The Beacon Tracker keeps each device's check-in times per
+destination for a day; the analysis loop scores them about once a minute. The
+Notifier only queues on the packet path; a thread of its own sends.
 
 ## Testing
 
 ```bash
-# Everything (about 3,000 tests: tests/ and netmon_tests/; no network access)
+# Everything (about 3,900 tests: tests/ and netmon_tests/; no network access)
 python -m unittest discover -s . -p "test_*.py"
 
 # What CI's lint step fails on
@@ -79,12 +86,16 @@ NetSentinel/
 ├── src/
 │   ├── app.py                # Application orchestrator
 │   ├── capture.py            # Packet capture engine (Scapy + queue architecture)
-│   ├── ids_engine.py         # 12-rule intrusion detection system
+│   ├── ids_engine.py         # Rule-based intrusion detection
 │   ├── ml_engine.py          # Isolation Forest + Welford baseline + beaconing
+│   ├── beacon_tracker.py     # Each device's check-in times per destination, for BEACON
+│   ├── lan_threats.py        # ARP/NDP spoofing, rogue DHCP and routers, ARP and port sweeps, device names
+│   ├── remote_services.py    # Remote-control tools, tunnels, drop services: REMOTE-SERVICE, data/remote_services.json
 │   ├── forensics.py          # Credential scanning, protocol analysis (50+ patterns)
 │   ├── forensics_db.py       # Encrypted credential vault (Fernet/AES-128)
 │   ├── alert_verify.py       # Multi-factor alert verification and scoring
-│   ├── alerts.py             # Alert storage, filtering, notification batching
+│   ├── alerts.py             # Alert storage, search, notification batching
+│   ├── notify.py             # Alerts to a webhook or by email (opt-in, notify.*)
 │   ├── alert_correlator.py   # Groups alerts into incidents with escalation detection
 │   ├── exposures.py          # Standing conditions, one entry per device and issue
 │   ├── upload_history.py     # Uploads per program and destination per day
@@ -104,12 +115,15 @@ NetSentinel/
 │   ├── tls_inspect.py        # ClientHello parsing: SNI, JA3/JA4, QUIC detection
 │   ├── beaconing.py          # Jitter-tolerant periodicity scoring
 │   ├── dns_analysis.py       # NXDOMAIN bursts, fast-flux, DGA heuristics
-│   ├── headless.py           # Read-only HTTP API for GUI-less operation
+│   ├── headless.py           # Headless mode and the dashboard's HTTP server (session, API, loopback-only controls)
 │   ├── shutdown.py           # Clean stop from outside: --stop, the exe's own parent stopped
+│   ├── autostart.py          # The "NetSentinel at sign-in" task, and the copy into Program Files
+│   ├── launch_guard.py       # Holds an exe it starts until the new copy holds itself
+│   ├── updater.py            # Finds, checks (Ed25519, SHA-256) and installs a release
 │   ├── presentation.py       # Pure formatting/threshold/filter logic (no tkinter)
 │   ├── ipcache.py            # Cached IP address classification
 │   ├── config.py             # Configuration management
-│   └── gui.py                # tkinter dashboard (11 tabs)
+│   └── gui.py                # tkinter dashboard (12 tabs)
 ├── tests/                    # Unit and regression tests (test_*.py) and their shared support
 ├── netmon_tests/             # Tests for netmon, the site-wide sensor
 ├── docs/                     # This file, NETWORK-SENSOR.md and NETWORK-USE.md (from the README), AUDIT.md (the v1.5.0 audit), REVIEW.md (the second-pass review)
