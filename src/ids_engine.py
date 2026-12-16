@@ -1296,7 +1296,11 @@ class IDSEngine:
                 pkt_info.tls_ja3.lower() not in self.blocked_ja3:
             listed = self._cached_ti_check('ja3', pkt_info.tls_ja3)
             sni = pkt_info.tls_sni
-            if listed and not (sni and self.net_env and self.net_env.is_known_cloud_domain(sni)):
+            # A collision with a provider's own service is let go. Not any cloud
+            # name: the client writes the server name, and anyone has one under
+            # cloudfront.net or blob.core.windows.net.
+            if listed and not (sni and self.net_env
+                               and self.net_env.is_first_party_cloud_domain(sni)):
                 alerts.append(self._create_alert(
                     "TLS-FINGERPRINT-FEED", Severity.MEDIUM,
                     f"TLS Client Matches Malware Fingerprint ({listed.get('malware') or 'JA3'})",
@@ -2370,8 +2374,10 @@ class IDSEngine:
                                       ('not yet valid', info['not_yet_valid'])) if flag]
         if not problems:
             return []
+        # A provider's own host is let go; a name its customers choose is not:
+        # anyone has a machine under amazonaws.com and decides its certificate.
         names = self._vouched_domains_for_ip(server)
-        if any(self.net_env and self.net_env.is_known_cloud_domain(n) for n in names):
+        if any(self.net_env and self.net_env.is_first_party_cloud_domain(n) for n in names):
             return []
         rule = "TLS-CERT-SELF-SIGNED" if info['self_signed'] else "TLS-CERT-INVALID"
         return [self._create_alert(

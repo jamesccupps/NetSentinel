@@ -48,7 +48,7 @@ from test_verifier_evidence import (GOOGLE, MICROSOFT, NOT_SIGNED, PROGRAM_FILES
                                     SIGNED_GOOGLE, SIGNED_MICROSOFT, SYSTEM32, UNSIGNED,
                                     checked_bad_port, checked_connection, checked_upload,
                                     connect, engine as cloud_engine, hex_tunnel, resolve,
-                                    scanner_list, shared_edge)
+                                    scanner_list, shared_edge, _Feed as _C2Feed)
 
 PC = '192.168.10.32'
 GATEWAY = '192.168.10.1'
@@ -152,6 +152,34 @@ def gateway_app(geoip=None):
     app._emit_alert = app.raised.append
     app._alert_gateway = app._verified_alert_gateway
     return app
+
+
+class _Ja3Feed(_C2Feed):
+    """The C2 feed, and abuse.ch's JA3 list with one malware fingerprint."""
+
+    def check_ja3(self, ja3):
+        return ({'feed': 'sslbl_ja3', 'malware': 'Trickbot', 'last_seen': '2019'}
+                if ja3 == 'e7d705a3286e19ea42f587b344ee6865' else None)
+
+
+def fingerprinted(server_name):
+    """This PC's TLS client, with a listed fingerprint, naming server_name."""
+    ids, alerts = cloud_engine(_Ja3Feed())
+    ids.inspect_packet(pkt(src_ip=PC, dst_ip='93.184.1.60', src_port=50000, dst_port=443,
+                           protocol='TCP', tls_ja3='e7d705a3286e19ea42f587b344ee6865',
+                           tls_sni=server_name))
+    return alerts
+
+
+def bad_certificate(name):
+    """A self-signed, expired certificate from a server this PC looked up as name."""
+    from test_handshakes import make_cert
+    server = '93.184.1.61'
+    ids, alerts = cloud_engine()
+    resolve(ids, name, address=server)
+    ids.inspect_packet(pkt(src_ip=server, dst_ip=PC, src_port=443, dst_port=50000,
+                           protocol='TCP', _tls_certs=(make_cert(),)))
+    return alerts
 
 
 def ping_engine():
@@ -607,6 +635,21 @@ class TestAttacksStillAlert(unittest.TestCase):
             ids.inspect_packet(info)
         self.assertRaised(alerts, 'SYN-FLOOD', 'CRITICAL')
 
+    def test_a_malware_fingerprint_naming_a_host_anyone_can_have(self):
+        """Not raised: the JA3 rule was skipped for any cloud name in the TLS
+        hello, and the client names whatever it likes there, a CloudFront
+        endpoint or a bucket included."""
+        for name in ('d1a2b3c4example.cloudfront.net', 'exampleaccount.blob.core.windows.net'):
+            with self.subTest(name=name):
+                self.assertRaised(fingerprinted(name), 'TLS-FINGERPRINT-FEED', 'MEDIUM')
+
+    def test_a_bad_certificate_on_a_tenants_cloud_name(self):
+        """Not raised: a self-signed certificate was let go for any cloud name,
+        and anyone has a virtual machine under amazonaws.com."""
+        for name in ('ec2-93-184-1-61.compute-1.amazonaws.com', 'example-cdn.azureedge.net'):
+            with self.subTest(name=name):
+                self.assertRaised(bad_certificate(name), 'TLS-CERT-SELF-SIGNED', 'MEDIUM')
+
     def test_a_backdoor_port_over_udp(self):
         """Sent to from here, or reached here from outside: the first packet says
         whose port it is (capture.UdpRoles)."""
@@ -1034,6 +1077,21 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
         for info in twice.captured(twice.capture_engine(), twice.plug_then(claims=1)):
             ids.inspect_packet(info)
         self.assertNotIn('ARP-SPOOF', [a.rule_id for a in alerts])
+
+    def test_a_shared_fingerprint_to_a_providers_own_service(self):
+        """JA3 collides between unrelated clients: one to Google's or
+        Microsoft's own service is the collision, as it always was."""
+        for name in ('docs.google.com', 'login.windows.net'):
+            with self.subTest(name=name):
+                self.assertNotIn('TLS-FINGERPRINT-FEED',
+                                 [a.rule_id for a in fingerprinted(name)])
+
+    def test_a_providers_own_host_with_an_odd_certificate(self):
+        """A provider's own name, as this PC's resolver gave it, stays quiet."""
+        for name in ('docs.google.com', 'login.windows.net'):
+            with self.subTest(name=name):
+                self.assertFalse([a for a in bad_certificate(name)
+                                  if a.rule_id.startswith('TLS-CERT')])
 
     def test_a_dns_answer_to_this_pcs_own_port_65535(self):
         """A HIGH "Connection to known bad port 65535": a resolver answering the
