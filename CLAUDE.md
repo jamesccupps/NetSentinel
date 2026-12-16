@@ -8,7 +8,8 @@ and what is left. Keep it current during long work (the owner asked for that).
 - **NetSentinel** (`main.py`, `src/`): a Windows-first network monitor and IDS with
   a Tk desktop GUI, a browser dashboard served at `http://127.0.0.1:8737/`, and a
   headless mode (`--headless`). Packet capture via Scapy + Npcap, signature IDS
-  (`src/ids_engine.py`, `rules/`), LAN detections (`src/lan_threats.py`), ML anomaly
+  (`src/ids_engine.py`, `rules/`), LAN detections (`src/lan_threats.py`: spoofing
+  ARP and NDP, rogue DHCP and routers, ARP and port sweeps, devices' own names), ML anomaly
   detection, threat feeds (`src/threat_intel.py`, `src/cloud_ranges.py`; every
   source's state for the Threat data page in `src/data_sources.py`), known
   exploited vulnerabilities matched to device banners (`src/vulns.py`, CISA KEV
@@ -28,6 +29,17 @@ and what is left. Keep it current during long work (the owner asked for that).
   DATA-EXFIL judged per program and destination against 30 days of its history.
 - **Gateway IPS** (`src/gateway_threats.py`): the UniFi gateway's IDS/IPS events,
   received over syslog (`src/syslog_receiver.py`), become UNIFI-IPS alerts.
+- **Beacons** (`src/beacon_tracker.py`): each device's check-in times per
+  destination, a day of them; the app reports a schedule held for an hour as
+  BEACON, after a first day of monitoring that only learns.
+- **Remote services** (`src/remote_services.py`, IDS-Pi's table): a device's first
+  use of a remote-control tool, tunnel or drop service is REMOTE-SERVICE, kept in
+  `data/remote_services.json` (`remote_services.enabled`, on by default).
+- **Notifications** (`src/notify.py`): opt-in, alerts to a webhook or by email,
+  see the rules. **Start at sign-in** (`src/autostart.py`): the scheduled task
+  "NetSentinel at sign-in", from Program Files only. **Health**:
+  `NetSentinelApp.problems()` and `health()` on both dashboards; an unreadable
+  state file is set aside (`config.set_aside`), never saved over.
 - **Detection corpus** (`tests/test_detection_corpus.py`): the attacks each rule exists
   for must still alert, and every false alarm fixed so far must stay quiet.
 - **Network audit** (`src/audit.py`): the one active feature, opt-in, see the rules.
@@ -42,14 +54,14 @@ and what is left. Keep it current during long work (the owner asked for that).
 
 ```
 pip install scapy psutil scikit-learn numpy cryptography pyyaml maxminddb "py7zr>=1.1.3" python-evtx
-python -m unittest discover -s . -p "test_*.py"    # all tests in tests/ and netmon_tests/ (~2,500, ~1 min, ~65 skips)
+python -m unittest discover -s . -p "test_*.py"    # all tests in tests/ and netmon_tests/ (~3,800, ~2.5 min, ~68 skips)
 python tools/integration_check.py [--live]         # 14 integration checks; --live downloads feeds
 ruff check --select E9,F63,F7,F82,F401,F841 .      # what CI fails on
 python main.py                                     # GUI + dashboard
 python main.py --headless [--review DIR]           # dashboard/API only
 python -m src.batch_scan PATH... [--skip GLOB] [--json]
 python -m src.review build [DIR]                   # review bundle
-python -m src.audit --network 192.168.1.0/24       # network audit
+python -m src.audit --network 192.168.1.0/24       # network audit; needs audit.enabled (--list does not)
 ```
 
 Tests never touch the network: inject fakes, and keep `threat_intel.auto_update`
@@ -142,9 +154,16 @@ device names (the hard rules below).
 ## Conventions
 
 - The owner works on `main` and has allowed pushing to it directly.
+- Never `git stash` while worktrees are in use: the stash is shared between
+  them, and one agent popped another's.
+- A test that can reach a message box must patch it: a dialog appeared on the
+  owner's screen during a test run.
 - NetSentinel runs as Administrator: start programs by absolute path from
   `src/winpaths.py`, never by bare name (a test fails on one), and never unpickle
-  or trust a file a program running as the owner could write.
+  or trust a file a program running as the owner could write. A sign-in task is
+  only made for an exe under Program Files (`src/autostart.py`), and an exe
+  NetSentinel starts stays held until the new copy holds itself
+  (`src/launch_guard.py`).
 - Commit messages: a plain subject, then a body that says what was wrong and why
   the change is right. Comments explain why, not what; match the file you are in.
 - Every fix gets a test that would have caught it. Run the full suite before pushing.
@@ -170,23 +189,30 @@ device names (the hard rules below).
   hold only the ClientHello; whether that sits within this rule is the owner's
   call, raised with him 2026-10-29.)
 - The HTTP server binds to localhost by default and cannot change configuration.
-  The page, every /api/ route but /health and /api/metrics, and every POST need
-  the per-process session cookie, which only a link NetSentinel opens hands out
-  (Open in Browser, the tray's Open dashboard, the link headless prints to its
-  console, never the log). The page never carries the token; it reads it from
-  /api/session. Its controls (start/stop monitoring, acknowledge, verdicts,
-  exposure states, review bundles, network audits, the scan ignore list) and
-  file uploads also need that token and are refused unless the server is bound
-  to loopback; loopback binds refuse foreign Host headers. Keep it that way.
+  The page needs the per-process session cookie; every /api/ route but /health
+  and /api/metrics, and every POST, need the cookie and the per-process token.
+  Only a link NetSentinel opens hands out either (Open in Browser, the tray's
+  Open dashboard, the link headless prints to its console, never the log): that
+  link's own page carries the token once, and the browser keeps it for this
+  address and port. /api/session no longer gives it, and a download made by
+  address uses a one-use ticket. Its controls (start/stop monitoring,
+  acknowledge, verdicts, exposure states, review bundles, network audits, the
+  scan ignore list) and file uploads are refused unless the server is bound to
+  loopback; loopback binds refuse foreign Host headers. Keep it that way.
   (Owner's decisions, 2026-10-29, which replaced "cannot change monitoring", and
-  2026-11-15: other programs on the PC could read the token from the page.)
+  2026-11-15: other programs on the PC could read the token from the page.
+  Review, 2026-12-16: a browser sends a cookie to every port on 127.0.0.1, so
+  the cookie alone was readable by any other local server the owner's browser
+  visited.)
 - The syslog receiver (`src/syslog_receiver.py`) is the only thing listening off
   loopback: off until `syslog.enabled`, on the configured address only, it
   accepts only `syslog.allowed_senders`, never answers, and treats every message
   as untrusted text.
 - The network audit is the only active probing. It is off until `audit.enabled`,
-  runs only when asked, only on private networks of /16 or smaller on a local
-  interface, and never tries a credential.
+  and the command line obeys that too. It runs only when asked, only on private
+  networks of /16 or smaller on a local interface (an interface with a host-only
+  prefix, /31, /32, /127 or /128, admits only networks inside it), and never
+  tries a credential.
 - Review bundles leave the machine: by default no payloads, pcaps, query strings,
   cookies, credentials or tokens, and every file passes the secret audit.
 - Threat data is downloaded and checked locally; nothing about the owner's
@@ -199,4 +225,13 @@ device names (the hard rules below).
   turns them on: reverse DNS of alerts' addresses (`verification.reverse_dns`,
   off by default, since an attacker's own name server sees the question) and
   VirusTotal hash lookups of programs (`verification.virustotal_api_key`, blank
-  by default). (Owner's decision, 2026-11-15.)
+  by default). (Owner's decision, 2026-11-15.) A third thing can send something
+  about this network off the PC, and only when the owner turns it on:
+  notifications (`notify.enabled`, off by default) send an alert's severity,
+  rule and title to the webhook or mail server the owner set, and addresses,
+  names and the description only with `notify.include_details`; the webhook's
+  address and the mail password never go in a log line or an error message.
+  (Owner's decision, 2026-12-16: he was told it sends alert text off the PC and
+  said to build it.) And Tailscale's public relay map is one more whole-list
+  download, fetched only on a network where Tailscale has been seen
+  (`threat_intel.tailscale_relays`). (Owner's decision, 2026-12-16.)
