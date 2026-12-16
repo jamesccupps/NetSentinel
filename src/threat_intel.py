@@ -21,6 +21,8 @@ Sources (all free; those marked * need the free abuse.ch Auth-Key):
 - Spamhaus DROP hijacked and criminal networks (credit: The Spamhaus Project)
 - Tor Project relay addresses (marks Tor, not malice)
 - WhoisDS newly registered domains (daily list, opt-out via config)
+- Tailscale's relay (DERP) map, only once Tailscale is seen here (marks
+  Tailscale, not malice; see src/cloud_ranges.py)
 FoxIO's JA4DB is not used: it went behind an enterprise sign-up in 2026.
 """
 
@@ -233,6 +235,13 @@ DEFAULT_MAX_FEED_AGE_HOURS = 7 * 24
 PERMANENT_HTTP_ERRORS = (401, 403, 404, 410)
 PERMANENT_RETRY_SEC = 7 * 86400
 TRANSIENT_RETRY_SEC = 3600
+
+# Tailscale's relay map (src/cloud_ranges.py). Refreshed daily; a copy kept
+# through failed refreshes, but not past two weeks: an address Tailscale gave
+# up could be someone else's by then, and the map exempts what it lists.
+TAILSCALE_REFRESH_SEC = 86400
+TAILSCALE_MAX_AGE_SEC = 14 * 86400
+TAILSCALE_FILE = 'tailscale_derp.json'
 
 # Newly registered domains: WhoisDS publishes yesterday's registrations as a
 # free daily zip ("may be reused, including for commercial purposes, without a
@@ -448,6 +457,10 @@ class ThreatIntelEngine:
         self.optional_feeds = {
             'ja3_feed': bool(config.get('threat_intel', 'ja3_feed', default=False)),
         }
+        self.tailscale_enabled = bool(config.get('threat_intel', 'tailscale_relays', default=True))
+        from src.cloud_ranges import fetch_derp_map, get_tailscale_relays
+        self.tailscale_relays = get_tailscale_relays()
+        self._tailscale_fetch = fetch_derp_map     # tests replace this
         self._reported = set()      # (feed, reason) already logged this run
 
         # Lookup tables. Rebuilt whole on every load and swapped in under the
@@ -487,6 +500,8 @@ class ThreatIntelEngine:
         # Initial load from cache
         self._load_all_feeds(initial=True)
         self._load_nrd()
+        self._tailscale_seen = bool(self._feed_meta.get('tailscale_relays', {}).get('seen_at'))
+        self._load_tailscale_relays()
 
         # Background updater
         if self.enabled and self.auto_update:
@@ -1180,8 +1195,134 @@ class ThreatIntelEngine:
                     self._load_nrd()
             except Exception as e:
                 logger.error("Newly registered domain update error: %s", e)
+            try:
+                self._update_tailscale_relays()
+            except Exception as e:
+                logger.error("Tailscale relay map update error: %s", e)
             # Check every 30 minutes
             time.sleep(1800)
+
+    # ─── Tailscale's relay map ───────────────────────────────────────────
+
+    def _tailscale_path(self):
+        return os.path.join(self.cache_dir, TAILSCALE_FILE)
+
+    def note_tailscale_seen(self, now=None):
+        """
+        A device here talked to *.tailscale.com or on UDP 41641. Until then
+        the map is never fetched: on a network without Tailscale it would
+        explain nothing. Remembered across restarts.
+        """
+        if self._tailscale_seen:
+            return
+        self._tailscale_seen = True
+        self._feed_meta.setdefault('tailscale_relays', {})['seen_at'] = now or time.time()
+        self._save_meta()
+        logger.info("Tailscale seen on this network; its relay map will be kept.")
+
+    def _load_tailscale_relays(self, now=None):
+        """Put the saved map in use, if it is allowed and recent enough."""
+        from src.cloud_ranges import parse_derp_map
+        if not (self.enabled and self.tailscale_enabled):
+            self.tailscale_relays.replace()
+            return False
+        path = self._tailscale_path()
+        try:
+            age = (now or time.time()) - os.path.getmtime(path)
+            if age > TAILSCALE_MAX_AGE_SEC:
+                self._log_once('tailscale_relays', 'stale',
+                               "Tailscale relay map is %d days old; not using it.",
+                               int(age // 86400))
+                self.tailscale_relays.replace()
+                return False
+            with open(path, 'rb') as f:
+                parsed = parse_derp_map(f.read(1024 * 1024 + 1))
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError) as e:
+            logger.warning("Saved Tailscale relay map unreadable: %s", e)
+            return False
+        self.tailscale_relays.replace(parsed['addresses'], parsed['hosts'],
+                                      os.path.getmtime(path), parsed['regions'])
+        return True
+
+    def _update_tailscale_relays(self, now=None):
+        """
+        Download the map when it is due: on, allowed to download, Tailscale
+        seen here, a day since the last one and an hour since a failure. A
+        refused or broken answer leaves the last good map in use.
+        """
+        from src.cloud_ranges import parse_derp_map
+        now = now or time.time()
+        if not (self.enabled and self.tailscale_enabled and self.auto_update
+                and self._tailscale_seen):
+            return False
+        meta = self._feed_meta.setdefault('tailscale_relays', {})
+        if now - meta.get('last_download', 0) < TAILSCALE_REFRESH_SEC or \
+                now - meta.get('last_failure', 0) < TRANSIENT_RETRY_SEC:
+            return False
+        try:
+            raw = self._tailscale_fetch()
+            parsed = parse_derp_map(raw)
+        except Exception as e:
+            meta['last_failure'] = now
+            meta['last_error'] = str(e)[:200]
+            self._save_meta()
+            logger.warning("Tailscale relay map not updated: %s", e)
+            self._load_tailscale_relays(now)    # drops the saved one once too old
+            return False
+        path = self._tailscale_path()
+        tmp = path + '.tmp'
+        with open(tmp, 'wb') as f:
+            f.write(raw)
+        os.replace(tmp, path)
+        meta.update(last_download=now, relays=len(parsed['addresses']),
+                    regions=parsed['regions'])
+        meta.pop('last_error', None)
+        self._save_meta()
+        self.tailscale_relays.replace(parsed['addresses'], parsed['hosts'], now,
+                                      parsed['regions'])
+        logger.info("Tailscale relay map: %d addresses in %d regions",
+                    len(parsed['addresses']), parsed['regions'])
+        return True
+
+    def _tailscale_row(self, now):
+        meta = self._feed_meta.get('tailscale_relays', {})
+        try:
+            updated = os.path.getmtime(self._tailscale_path())
+        except OSError:
+            updated = None
+        relays = self.tailscale_relays
+        if not self.enabled:
+            state, note = 'off', 'Threat feeds are off (threat_intel.enabled).'
+        elif not self.tailscale_enabled:
+            state, note = 'off', 'Off in settings (threat_intel.tailscale_relays).'
+        elif updated is None and not self._tailscale_seen:
+            state, note = 'waiting', ('Fetched only once a device here is seen using '
+                                      'Tailscale.')
+        elif updated is None:
+            state, note = 'waiting', ('Not downloaded yet.' if self.auto_update else
+                                      'Downloads are off (threat_intel.auto_update).')
+        elif now - updated > TAILSCALE_MAX_AGE_SEC:
+            state, note = 'stale', (f'{int((now - updated) // 86400)} days old, so not used. '
+                                    + ('Downloads are off (threat_intel.auto_update).'
+                                       if not self.auto_update else 'The last downloads failed.'))
+        else:
+            state = 'ok'
+            note = (f"{len(relays)} addresses in {relays.regions} regions. Not malicious: "
+                    f"marks traffic to Tailscale's own relays.")
+            if meta.get('last_error') and now - meta.get('last_failure', 0) < TAILSCALE_REFRESH_SEC:
+                note += ' The last refresh failed; the saved map is still used.'
+        return {
+            'name': 'tailscale_relays',
+            'description': "Tailscale - Relay (DERP) server map",
+            'category': 'Shared infrastructure',
+            'state': state,
+            'note': note,
+            'updated': updated,
+            'entries': len(relays) if state == 'ok' else 0,
+            'refresh_hours': TAILSCALE_REFRESH_SEC // 3600,
+        }
 
     # ─── Helpers ─────────────────────────────────────────────────────────
 
@@ -1317,6 +1458,7 @@ class ThreatIntelEngine:
             'entries': len(self._nrd_hashes),
             'refresh_hours': 24,
         })
+        rows.append(self._tailscale_row(now))
         return rows
 
 

@@ -15,6 +15,10 @@ at run time. Refresh it with:
 
 which downloads each provider's own published list and writes the file again.
 A copy in ~/.netsentinel/rules/ overrides the bundled one.
+
+Tailscale's relay (DERP) servers are the exception: their map is downloaded
+daily by the threat-data updater (src/threat_intel.py), and only on a network
+where Tailscale was seen. Its addresses count as the provider 'tailscale'.
 """
 
 import argparse
@@ -28,11 +32,14 @@ import os
 import re
 import sys
 import threading
+import urllib.request
 from datetime import date
+from urllib.parse import urlsplit
 
 logger = logging.getLogger("NetSentinel.CloudRanges")
 
-__all__ = ['CloudRanges', 'get_cloud_ranges']
+__all__ = ['CloudRanges', 'get_cloud_ranges', 'TailscaleRelays', 'get_tailscale_relays',
+           'parse_derp_map', 'fetch_derp_map']
 
 FILE_NAME = 'cloud_ranges.json'
 
@@ -102,8 +109,10 @@ class CloudRanges:
     are searched first, since a CDN's block can sit inside its cloud's.
     """
 
-    def __init__(self, data=None):
+    def __init__(self, data=None, relays=None):
         data = data or {}
+        # Tailscale's relays (TailscaleRelays), downloaded rather than bundled.
+        self.relays = relays
         self.generated = data.get('generated', '')
         self.providers = {}
         self._tables = {}          # name -> {version: (starts, ends)}
@@ -133,6 +142,8 @@ class CloudRanges:
             addr = ipaddress.ip_address(ip)
         except (ValueError, TypeError):
             return None
+        if self.relays is not None and addr in self.relays:
+            return TAILSCALE
         value = int(addr)
         for name in self._order:
             starts, ends = self._tables[name].get(addr.version, ((), ()))
@@ -144,6 +155,8 @@ class CloudRanges:
 
     def kind(self, ip):
         name = self.provider(ip)
+        if name == TAILSCALE:
+            return 'relay'
         return self.providers.get(name) if name else None
 
     def is_cdn(self, ip):
@@ -174,11 +187,173 @@ def get_cloud_ranges():
     global _shared
     with _lock:
         if _shared is None:
-            _shared = CloudRanges(load_data())
+            _shared = CloudRanges(load_data(), relays=get_tailscale_relays())
             if _shared.prefix_count:
                 logger.info("Cloud/CDN ranges: %d prefixes, generated %s",
                             _shared.prefix_count, _shared.generated or 'unknown')
         return _shared
+
+
+# ─── Tailscale's relay map ───────────────────────────────────────────────────
+#
+# Tailscale clients reach its relays without ordinary DNS (the map comes over
+# the control connection), so a relay appears as a bare address, named only by
+# its TLS server name, derpN.tailscale.com: something new, off-hours, beaconing.
+# The map is public and the same for everyone, so downloading it whole says
+# nothing about this network. It is still untrusted: only https from the one
+# host, a megabyte at most, and only what parses as an address or as a host
+# name under tailscale.com is taken from it.
+
+TAILSCALE = 'tailscale'
+DERP_MAP_URL = 'https://login.tailscale.com/derpmap/default'
+DERP_MAP_HOST = 'login.tailscale.com'
+DERP_MAP_MAX_BYTES = 1024 * 1024
+DERP_MAP_MAX_NODES = 1000       # about 30 regions of a few nodes each today
+_RELAY_SUFFIX = '.tailscale.com'
+_HOST_NAME = re.compile(r'^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$')
+_ULA = ipaddress.ip_network('fc00::/7')
+
+
+def _relay_address(value):
+    """An address from the map, or None. Not one that could be on this
+    network or nowhere: a hostile map naming the gateway a relay would
+    exempt the gateway's traffic."""
+    if not isinstance(value, str) or len(value) > 64:
+        return None
+    try:
+        addr = ipaddress.ip_address(value.strip())
+    except ValueError:
+        return None
+    if addr.version == 4:
+        return addr if addr.is_global else None
+    if (addr.is_loopback or addr.is_unspecified or addr.is_multicast or addr.is_link_local
+            or addr.is_site_local or addr in _ULA or addr.ipv4_mapped is not None):
+        return None
+    return addr
+
+
+def _relay_host(value):
+    if not isinstance(value, str) or len(value) > 253:
+        return None
+    name = value.strip().lower().rstrip('.')
+    if not name.endswith(_RELAY_SUFFIX) or not _HOST_NAME.match(name):
+        return None
+    return name
+
+
+def parse_derp_map(text):
+    """
+    {'addresses': [...], 'hosts': [...], 'regions': n, 'nodes': n} from the
+    map's JSON. A node counts only with a host name under tailscale.com, and
+    its IPv4 and IPv6 only if they parse. Raises ValueError for a map with no
+    relay in it, so a broken answer never replaces a good one.
+    """
+    if isinstance(text, bytes):
+        text = text.decode('utf-8', errors='replace')
+    doc = json.loads(text)
+    regions = doc.get('Regions') if isinstance(doc, dict) else None
+    if not isinstance(regions, dict):
+        raise ValueError('no Regions in the relay map')
+    addresses, hosts, used_regions, nodes = set(), set(), set(), 0
+    for key, region in regions.items():
+        if not isinstance(region, dict) or not isinstance(region.get('Nodes'), list):
+            continue
+        for node in region['Nodes']:
+            if nodes >= DERP_MAP_MAX_NODES:
+                break
+            if not isinstance(node, dict):
+                continue
+            host = _relay_host(node.get('HostName'))
+            if host is None:
+                continue
+            found = [a for a in (_relay_address(node.get('IPv4')),
+                                 _relay_address(node.get('IPv6'))) if a is not None]
+            if not found:
+                continue
+            nodes += 1
+            hosts.add(host)
+            addresses.update(str(a) for a in found)
+            used_regions.add(str(key)[:16])
+    if not addresses:
+        raise ValueError('no relay in the relay map')
+    return {'addresses': sorted(addresses), 'hosts': sorted(hosts),
+            'regions': len(used_regions), 'nodes': nodes}
+
+
+def check_derp_url(url):
+    """Raises ValueError unless url is https on the map's own host."""
+    parts = urlsplit(str(url or ''))
+    try:
+        port = parts.port
+    except ValueError:
+        port = -1
+    if parts.scheme.lower() != 'https' or (parts.hostname or '').lower() != DERP_MAP_HOST \
+            or port not in (None, 443) or parts.username or parts.password:
+        raise ValueError(f'not the relay map: {parts.scheme}://{parts.hostname}')
+    return url
+
+
+class _SameHostRedirects(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect only to https on the map's own host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        check_derp_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch_derp_map(url=DERP_MAP_URL, opener=None, timeout=20):
+    """The map's bytes: https from its host only, after any redirect too,
+    and at most DERP_MAP_MAX_BYTES. `opener` is for tests."""
+    check_derp_url(url)
+    if opener is None:
+        opener = urllib.request.build_opener(_SameHostRedirects())
+    req = urllib.request.Request(url, headers={'User-Agent': 'NetSentinel relay-map update',
+                                               'Accept': 'application/json'})
+    with opener.open(req, timeout=timeout) as response:
+        check_derp_url(response.geturl())
+        data = response.read(DERP_MAP_MAX_BYTES + 1)
+    if len(data) > DERP_MAP_MAX_BYTES:
+        raise ValueError('relay map over 1 MB')
+    return data
+
+
+class TailscaleRelays:
+    """The relay addresses in use: a frozen set swapped whole, so lookups
+    from the capture threads need no lock."""
+
+    def __init__(self, addresses=(), hosts=(), updated=None, regions=0):
+        self.replace(addresses, hosts, updated, regions)
+
+    def replace(self, addresses=(), hosts=(), updated=None, regions=0):
+        parsed = set()
+        for a in addresses:
+            try:
+                parsed.add(ipaddress.ip_address(a))
+            except (ValueError, TypeError):
+                continue
+        self.hosts = tuple(hosts)
+        self.updated = updated
+        self.regions = regions
+        self._addresses = frozenset(parsed)
+
+    def __contains__(self, ip):
+        if not isinstance(ip, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
+            try:
+                ip = ipaddress.ip_address(ip)
+            except (ValueError, TypeError):
+                return False
+        return ip in self._addresses
+
+    def __len__(self):
+        return len(self._addresses)
+
+
+_relays = TailscaleRelays()
+
+
+def get_tailscale_relays():
+    """The process-wide relay set, filled by the threat-data updater."""
+    return _relays
 
 
 # ─── Building the file ───────────────────────────────────────────────────────

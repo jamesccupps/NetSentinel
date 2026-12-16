@@ -375,6 +375,9 @@ DEFAULT_CONFIG = {
         # terms allow free use for not-for-profit purposes. Never logged.
         "abuse_ch_auth_key": "",
         "ja3_feed": False,                # SSLBL's JA3 list, unchanged since 2021
+        # Tailscale's public relay map, daily, once Tailscale is seen here: its
+        # relays are then Tailscale's, not new places or beacons.
+        "tailscale_relays": True,
     },
     "geoip": {
         # Country and network operator of destinations, from DB-IP Lite (CC BY 4.0),

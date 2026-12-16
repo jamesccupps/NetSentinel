@@ -428,6 +428,9 @@ KNOWN_CLOUD_DOMAINS = {
     'webex.com', 'wbx2.com',
     'signal.org', 'whispersystems.org',
     'telegram.org', 't.me',
+    # Tailscale's own control servers and relays. Its customers' names are
+    # under ts.net, not here.
+    'tailscale.com',
 
     # ─── Cloud Storage / Productivity ────────────────────────
     'dropbox.com', 'dropboxstatic.com', 'dropboxusercontent.com',

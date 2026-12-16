@@ -226,7 +226,13 @@ PROVIDER_NAMES = {
     'oracle': frozenset({'oracle.com', 'oraclecloud.com'}),
     'digitalocean': frozenset({'digitalocean.com'}),
     'linode': frozenset({'linode.com', 'akamai.com'}),
+    # The relays on Tailscale's published map (cloud_ranges.TailscaleRelays):
+    # derpN.tailscale.com, which its clients reach without ordinary DNS.
+    'tailscale': frozenset({'tailscale.com'}),
 }
+
+# Tailscale's fixed port for WireGuard between devices.
+TAILSCALE_PEER_PORT = 41641
 
 # How long a DNS query waits for its answer, and how many may wait at once.
 _DNS_PENDING_SEC = 30
@@ -653,6 +659,8 @@ class IDSEngine:
         # short-cooldown pruner cannot discard them.
         self._long_suppressions = {}
         self._odd_hours_bytes = {}      # (source, hour slot) -> payload bytes, ODD-HOURS
+        self._odd_hours_tailscale = {}  # the part of it that was UDP on port 41641
+        self._tailscale_noted = False   # told threat_intel Tailscale is in use here
 
         # Whitelists/Blacklists
         # Every list through as_list: one typed as a single string was a set of
@@ -919,6 +927,8 @@ class IDSEngine:
         slot = int(now // 3600)
         self._odd_hours_bytes = {k: v for k, v in self._odd_hours_bytes.items()
                                  if slot - k[1] <= 1}
+        self._odd_hours_tailscale = {k: v for k, v in self._odd_hours_tailscale.items()
+                                     if k in self._odd_hours_bytes}
 
         # Cap the ARP table. Bounded by LAN size in normal use, but an ARP flood
         # from a hostile host would otherwise grow it without limit.
@@ -991,6 +1001,9 @@ class IDSEngine:
                     if answered and \
                             len(self._ip_vouched.get(resp_ip, ())) < self._ip_to_domains_max:
                         self._ip_vouched[resp_ip].add(pkt_info.dns_query)
+
+        if not self._tailscale_noted and self.threat_intel is not None:
+            self._note_tailscale(pkt_info)
 
         # Manual whitelist = skip everything entirely
         if pkt_info.src_ip in self.whitelist_ips or pkt_info.dst_ip in self.whitelist_ips:
@@ -2029,14 +2042,24 @@ class IDSEngine:
         # network over the hour: it needed one packet of over 50,000 bytes,
         # which only segmentation offload makes, so it almost never fired
         # (outside review, 2026-11-14, N9).
+        # What goes to one of Tailscale's published relays is not counted: the
+        # map lists them, whoever is talking. What goes straight to a peer on
+        # UDP 41641 is, since anyone can pick a port, but an alert that is
+        # mostly that says so.
         hour = (datetime.fromtimestamp(now) if self.offline else datetime.now()).hour
-        if 2 <= hour <= 5 and pkt_info.payload_size > 0 and self._is_local_ip(pkt_info.src_ip):
+        if 2 <= hour <= 5 and pkt_info.payload_size > 0 and self._is_local_ip(pkt_info.src_ip) \
+                and not self.is_tailscale_relay(pkt_info.dst_ip):
             weight = max(1, int(getattr(pkt_info, 'sample_weight', 1) or 1))
             slot = (pkt_info.src_ip, int(now // 3600))
             if slot not in self._odd_hours_bytes and len(self._odd_hours_bytes) >= 4096:
                 self._odd_hours_bytes.clear()
+                self._odd_hours_tailscale.clear()
             sent = self._odd_hours_bytes.get(slot, 0) + pkt_info.payload_size * weight
             self._odd_hours_bytes[slot] = sent
+            if pkt_info.protocol == 'UDP' and TAILSCALE_PEER_PORT in (pkt_info.src_port,
+                                                                      pkt_info.dst_port):
+                self._odd_hours_tailscale[slot] = (self._odd_hours_tailscale.get(slot, 0)
+                                                   + pkt_info.payload_size * weight)
             if sent >= ODD_HOURS_BYTES:
                 # Custom cooldown: source IP + hour, so max 1 alert per IP per hour
                 odd_key = f"ODD-HOURS:{pkt_info.src_ip}:h{hour}"
@@ -2044,21 +2067,33 @@ class IDSEngine:
                 # (150s by default), which silently reduced this to ~24 alerts/hour.
                 if now - self._long_suppressions.get(odd_key, 0) > 3600:
                     self._long_suppressions[odd_key] = now
+                    peer = self._odd_hours_tailscale.get(slot, 0)
+                    tailscale = peer * 2 > sent
+                    evidence = {
+                        'hour': hour,
+                        'bytes_this_hour': sent,
+                        'source': f"{pkt_info.src_ip}:{pkt_info.src_port}",
+                        'destination': f"{pkt_info.dst_ip}:{pkt_info.dst_port}",
+                        'process': pkt_info.process_name or 'Unknown',
+                        'description': 'Network activity between 2-5 AM is unusual for '
+                            'most users and may indicate unauthorized access or malware.',
+                    }
+                    if tailscale:
+                        evidence['tailscale_share_pct'] = round(100 * peer / sent)
+                        evidence['tailscale'] = (
+                            'Mostly Tailscale between devices: a VPN in use at that hour. '
+                            'UDP on port 41641, which Tailscale uses; any program can use '
+                            'that port, so check that this device runs Tailscale.')
                     alerts.append(self._create_alert(
                         "ODD-HOURS", Severity.LOW,
                         "Unusual Off-Hours Network Activity",
                         f"{sent / 1048576:.0f} MB sent by {pkt_info.src_ip} in the "
-                        f"{hour}:00 hour",
+                        f"{hour}:00 hour"
+                        + (f", {round(100 * peer / sent)}% of it UDP on port 41641: mostly "
+                           f"Tailscale between devices, a VPN in use at that hour"
+                           if tailscale else ''),
                         pkt_info,
-                        evidence={
-                            'hour': hour,
-                            'bytes_this_hour': sent,
-                            'source': f"{pkt_info.src_ip}:{pkt_info.src_port}",
-                            'destination': f"{pkt_info.dst_ip}:{pkt_info.dst_port}",
-                            'process': pkt_info.process_name or 'Unknown',
-                            'description': 'Network activity between 2-5 AM is unusual for '
-                                'most users and may indicate unauthorized access or malware.',
-                        },
+                        evidence=evidence,
                         category="Anomaly"
                     ))
 
@@ -2371,6 +2406,32 @@ class IDSEngine:
         return (0 < ttl <= PATH_PROBE_MAX_TTL and self._is_local_ip(pkt_info.src_ip)
                 and not self._is_local_ip(pkt_info.dst_ip))
 
+    def is_tailscale_relay(self, ip):
+        """Whether ip is on Tailscale's published relay map (cloud_ranges)."""
+        ranges = getattr(self, 'cloud_ranges', None)
+        return bool(ip and ranges is not None and ranges.provider(ip) == 'tailscale')
+
+    def _note_tailscale(self, pkt_info):
+        """
+        Tell threat_intel once that a device here uses Tailscale: a name under
+        tailscale.com, or UDP on its peer port, to or from this network. Only
+        then is its relay map fetched.
+        """
+        name = (pkt_info.dns_query or pkt_info.tls_sni or '').lower().rstrip('.')
+        seen = name == 'tailscale.com' or name.endswith('.tailscale.com')
+        if not seen and pkt_info.protocol == 'UDP':
+            seen = TAILSCALE_PEER_PORT in (pkt_info.src_port, pkt_info.dst_port)
+        if not seen or not (self._is_local_ip(pkt_info.src_ip)
+                            or self._is_local_ip(pkt_info.dst_ip)):
+            return
+        self._tailscale_noted = True
+        note = getattr(self.threat_intel, 'note_tailscale_seen', None)
+        if callable(note):
+            try:
+                note()
+            except Exception as e:
+                logger.debug("Could not note Tailscale: %s", e)
+
     def _is_local_ip(self, ip):
         """
         Is this address one of ours, or on a private network? Not "any address in
@@ -2422,6 +2483,10 @@ class IDSEngine:
         uploads to another.
         """
         from src.public_suffix import registrable_domain
+        # Tailscale's relays, wherever they are, are one destination: a device's
+        # traffic moves between them as relays come and go.
+        if self.is_tailscale_relay(ip):
+            return ['dom:tailscale.com']
         names = sorted({registrable_domain(n) or n for n in self._ip_vouched.get(ip, ())})
         return [f'dom:{n}' for n in names[:3]]
 

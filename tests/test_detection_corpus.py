@@ -45,6 +45,7 @@ from test_remote_services import hello as tls_hello, lookup_of  # noqa: E402
 import test_rule_defects as defects  # noqa: E402
 import test_sensor_mode as mirror  # noqa: E402
 from test_snmp_community import snmp, sweep  # noqa: E402
+import test_tailscale_relays as tailscale  # noqa: E402
 from test_third_review import T0, DAY, http_get, tcp, udp  # noqa: E402
 from test_udp_roles import roles as udp_roles, seen as captured  # noqa: E402
 from test_upload_history import engine as upload_engine, exfil, upload  # noqa: E402
@@ -194,6 +195,12 @@ def beacon_app(names=None, learning=False, claims=None, learned=()):
     from test_verifier_evidence import cloud_env
     app = beacons._App(names=names, learning=learning, claims=claims, learned=learned)
     app.net_env = cloud_env()
+    return app
+
+
+def on_relay_map(app, *relays):
+    """The engine knows these addresses from Tailscale's published relay map."""
+    app.ids_engine.is_tailscale_relay = lambda ip: ip in relays
     return app
 
 
@@ -705,6 +712,20 @@ class TestAttacksStillAlert(unittest.TestCase):
         under amazonaws.com is whoever rented the machine."""
         app = beacon_app(names={beacons.C2: {'ec2-93-184-1-66.compute-1.amazonaws.com'}})
         self.assertRaised(checked_in(app), 'BEACON', 'LOW')
+
+    def test_a_beacon_calling_itself_a_tailscale_relay_off_the_map(self):
+        """A relay on Tailscale's map explains a schedule; an implant naming
+        itself derp1.tailscale.com in its handshake is not on the map."""
+        app = on_relay_map(beacon_app(claims={'93.184.77.5': {'derp1.tailscale.com'}}),
+                           beacons.C2)
+        self.assertRaised(checked_in(app, dst='93.184.77.5'), 'BEACON', 'LOW')
+
+    def test_off_hours_traffic_on_tailscales_peer_port(self):
+        """Direct peer traffic is not exempt: anyone can send from port 41641.
+        It is reported at the same severity, saying what it looks like."""
+        ids, alerts = tailscale.ids_engine()
+        tailscale.sent(ids, 60, tailscale.PEER, protocol='UDP')
+        self.assertRaised(alerts, 'ODD-HOURS', 'LOW')
 
     def test_a_bad_certificate_on_a_tenants_cloud_name(self):
         """Not raised: a self-signed certificate was let go for any cloud name,
@@ -1274,6 +1295,23 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
         end = beacons.check_ins(app.beacons, every=3.0, count=40, start=end + 58 * 60)
         app._check_beacons(end)
         self.assertEqual(app.alerts, [])
+
+    def test_a_schedule_to_a_tailscale_relay_on_its_map(self):
+        """BEACON, LOW for a relay named derp1.tailscale.com only in its
+        handshake, MEDIUM for one reached as a bare address: Tailscale clients
+        keep a connection to their home relay and find relays without DNS."""
+        for claims in ({beacons.C2: {'derp1.tailscale.com'}}, None):
+            with self.subTest(claims=claims):
+                app = on_relay_map(beacon_app(claims=claims), beacons.C2)
+                self.assertEqual(checked_in(app), [])
+
+    def test_a_night_through_tailscales_relays(self):
+        """"Unusual Off-Hours Network Activity" for a tailnet device whose
+        traffic went through Tailscale's relays."""
+        ids, alerts = tailscale.ids_engine()
+        tailscale.sent(ids, 60, tailscale.RELAY)
+        tailscale.sent(ids, 60, tailscale.RELAY_B, ts=tailscale.THREE_AM + 1300)
+        self.assertEqual(tailscale.odd(alerts), [])
 
     def test_a_providers_own_host_with_an_odd_certificate(self):
         """A provider's own name, as this PC's resolver gave it, stays quiet."""

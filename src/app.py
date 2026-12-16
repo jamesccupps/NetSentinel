@@ -1272,6 +1272,13 @@ class NetSentinelApp:
         engine = self.ids_engine
         if dst in engine.whitelist_ips or whitelist.is_learned_ip(dst):
             return True
+        # A relay on Tailscale's published map: its clients keep a connection
+        # to their home relay and ping the others. The map, not the name the
+        # address gives itself, says so; derp1.tailscale.com claimed by an
+        # address not on it explains nothing.
+        is_relay = getattr(engine, 'is_tailscale_relay', None)
+        if callable(is_relay) and is_relay(dst) is True:
+            return True
         for name in names:
             if whitelist.is_learned_domain(name) or is_software_update_host(name):
                 return True
