@@ -537,11 +537,12 @@ class TestTheCapShedsBulkFirst(unittest.TestCase):
         queued = []
         while not engine._packet_queue.empty():
             queued.append(engine._packet_queue.get_nowait())
-        # 2 under the cap, the bulk one flagged, one more small up to 4, then dropped.
-        self.assertEqual(len(queued), 4)
-        self.assertEqual([p.account_only for p in queued], [False, False, True, False])
+        # 2 under the cap, the bulk one flagged, two more small up to 4 inspected
+        # (the bulk one is not among those), then dropped.
+        self.assertEqual(len(queued), 5)
+        self.assertEqual([p.account_only for p in queued], [False, False, True, False, False])
         self.assertEqual((engine._dropped_cap, engine._dropped_queue, engine._dropped_packets),
-                         (2, 0, 2))
+                         (1, 0, 1))
 
     def test_the_worker_tracks_a_bulk_packet_without_inspecting_it(self):
         from src.capture import CaptureEngine
@@ -559,7 +560,10 @@ class TestTheCapShedsBulkFirst(unittest.TestCase):
             time.sleep(0.01)
         stop.set()
         worker.join(5)
-        self.assertEqual((len(inspected), engine._shed_packets), (1, 1))
+        # Not as it arrives. Within a second one packet of each flow stands for
+        # its shed bulk (tests/test_capture_cap.py), marked account_only still.
+        self.assertEqual((len([p for p in inspected if not p.account_only]),
+                          engine._shed_packets), (1, 1))
         self.assertEqual(engine.stats['protocols']['TCP'], 2)
 
 

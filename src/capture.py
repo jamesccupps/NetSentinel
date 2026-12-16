@@ -6,10 +6,12 @@ Captures packets, extracts metadata, and feeds them to the analysis pipeline.
 import inspect
 import re
 import socket
+import sys
 import threading
 import time
 import logging
 from collections import OrderedDict, defaultdict, deque
+from ctypes import byref
 
 from src.activity import HEAD_BYTES
 from src.sensor import (
@@ -97,6 +99,12 @@ def parse_http_request(payload):
 # DNS and mDNS: small, and the lookups name what comes next.
 _NAME_PORTS = frozenset({53, 5353, 5355})
 
+# Bulk shed over the cap is added up per flow, and this often one packet of each
+# flow is handed to the rules standing for the rest (CaptureEngine._report_shed).
+SHED_REPORT_SEC = 1.0
+# Flows held between reports; past it they are reported early.
+MAX_SHED_FLOWS = 1024
+
 
 def _sheddable(info):
     """
@@ -135,6 +143,35 @@ def _clear_dns(info):
     info.dns_qtype = 0
     info.dns_rcode = info.dns_ttl = -1
     info.dns_answers = ()
+
+
+def driver_statistics(sock):
+    """
+    (received, dropped) as the capture driver counts them for a listen socket
+    since it was opened, or None when it cannot say.
+
+    libpcap's pcap_stats(), which Npcap's wpcap.dll provides too: packets the
+    driver received for this handle, and those it could not keep because its
+    buffer was full (this program was not reading fast enough) or the adapter
+    lost them. Scapy binds the call (scapy.libs.winpcapy) and never makes it;
+    its libpcap sockets keep the handle at .pcap_fd.pcap. Never imported from
+    here: where Scapy uses its own sockets instead (Linux by default), loading
+    the binding would go looking for libpcap.
+
+    Only for a socket that is open, from the thread that will close it: the
+    handle is freed memory after that.
+    """
+    handle = getattr(getattr(sock, 'pcap_fd', None), 'pcap', None)
+    pcap = sys.modules.get('scapy.libs.winpcapy')
+    if not handle or pcap is None:
+        return None
+    try:
+        stat = pcap.pcap_stat()
+        if pcap.pcap_stats(handle, byref(stat)) != 0:
+            return None
+        return int(stat.ps_recv), int(stat.ps_drop) + int(stat.ps_ifdrop)
+    except Exception:
+        return None
 
 
 def _looks_like_stratum(payload):
@@ -210,13 +247,16 @@ class PacketInfo:
         self.http_path = ""
         self.app_protocol = ""     # 'http' or 'stratum' when recognised in the payload
         # How many packets this one stands for: under adaptive sampling only one in
-        # N reaches the rules, so byte-counting rules scale by this.
+        # N reaches the rules, so byte-counting rules scale by this. With
+        # account_only, how many of its own flow's shed packets, itself included.
         self.sample_weight = 1
         # TCP only: the port of the end that accepted the connection, 0 if unknown
         # (see TcpRoles). Rules that name a service by its port go by this one.
         # In network sensor mode, UDP's too (src/sensor.py: ConnectionTracker).
         self.server_port = 0
         # Bulk data past the analysis cap: counted to its flow, not inspected.
+        # The rules see one such packet a flow each second, whose sample_weight
+        # stands for the rest, so what they add up stays whole.
         self.account_only = False
         self._raw_payload = None
         self._tls_certs = ()       # DER certificates from a TLS <= 1.2 server flight
@@ -678,7 +718,16 @@ class CaptureEngine:
         self._dropped_cap = 0           # over twice max_pps
         self._dropped_queue = 0         # the queue was full
         self._shed_packets = 0          # bulk data over max_pps: counted, not inspected
+        # Shed bulk not yet reported to the rules, by flow and direction:
+        # [the flow's first shed packet, payload bytes shed after it].
+        self._shed_flows = {}
+        self._shed_since = 0.0
         self._callback_errors_seen = set()
+        # The listen socket each capture thread opened, for the driver's own
+        # counts. Per thread: only the thread that will close a handle may read it.
+        self._capture_local = threading.local()
+        self._driver_received = 0
+        self._driver_dropped = 0
 
         # Sampling: under load, only process 1 in N packets for IDS
         # (stats always count everything)
@@ -723,6 +772,12 @@ class CaptureEngine:
             # drops: they were captured and tracked, just not inspected.
             'packets_sampled_out': 0,
             'sample_rate': 1,
+            # The capture driver's own counts (driver_statistics): what it
+            # received, and what it lost before this program read it, which no
+            # counter above can see. None until the driver has been asked, and
+            # for good where it cannot be (Scapy's own sockets on Linux).
+            'packets_driver_received': None,
+            'packets_driver_dropped': None,
         }
         self._sampled_out = 0
         self._pps_counter = 0
@@ -739,7 +794,7 @@ class CaptureEngine:
         # Prevents CPU saturation during heavy traffic (browsing, streaming)
         self._max_pps = config.get('capture', 'max_pps', default=2000)
         self.stats['max_pps'] = self._max_pps
-        self._pps_window_count = 0
+        self._pps_window_count = 0      # sent on for inspection this second
         self._pps_window_start = 0
 
         # Watchdog: auto-restart capture if it dies
@@ -1170,6 +1225,7 @@ class CaptureEngine:
                     self._pps_counter = 0
                     self._bps_counter = 0
                     self._last_rate_calc = now
+                self._read_driver_stats()
 
             # Enqueue for deep processing (IDS, threat intel, ML)
             # Hard PPS cap: skip enqueueing if we're over budget this second
@@ -1177,16 +1233,19 @@ class CaptureEngine:
             if now2 - self._pps_window_start >= 1.0:
                 self._pps_window_start = now2
                 self._pps_window_count = 0
-            self._pps_window_count += 1
 
             # Over the cap, bulk data goes first. It used to be whatever came
             # next: a download over 500 a second took the lookups and handshakes
             # of everything else with it. A bulk segment is still counted to its
             # flow, just not inspected; anything else gets up to twice the cap.
-            if self._pps_window_count > self._max_pps:
-                if _sheddable(pkt_info):
-                    pkt_info.account_only = True
-                elif self._pps_window_count > 2 * self._max_pps:
+            # Only what is inspected counts toward that: the shed segments did
+            # too, so a fast download alone passed twice the cap and every
+            # lookup, SYN and ARP after it in that second was dropped.
+            if self._pps_window_count >= self._max_pps and _sheddable(pkt_info):
+                pkt_info.account_only = True
+            else:
+                self._pps_window_count += 1
+                if self._pps_window_count > 2 * self._max_pps:
                     self._dropped_cap += 1
                     self._dropped_packets += 1
                     return
@@ -1208,6 +1267,90 @@ class CaptureEngine:
                 logger.warning("Capture callback error, packets are not being analysed: %s", e)
             else:
                 logger.debug("Capture callback error: %s", e)
+
+    def _listen_socket_class(self, iface):
+        """The listen socket AsyncSniffer opens on an adapter when left to itself."""
+        try:
+            from scapy.interfaces import resolve_iface
+            return resolve_iface(iface or conf.iface).l2listen()
+        except Exception:
+            return conf.L2listen
+
+    def _open_listen_socket(self, *args, **kwargs):
+        """
+        AsyncSniffer's L2socket: the socket it would have opened itself, kept
+        for the driver's counts. The sniffer builds no reference to its socket
+        that anything else can reach, and still owns and closes this one.
+        """
+        sock = self._listen_socket_class(kwargs.get('iface'))(*args, **kwargs)
+        self._note_listen_socket(sock)
+        return sock
+
+    def _note_listen_socket(self, sock):
+        """This thread's capture runs on sock, whose driver counts from nothing."""
+        local = self._capture_local
+        local.socket, local.last = sock, (0, 0)
+
+    def _read_driver_stats(self):
+        """
+        Add what the capture driver has counted since the last look to the
+        totals. Called on the capture thread only, about its own socket, which
+        is open for as long as that thread is delivering packets.
+        """
+        local = self._capture_local
+        sock = getattr(local, 'socket', None)
+        if sock is None:
+            return
+        counted = driver_statistics(sock)
+        if counted is None:
+            local.socket = None         # this driver does not say: stop asking
+            return
+        last = getattr(local, 'last', (0, 0))
+        local.last = counted
+        with self._stats_lock:
+            # The driver's counters are 32 bits wide: lower than last time is a
+            # wrap, not a fall.
+            self._driver_received += (counted[0] - last[0]) & 0xffffffff
+            self._driver_dropped += (counted[1] - last[1]) & 0xffffffff
+            self.stats['packets_driver_received'] = self._driver_received
+            self.stats['packets_driver_dropped'] = self._driver_dropped
+
+    def _hold_shed(self, info):
+        """
+        Count a shed segment to its flow, for the rules that add up bytes
+        (uploads, activity at odd hours). They never saw shed bulk, so an
+        upload fast enough to be shed was mostly not counted: 477 MB at
+        100 Mbit/s raised nothing where 143 MB at 10 Mbit/s did. A flow's first
+        shed packet is kept, and _report_shed gives it the rest as its weight.
+        """
+        key = (info.src_ip, info.src_port, info.dst_ip, info.dst_port, info.protocol)
+        held = self._shed_flows.get(key)
+        if held is not None:
+            held[1] += info.payload_size
+            return
+        if len(self._shed_flows) >= MAX_SHED_FLOWS:
+            self._report_shed()
+        if not self._shed_flows:
+            self._shed_since = time.time()
+        self._shed_flows[key] = [info, 0]
+
+    def _report_shed(self):
+        """Hand the rules one packet for each flow with shed bulk, weighted to
+        stand for all of it."""
+        flows, self._shed_flows = self._shed_flows, {}
+        callback = self.packet_callback
+        if not callback:
+            return
+        for info, more in flows.values():
+            size = info.payload_size
+            if size > 0:
+                # The rules multiply the payload by the weight: the nearest
+                # whole number of this packet.
+                info.sample_weight = 1 + (more + size // 2) // size
+            try:
+                callback(info)
+            except Exception as e:
+                logger.debug("Worker packet error: %s", e)
 
     def _worker_loop(self, stop=None):
         """
@@ -1238,6 +1381,11 @@ class CaptureEngine:
                         batch.append(pkt)
                     except queue.Empty:
                         break
+
+                # Here, not after the batch: the bulk may be the last traffic
+                # there is.
+                if self._shed_flows and time.time() - self._shed_since >= SHED_REPORT_SEC:
+                    self._report_shed()
 
                 if not batch:
                     continue
@@ -1288,6 +1436,7 @@ class CaptureEngine:
 
                         if getattr(pkt_info, 'account_only', False):
                             self._shed_packets += 1
+                            self._hold_shed(pkt_info)
                             continue
 
                         # IDS / ML callback (sampling under load). A skipped packet
@@ -1472,6 +1621,7 @@ class CaptureEngine:
                 store=False,
                 stop_filter=lambda _: stop.is_set(),
                 filter=bpf if bpf else None,
+                L2socket=self._open_listen_socket,
                 **sniff_options,
             )
             sniffer.start()
