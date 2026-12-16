@@ -911,19 +911,32 @@ class AlertDetailWindow:
     def _judge(self, verdict):
         """Real or false positive (which also acknowledge it), or only acknowledge."""
         alert_id = self._alert_dict.get('id')
-        if verdict == 'false_positive' and not messagebox.askyesno(
-                "False positive",
-                f"Never alert on {self._alert_dict.get('rule_id', 'this rule')} for this "
-                f"host or domain again?", parent=self.win):
-            return
+        rule = self._alert_dict.get('rule_id') or 'this rule'
+        if verdict == 'false_positive':
+            # Named before the yes: a verdict on one name covers its whole
+            # registrable domain, for good.
+            subject = self._actions.verdict_subject(self._alert_dict)
+            what = (presentation.verdict_subject(*subject) if subject
+                    else "this alert's host or domain")
+            if not messagebox.askyesno(
+                    "False positive",
+                    f"Stop {rule} alerts for {what}?\n\nIt stays silent until you remove "
+                    f"it: Alerts tab, \"Silenced by your verdicts\".", parent=self.win):
+                return
         try:
             if verdict is None:
                 self._actions.acknowledge(alert_id)
                 said = "Acknowledged."
             else:
-                self._actions.verdict(alert_id, verdict)
-                said = ("Marked a false positive and acknowledged."
-                        if verdict == 'false_positive' else "Marked real and acknowledged.")
+                entry = self._actions.verdict(alert_id, verdict)
+                if verdict != 'false_positive':
+                    said = "Marked real and acknowledged."
+                elif isinstance(entry, dict):
+                    said = (f"Marked a false positive and acknowledged. "
+                            f"{entry.get('rule_id') or rule} is now silent for "
+                            f"{presentation.verdict_subject(entry.get('kind'), entry.get('value'))}.")
+                else:
+                    said = "Marked a false positive and acknowledged."
         except LookupError as e:
             said = str(e)
         except Exception as e:
@@ -1104,6 +1117,19 @@ class AlertActions:
     def verdict(self, alert_id, verdict):
         """Real or false_positive; NetSentinelApp.record_verdict acknowledges it too."""
         return self.app.record_verdict(alert_id, verdict)
+
+    @staticmethod
+    def verdict_subject(alert_dict):
+        """(kind, value) a false-positive verdict on this alert would silence, as
+        ConfirmedFalsePositives.add will choose it, or None."""
+        from src import baseline_whitelist
+        try:
+            subjects = baseline_whitelist.alert_subjects(
+                alert_dict, baseline_whitelist.this_machines_addresses())
+        except Exception as e:
+            logger.debug("Verdict subject unknown: %s", e)
+            return None
+        return subjects[0] if subjects else None
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1598,6 +1624,11 @@ class NetSentinelGUI:
                  command=lambda: (self.app.alert_manager.acknowledge_all(),
                                   self._refresh_alerts_display())
                  ).pack(side='right', padx=4)
+
+        tk.Button(toolbar, text="🔇  Silenced by your verdicts", font=('Segoe UI', 8),
+                 bg=COLORS['bg_input'], fg=COLORS['text_dim'],
+                 relief='flat', cursor='hand2',
+                 command=self._show_verdicts).pack(side='right', padx=4)
 
         tk.Button(toolbar, text="📊  Rule record", font=('Segoe UI', 8),
                  bg=COLORS['bg_input'], fg=COLORS['text_dim'],
@@ -3777,6 +3808,76 @@ class NetSentinelGUI:
             tree.insert('', 'end', values=(
                 r['rule_id'], r['alerts'], r['real'], r['false_positive'],
                 r['acknowledged_only'], r['open'], '—' if rate is None else f"{rate:.0%}"))
+
+    def _verdict_store(self):
+        baseline = getattr(self.app, 'baseline_whitelist', None)
+        return getattr(baseline, 'confirmed', None)
+
+    def _show_verdicts(self):
+        """
+        What each false-positive verdict silences, with Remove. A verdict
+        stops its rule for a whole registrable domain (or an address) for
+        good, and only the browser dashboard listed them or took one back.
+        """
+        win = tk.Toplevel(self.root)
+        win.title("Silenced by your verdicts")
+        _place(win, 820, 420, self.root)
+        win.configure(bg=COLORS['bg_dark'])
+        tk.Label(win, text="Each False positive you gave stops that rule for the alert's domain "
+                           "(and every name under it) or its address. Remove one to let the "
+                           "rule alert for it again.",
+                 font=('Segoe UI', 9), fg=COLORS['text_dim'], bg=COLORS['bg_dark'],
+                 wraplength=px(780), justify='left', anchor='w').pack(fill='x', padx=12, pady=8)
+        buttons = tk.Frame(win, bg=COLORS['bg_dark'])
+        buttons.pack(side='bottom', fill='x', padx=8, pady=(0, 8))
+        tk.Button(buttons, text="Remove", font=('Segoe UI', 9), bg=COLORS['bg_input'],
+                  fg=COLORS['text'], relief='flat', padx=12, cursor='hand2',
+                  command=self._verdict_remove).pack(side='left')
+        self._verdict_count = tk.Label(buttons, text='', font=('Segoe UI', 9),
+                                       fg=COLORS['text_dim'], bg=COLORS['bg_dark'])
+        self._verdict_count.pack(side='left', padx=12)
+        tk.Button(buttons, text="Close", font=('Segoe UI', 9), bg=COLORS['bg_input'],
+                  fg=COLORS['text'], relief='flat', padx=12, cursor='hand2',
+                  command=win.destroy).pack(side='right')
+        cols = ('rule', 'what', 'since', 'note')
+        tree = ttk.Treeview(win, columns=cols, show='headings', selectmode='browse')
+        for col, width, label in (('rule', 140, 'Rule'), ('what', 380, 'Silenced for'),
+                                  ('since', 90, 'Since'), ('note', 180, 'Note')):
+            tree.heading(col, text=label)
+            tree.column(col, width=px(width), minwidth=px(40), anchor='w')
+        tree.pack(fill='both', expand=True, padx=8, pady=(0, 8))
+        self._verdict_window, self._verdict_tree = win, tree
+        self._verdicts_fill()
+
+    def _verdicts_fill(self):
+        store = self._verdict_store()
+        try:
+            rows = presentation.verdict_rows(store.entries() if store is not None else [])
+        except Exception as e:
+            logger.warning("Could not read the verdicts: %s", e)
+            rows = []
+        sync_tree(self._verdict_tree, rows)
+        self._verdict_count.config(
+            text=f"{len(rows)} silenced" if rows else "No verdicts: nothing is silenced.")
+
+    def _verdict_remove(self):
+        store = self._verdict_store()
+        selected = self._verdict_tree.selection()
+        if store is None or not selected:
+            return
+        key = selected[0]
+        rule, what = self._verdict_tree.item(key, 'values')[:2]
+        if not messagebox.askyesno("Silenced by your verdicts",
+                                   f"Let {rule} alert for {what} again?",
+                                   parent=self._verdict_window):
+            return
+        try:
+            if store.remove(key):
+                logger.info("A false-positive verdict was removed in the window: %s", rule)
+        except Exception as e:
+            messagebox.showerror("Silenced by your verdicts", f"Could not remove it: {e}",
+                                 parent=self._verdict_window)
+        self._verdicts_fill()
 
     def _export_alerts(self):
         """Write the alerts the filter matches, in the table's order. With none,

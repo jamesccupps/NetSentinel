@@ -30,7 +30,7 @@ __all__ = [
     'packets_since', 'packet_log_line', 'top_flows', 'flow_key_id', 'flow_row',
     'ALERT_SORT_KEYS', 'alert_rules', 'alerts_count_note', 'alert_text',
     'DEVICE_COLUMNS', 'DEVICES_SHOWN', 'device_rows', 'devices_count_note',
-    'autostart_unsupported', 'autostart_note',
+    'autostart_unsupported', 'autostart_note', 'verdict_subject', 'verdict_rows',
 ]
 
 SEVERITY_ORDER = {'LOW': 0, 'MEDIUM': 1, 'HIGH': 2, 'CRITICAL': 3}
@@ -822,6 +822,48 @@ def autostart_note(state):
         return "Off."
     return ("Off. Only a copy in Program Files can start at sign-in: ticking this offers "
             "to make one.")
+
+
+# A verdict's subject (baseline_whitelist.alert_subjects), as the lists say it.
+_VERDICT_KINDS = {'src_ip': 'the address', 'dst_ip': 'the address',
+                  'dst_service': 'the service', 'src_mac': 'the device'}
+
+
+def verdict_subject(kind, value):
+    """
+    What a false-positive verdict silences, in words. A domain is the whole
+    registrable domain: a verdict on cdn7.assets.example.com covers every
+    name under example.com, which the person should know before saying yes.
+    """
+    value = truncate_middle(value or '?', 120)
+    if kind == 'domain':
+        return f"{value} and every name under it"
+    return f"{_VERDICT_KINDS.get(kind, kind or 'the subject')} {value}"
+
+
+def verdict_rows(entries):
+    """
+    The "Silenced by your verdicts" list, newest first, from
+    ConfirmedFalsePositives.entries() (oldest first): [(key, (rule, what it
+    silences, since, note))]. The value can be a name off the network and
+    the note was typed: both are bounded.
+    """
+    from src.baseline_whitelist import ConfirmedFalsePositives
+    rows = []
+    for e in reversed(list(entries)):
+        rule, kind, value = e.get('rule_id', ''), e.get('kind', ''), e.get('value', '')
+        what = verdict_subject(kind, value)
+        if e.get('names_this_pc'):
+            what += " (names this PC, so it no longer applies: remove it)"
+        try:
+            since = format_timestamp(float(e.get('added') or 0), '%Y-%m-%d') \
+                if e.get('added') else ''
+        except (TypeError, ValueError):
+            since = ''
+        rows.append((ConfirmedFalsePositives.key(rule, kind, value),
+                     (truncate_middle(rule, 60), what, since,
+                      truncate_middle(str(e.get('note') or '').replace('\n', ' '), 200))))
+    return rows
 
 
 def spreadsheet_safe(value):
