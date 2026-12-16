@@ -209,6 +209,22 @@ class TestIgnoreList(_Case):
         self.assertEqual([s['kind'] for s in second['secrets']], ['aws_access_key'])
         self.assertEqual(second['summary']['ignored'], 1)
 
+    def test_ignoring_a_script_finding_keeps_the_rule_on_elsewhere(self):
+        # the ignore was keyed on the matched text, which for a rule whose match
+        # is the call itself is the same in every script: one click turned the
+        # rule off everywhere
+        run = 'I' 'EX $payload\n'
+        first = self.file('tools/setup.ps1', '$payload = Get-Content cfg.txt -Raw\n' + run)
+        other = self.file('downloads/other.ps1', '$payload = $env:X\n' + run)
+        (finding,) = [f for f in self.scan(first)['findings'] if f['kind'] == 'ps_iex']
+        self.ignore.add_finding(finding)
+        kinds = [f['kind'] for f in self.scan(first)['findings']]
+        self.assertNotIn('ps_iex', kinds)
+        self.assertIn('ps_iex', [f['kind'] for f in self.scan(other)['findings']])
+        with open(first, 'a', encoding='utf-8') as f:
+            f.write('I' 'EX ($other + $payload)\n')
+        self.assertIn('ps_iex', [f['kind'] for f in self.scan(first)['findings']])
+
     def test_the_hash_is_keyed_per_install(self):
         other = IgnoreList(os.path.join(self.tmp, 'o.json'), os.path.join(self.tmp, 'o.key'))
         plain = hashlib.sha256(b'password\x00Synth-Ignore-001').hexdigest()

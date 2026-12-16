@@ -1366,8 +1366,19 @@ class _TextScan:
                             m.start(2), m.end(2), value)
 
     def _scripts(self):
-        for start, end, kind, label, severity, shown in script_rules.find(self.text, self.lowered):
-            self.add_finding(kind, label, severity, start, shown, raw=self.text[start:end])
+        text = self.text
+        for start, end, kind, label, severity, shown in script_rules.find(text, self.lowered):
+            # Keyed on this file and the whole line, not the match: for many rules
+            # the match is the call itself (IEX $, FromBase64String), the same in
+            # every script, so ignoring one finding turned the rule off everywhere.
+            # Like macros, an ignore means this command in this file. A minified
+            # line can be megabytes, so only the stretch of it around the match.
+            lo, hi = max(0, start - 500), min(len(text), end + 500)
+            line_end = text.find('\n', end, hi)
+            line = text[text.rfind('\n', lo, start) + 1 or lo:
+                        line_end if line_end >= 0 else hi].strip()
+            self.add_finding(kind, label, severity, start, shown,
+                             raw=f'{kind}:{self.name}:{line}')
         if self.depth >= MAX_DECODE_DEPTH:
             return
         for start, end, decoded in script_rules.encoded_powershell(self.text):
