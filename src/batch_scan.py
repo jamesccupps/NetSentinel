@@ -33,6 +33,7 @@ import ipaddress
 import logging
 import os
 import re
+import stat
 import sys
 import tempfile
 import threading
@@ -252,24 +253,61 @@ def _add_file(path, label, skip, found, skipped):
         found.append(_Item(label, path=path))
 
 
+_NAME_SURROGATE = 0x20000000    # the bit of a reparse tag that says "this stands for another place"
+
+
+def _leads_elsewhere(path):
+    """
+    Whether a path is a link to somewhere else: a symlink, or on NTFS a
+    junction or a volume mounted in a folder. os.path.islink is False for
+    those two and os.walk goes through them, so a stick holding a junction
+    to the owner's profile had the profile scanned as part of the stick.
+    Reparse points that are not links (a OneDrive folder's placeholders)
+    are ordinary folders here.
+    """
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    return bool(getattr(st, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                and getattr(st, 'st_reparse_tag', 0) & _NAME_SURROGATE)
+
+
 def collect(paths, skip=(), max_files=MAX_FILES):
     """
     Expand files, folders and zips into the items to scan.
 
     Returns (items, skipped). Folders are walked without following symlinks,
-    and version-control and dependency folders are left out. Other archives,
-    and archives inside these, are opened as the scan reaches them.
+    junctions or mounted volumes (a folder named outright is walked whatever
+    it is), and version-control and dependency folders are left out. Other
+    archives, and archives inside these, are opened as the scan reaches them.
     """
     found, skipped = [], []
     for path in paths:
         if os.path.isdir(path):
             root_label = os.path.basename(os.path.normpath(path)) or path
+
+            def label_of(full):
+                return os.path.join(root_label, os.path.relpath(full, path))
+
             for root, dirs, files in os.walk(path, followlinks=False):
-                dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+                inside = []
+                for d in sorted(dirs):
+                    full = os.path.join(root, d)
+                    if d in SKIP_DIRS:
+                        continue
+                    if _leads_elsewhere(full):
+                        skipped.append({'file': label_of(full),
+                                        'reason': 'link to another folder, not followed'})
+                        continue
+                    inside.append(d)
+                dirs[:] = inside
                 for fname in sorted(files):
                     full = os.path.join(root, fname)
-                    label = os.path.join(root_label, os.path.relpath(full, path))
-                    if os.path.islink(full):
+                    label = label_of(full)
+                    if _leads_elsewhere(full):
                         skipped.append({'file': label, 'reason': 'symlink not followed'})
                         continue
                     _add_file(full, label, skip, found, skipped)

@@ -136,6 +136,50 @@ class TestCollecting(_Case):
         self.assertEqual(found, [])
         self.assertEqual(skipped[0]['reason'], 'symlink not followed')
 
+    def _folder_with_a_way_out(self, make_link):
+        """caps/ holding one file and a link to outside/, which holds another."""
+        self.file('outside/private/secret.pcap')
+        self.file('caps/a.pcap')
+        try:
+            make_link(os.path.join(self.tmp, 'outside'), os.path.join(self.tmp, 'caps', 'way-out'))
+        except (OSError, NotImplementedError):
+            self.skipTest('cannot create that kind of link here')
+        return batch_scan.collect([os.path.join(self.tmp, 'caps')])
+
+    @unittest.skipUnless(sys.platform == 'win32', 'NTFS junctions')
+    def test_a_junction_is_not_walked_through(self):
+        # os.walk goes through a junction (it is no symlink), so a stick holding
+        # one to the owner's profile had the profile scanned as its own
+        import _winapi
+        found, skipped = self._folder_with_a_way_out(_winapi.CreateJunction)
+        self.assertEqual([c.name.replace('\\', '/') for c in found], ['caps/a.pcap'])
+        self.assertEqual([(s['file'].replace('\\', '/'), s['reason']) for s in skipped],
+                         [('caps/way-out', 'link to another folder, not followed')])
+
+    @unittest.skipUnless(hasattr(os, 'symlink'), 'no symlinks here')
+    def test_a_folder_symlink_is_listed_as_skipped(self):
+        found, skipped = self._folder_with_a_way_out(
+            lambda target, link: os.symlink(target, link, target_is_directory=True))
+        self.assertEqual([c.name.replace('\\', '/') for c in found], ['caps/a.pcap'])
+        self.assertEqual([(s['file'].replace('\\', '/'), s['reason']) for s in skipped],
+                         [('caps/way-out', 'link to another folder, not followed')])
+
+    def test_a_link_named_outright_is_scanned(self):
+        # only links met inside a folder are left alone: this one was asked for
+        self.file('outside/private/secret.pcap')
+        link = os.path.join(self.tmp, 'asked-for')
+        try:
+            if sys.platform == 'win32':
+                import _winapi
+                _winapi.CreateJunction(os.path.join(self.tmp, 'outside'), link)
+            else:
+                os.symlink(os.path.join(self.tmp, 'outside'), link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest('cannot create that kind of link here')
+        found, skipped = batch_scan.collect([link])
+        self.assertEqual([c.name.replace('\\', '/') for c in found], ['asked-for/private/secret.pcap'])
+        self.assertEqual(skipped, [])
+
     def test_the_file_limit_is_reported(self):
         for i in range(3):
             self.file(f'caps/{i}.pcap')
