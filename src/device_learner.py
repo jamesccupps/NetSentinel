@@ -526,8 +526,9 @@ class DeviceLearner:
             dev = self._lookup(ip)
             return dev is not None and dev.is_gateway
 
-    def get_summary(self):
-        """Return summary for dashboard display."""
+    def get_summary(self, limit=100):
+        """Return summary for dashboard display: the `limit` devices seen most
+        recently (None: all of them)."""
         with self._lock:
             by_type = Counter(d.device_type for d in self.devices.values())
             active_1h = sum(1 for d in self.devices.values()
@@ -546,10 +547,11 @@ class DeviceLearner:
                         'confidence': f"{d.confidence:.0%}",
                         'packets': d.packet_count,
                         'last_seen': datetime.fromtimestamp(d.last_seen).strftime('%H:%M:%S'),
+                        'last_seen_ts': d.last_seen,
                         'services': sorted(d.services_seen)[:10],
                     }
                     for d in sorted(self.devices.values(),
-                                   key=lambda d: d.last_seen, reverse=True)[:100]
+                                   key=lambda d: d.last_seen, reverse=True)[:limit]
                 ],
             }
 

@@ -16,6 +16,7 @@ widgets.
 """
 
 import heapq
+import ipaddress
 from datetime import datetime
 
 __all__ = [
@@ -28,6 +29,7 @@ __all__ = [
     'network_rows', 'packet_loss', 'packet_loss_problem', 'health_rows',
     'packets_since', 'packet_log_line', 'top_flows', 'flow_key_id', 'flow_row',
     'ALERT_SORT_KEYS', 'alert_rules', 'alerts_count_note', 'alert_text',
+    'DEVICE_COLUMNS', 'DEVICES_SHOWN', 'device_rows', 'devices_count_note',
 ]
 
 SEVERITY_ORDER = {'LOW': 0, 'MEDIUM': 1, 'HIGH': 2, 'CRITICAL': 3}
@@ -214,6 +216,108 @@ def flow_row(flow):
     return (flow.flow_key[0], flow.flow_key[1], flow.flow_key[4], flow.packet_count,
             format_bytes(flow.byte_count), f"{flow.duration:.1f}s",
             format_bytes(flow.bytes_per_sec), state)
+
+
+# ─── Devices ─────────────────────────────────────────────────────────────────
+
+# The desktop window's device table lists this many until asked for all.
+DEVICES_SHOWN = 100
+
+# A name from the UniFi console is cut to this length: it came off the network.
+DEVICE_NAME_SHOWN = 64
+
+# Where a device's own name was learned, in words.
+_NAME_SOURCES = {'dhcp': 'DHCP', 'mdns': 'mDNS', 'llmnr': 'LLMNR', 'netbios': 'NetBIOS'}
+
+DEVICE_COLUMNS = ('ip', 'mac', 'name', 'own_name', 'type', 'confidence', 'packets',
+                  'last_seen', 'services')
+
+
+def _ip_order(ip):
+    """Addresses in numeric order: 192.0.2.9 before 192.0.2.10."""
+    try:
+        address = ipaddress.ip_address(str(ip))
+        return (address.version, int(address))
+    except ValueError:
+        return (9, 0)
+
+
+def _percent_value(text):
+    try:
+        return float(str(text).rstrip('%'))
+    except ValueError:
+        return 0.0
+
+
+def _device_values(device, console_name):
+    own = device.get('hostname') or ''
+    if own == '—':
+        own = ''
+    source = _NAME_SOURCES.get(device.get('hostname_source') or '', '')
+    own_shown = f"{own} ({source})" if own and source else own
+    console_name = truncate_middle(str(console_name), DEVICE_NAME_SHOWN) if console_name else ''
+    services = ', '.join(str(p) for p in (device.get('services') or [])[:5])
+    return {
+        'ip': device.get('ip', ''), 'mac': device.get('mac', ''),
+        # The console's name when it has one, else the device's own.
+        'name': console_name or own or '—',
+        'own_name': own_shown or '—',
+        'type': device.get('type', '?'), 'confidence': device.get('confidence', ''),
+        'packets': device.get('packets', 0), 'last_seen': device.get('last_seen', ''),
+        'services': services or '—',
+    }
+
+
+_DEVICE_SORT = {
+    'ip': lambda d, v: _ip_order(v['ip']),
+    'mac': lambda d, v: str(v['mac']).lower(),
+    'name': lambda d, v: str(v['name']).lower(),
+    'own_name': lambda d, v: str(v['own_name']).lower(),
+    'type': lambda d, v: str(v['type']).lower(),
+    'confidence': lambda d, v: _percent_value(v['confidence']),
+    'packets': lambda d, v: v['packets'] or 0,
+    'last_seen': lambda d, v: d.get('last_seen_ts') or 0,
+    'services': lambda d, v: str(v['services']).lower(),
+}
+
+
+def device_rows(devices, names=None, search='', sort=('last_seen', True),
+                limit=DEVICES_SHOWN):
+    """
+    The device table's rows: [(row id, values in DEVICE_COLUMNS order)] and how
+    many devices the search matched. `names(ip, mac)` gives the UniFi console's
+    name for a device, or None. The search reads every column; `limit` None
+    lists all that match.
+    """
+    rows = []
+    needle = (search or '').strip().lower()
+    for device in devices:
+        try:
+            console = names(device.get('ip'), device.get('mac')) if names else None
+        except Exception:
+            console = None
+        values = _device_values(device, console)
+        if needle and needle not in ' '.join(str(v) for v in values.values()).lower():
+            continue
+        rows.append((device, values))
+    column, descending = sort
+    order = _DEVICE_SORT.get(column, _DEVICE_SORT['last_seen'])
+    rows.sort(key=lambda r: order(*r), reverse=descending)
+    matched = len(rows)
+    if limit is not None:
+        rows = rows[:limit]
+    return ([(f"{v['mac']}|{v['ip']}", tuple(v[c] for c in DEVICE_COLUMNS))
+             for _d, v in rows], matched)
+
+
+def devices_count_note(listed, matched, total):
+    """What the device table says about itself: '100 of 240 listed'."""
+    if matched != total:
+        note = f"{matched:,} of {total:,} match"
+        return note if listed == matched else note + f", {listed:,} listed"
+    if listed == total:
+        return f"All {total:,} listed"
+    return f"{listed:,} of {total:,} listed"
 
 
 def filter_alerts(alerts, severity=None, category=None, since=None,

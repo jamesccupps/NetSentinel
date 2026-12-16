@@ -3679,33 +3679,94 @@ class NetSentinelGUI:
             fg=COLORS['text_dim'], bg=COLORS['bg_dark'])
         self._devices_summary.pack(side='left', padx=16)
 
+        tk.Label(top, text="Search:", font=('Segoe UI', 9), fg=COLORS['text_dim'],
+                 bg=COLORS['bg_dark']).pack(side='left')
+        self._devices_search = tk.StringVar()
+        tk.Entry(top, textvariable=self._devices_search, font=('Segoe UI', 9),
+                 bg=COLORS['bg_input'], fg=COLORS['text'], insertbackground=COLORS['text'],
+                 relief='flat', width=24).pack(side='left', padx=(4, 12), ipady=2)
+        self._devices_search_pending = None
+        self._devices_search.trace_add('write', lambda *a: self._devices_search_changed())
+
+        self._devices_show_all = tk.BooleanVar(value=False)
+        tk.Checkbutton(top, text=f"Show all (not only the {presentation.DEVICES_SHOWN} "
+                                 "seen last)",
+                       variable=self._devices_show_all, font=('Segoe UI', 9),
+                       fg=COLORS['text'], bg=COLORS['bg_dark'],
+                       activebackground=COLORS['bg_dark'], activeforeground=COLORS['text'],
+                       selectcolor=COLORS['bg_input'],
+                       command=lambda: self._devices_refresh(once=True)).pack(side='left')
+
+        self._devices_listed = tk.Label(top, text='', font=('Segoe UI', 9),
+                                        fg=COLORS['text_dim'], bg=COLORS['bg_dark'])
+        self._devices_listed.pack(side='left', padx=12)
+
         btn_frame = tk.Frame(top, bg=COLORS['bg_dark'])
         btn_frame.pack(side='right')
-        tk.Button(btn_frame, text="Refresh", command=self._devices_refresh,
+        tk.Button(btn_frame, text="Refresh", command=lambda: self._devices_refresh(once=True),
                  bg=COLORS['bg_input'], fg=COLORS['text'],
                  font=('Segoe UI', 9), relief='flat').pack(side='left', padx=4)
 
-        # Device table using Treeview
-        cols = ('ip', 'mac', 'hostname', 'type', 'confidence', 'packets', 'last_seen', 'services')
-        self._devices_tree = ttk.Treeview(parent, columns=cols, show='headings', height=20)
-        for col, width, label in [
-            ('ip', 120, 'IP Address'), ('mac', 140, 'MAC'), ('hostname', 130, 'Hostname'),
-            ('type', 100, 'Type'), ('confidence', 80, 'Confidence'),
-            ('packets', 80, 'Packets'), ('last_seen', 90, 'Last Seen'),
-            ('services', 180, 'Services'),
-        ]:
-            self._devices_tree.heading(col, text=label)
-            self._devices_tree.column(col, width=px(width), minwidth=px(60))
-        self._devices_tree.pack(fill='both', expand=True, padx=8, pady=4)
-
-        # Baseline whitelist status bar
+        # Baseline whitelist status bar, under the table
         self._baseline_status = tk.Label(
             parent, text="Baseline: learning...",
             font=('Consolas', 8), fg=COLORS['yellow'], bg=COLORS['bg_dark'], anchor='w')
-        self._baseline_status.pack(fill='x', padx=8, pady=(0, 4))
+        self._baseline_status.pack(side='bottom', fill='x', padx=8, pady=(0, 4))
+
+        # Name: the UniFi console's when it has one, else the device's own;
+        # Own name: what the device calls itself, and how that was learned.
+        table = tk.Frame(parent, bg=COLORS['bg_dark'])
+        table.pack(fill='both', expand=True, padx=8, pady=4)
+        self._devices_labels = {
+            'ip': 'IP Address', 'mac': 'MAC', 'name': 'Name', 'own_name': 'Own name',
+            'type': 'Type', 'confidence': 'Confidence', 'packets': 'Packets',
+            'last_seen': 'Last Seen', 'services': 'Services'}
+        widths = {'ip': 120, 'mac': 130, 'name': 150, 'own_name': 150, 'type': 100,
+                  'confidence': 80, 'packets': 75, 'last_seen': 80, 'services': 160}
+        self._devices_tree = ttk.Treeview(table, columns=presentation.DEVICE_COLUMNS,
+                                          show='headings', height=20, selectmode='browse')
+        for col in presentation.DEVICE_COLUMNS:
+            self._devices_tree.heading(col, text=self._devices_labels[col],
+                                       command=lambda c=col: self._devices_sort_by(c))
+            self._devices_tree.column(col, width=px(widths[col]), minwidth=px(60))
+        bar = ttk.Scrollbar(table, orient='vertical', command=self._devices_tree.yview)
+        self._devices_tree.configure(yscrollcommand=bar.set)
+        self._devices_tree.pack(side='left', fill='both', expand=True)
+        bar.pack(side='right', fill='y')
+        self._devices_sort = ('last_seen', True)
+        self._devices_mark_sort()
 
         # Auto-refresh
         self.root.after(3000, self._devices_refresh)
+
+    def _devices_mark_sort(self):
+        column, descending = self._devices_sort
+        for col, label in self._devices_labels.items():
+            arrow = (' ▼' if descending else ' ▲') if col == column else ''
+            self._devices_tree.heading(col, text=label + arrow)
+
+    def _devices_sort_by(self, column):
+        """A column heading was clicked: sort by it, or the other way round."""
+        key, descending = self._devices_sort
+        self._devices_sort = ((column, not descending) if key == column else
+                              (column, column in ('last_seen', 'packets', 'confidence')))
+        self._devices_mark_sort()
+        self._devices_refresh(once=True)
+
+    def _devices_search_changed(self):
+        """A moment after typing stops, list again."""
+        if self._devices_search_pending is not None:
+            self.root.after_cancel(self._devices_search_pending)
+        self._devices_search_pending = self.root.after(
+            300, lambda: (setattr(self, '_devices_search_pending', None),
+                          self._devices_refresh(once=True)))
+
+    def _device_console_name(self):
+        """The UniFi console's name for a device, when it is configured."""
+        unifi = getattr(self.app, 'unifi', None)
+        if unifi is None or not getattr(unifi, 'count', 0):
+            return None
+        return lambda ip, mac: unifi.name_for(ip=ip, mac=mac)
 
     def _devices_refresh(self, once=False):
         """Refresh the device inventory display, while its tab is on screen."""
@@ -3713,7 +3774,7 @@ class NetSentinelGUI:
             self.root.after(5000, self._devices_refresh)
             return
         try:
-            data = self.app.device_learner.get_summary()
+            data = self.app.device_learner.get_summary(limit=None)
             bl = self.app.baseline_whitelist.get_stats()
 
             self._devices_summary.config(
@@ -3732,16 +3793,17 @@ class NetSentinelGUI:
                          f"{bl['learned_ips']} IPs, {bl['learned_beacons']} beacon patterns",
                     fg=COLORS['green'])
 
-            # Update device table
-            self._devices_tree.delete(*self._devices_tree.get_children())
-            for dev in data.get('devices', []):
-                svcs = ', '.join(str(p) for p in dev.get('services', [])[:5])
-                self._devices_tree.insert('', 'end', values=(
-                    dev['ip'], dev.get('mac', ''), dev.get('hostname', '—'),
-                    dev.get('type', '?'), dev.get('confidence', ''),
-                    dev.get('packets', 0), dev.get('last_seen', ''),
-                    svcs or '—',
-                ))
+            # In place, so the selection and the scroll position hold: it was
+            # rebuilt every five seconds, and only the 100 seen last were in it
+            # while the header counted them all.
+            devices = data.get('devices', [])
+            rows, matched = presentation.device_rows(
+                devices, names=self._device_console_name(),
+                search=self._devices_search.get(), sort=self._devices_sort,
+                limit=None if self._devices_show_all.get() else presentation.DEVICES_SHOWN)
+            sync_tree(self._devices_tree, rows)
+            self._devices_listed.config(
+                text=presentation.devices_count_note(len(rows), matched, len(devices)))
         except Exception as e:
             logger.debug("Devices refresh error: %s", e)
 
