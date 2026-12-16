@@ -1109,7 +1109,19 @@ const KINDS = {
 
 // ─── Scan ignore list ────────────────────────────────────────────────────
 
-function ignoreButton(finding) {
+// Where an ignore applies, as the desktop window says it (gui.py, ignore_words):
+// a script or macro finding in its file only, a card or SSN (file_scan.py's
+// LOCATION_ONLY) or a finding with no ignore_key on its line, any other secret
+// or indicator wherever its value appears.
+const LOCATION_ONLY = ['card_number', 'ssn'];
+function ignoredWhere(finding, scope) {
+  if (scope === 'file') return 'ignored in this file';
+  if (finding.ignore_key == null && finding.file) return 'ignored on this line';
+  if (LOCATION_ONLY.includes(finding.kind)) return 'ignored on this line';
+  return 'ignored wherever it appears';
+}
+
+function ignoreButton(finding, scope) {
   if (!overview || !overview.controls) return null;
   return h('button', {
     type: 'button', class: 'ack secondary',
@@ -1120,7 +1132,7 @@ function ignoreButton(finding) {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ finding }),
         });
-        e.target.replaceWith(h('span', { class: 'acked-tag' }, 'ignored from now on'));
+        e.target.replaceWith(h('span', { class: 'acked-tag' }, ignoredWhere(finding, scope)));
         refreshIgnored();
       } catch (err) {
         toast(err.message);
@@ -1134,7 +1146,8 @@ async function refreshIgnored() {
   const panel = $('scan-ignored');
   panel.hidden = !ignored.length;
   panel.replaceChildren(h('h2', null, 'Ignored in scans'),
-    h('p', { class: 'hint' }, 'Later scans leave these out. Card numbers and SSNs are ignored only at that file and line.'),
+    h('p', { class: 'hint' }, 'Later scans leave these out: a script or macro finding in its file only, '
+      + 'a card number or SSN only on its line, any other secret or indicator wherever it appears.'),
     h('div', { class: 'table-wrap' }, table(['What', 'Where', 'Added', ''], ignored.map((e) => h('tr', null,
       h('td', null, `${e.label || e.kind}: `, h('span', { class: 'mono' }, e.shown || '')),
       h('td', { class: 'mono wrap' }, e.file ? `${e.file}${e.line ? ':' + e.line : ''}` : 'anywhere'),
@@ -1184,7 +1197,7 @@ function renderReport() {
       r.findings.slice(0, 500).map((f) => h('tr', null,
         h('td', null, h('span', { class: `badge ${f.severity || 'MEDIUM'}` }, f.severity || 'MEDIUM'), ` ${f.label}`),
         h('td', null, f.value), h('td', { class: 'wrap mono' }, `${f.file}:${f.line}`),
-        h('td', null, ignoreButton(f))))))));
+        h('td', null, ignoreButton(f, 'file'))))))));
   }
 
   if ((r.suspicious || []).length) {

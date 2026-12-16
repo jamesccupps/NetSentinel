@@ -58,5 +58,30 @@ class TestWhatIgnoringSays(unittest.TestCase):
         self.assertIn('line', said)
 
 
+class TestWhatTheDashboardSays(unittest.TestCase):
+    """The browser's Scan Files page said "ignored from now on" of every
+    ignore, and "Later scans leave these out" over the list, as if each were
+    ignored everywhere."""
+
+    def page(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, 'src', 'webui', 'app.js'), encoding='utf-8') as f:
+            return f.read()
+
+    def test_it_says_where_each_is_ignored(self):
+        page = self.page()
+        self.assertNotIn("'ignored from now on'", page)
+        self.assertNotIn("'Later scans leave these out.", page)
+        for words in ('ignored in this file', 'ignored on this line',
+                      'ignored wherever it appears'):
+            self.assertIn(words, page)
+        # A script or macro finding is ignored in its file only.
+        self.assertIn("ignoreButton(f, 'file')", page)
+        # A card or SSN by its line, as src/file_scan.py's LOCATION_ONLY.
+        from src.file_scan import LOCATION_ONLY
+        for kind in LOCATION_ONLY:
+            self.assertIn(f"'{kind}'", page)
+
+
 if __name__ == '__main__':
     unittest.main()
