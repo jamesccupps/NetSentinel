@@ -281,9 +281,8 @@ class TestEngineIntegration(unittest.TestCase):
 
     def test_learned_beacons_are_suppressed(self):
         from src.baseline_whitelist import BaselineWhitelist
-        import time
         bl = BaselineWhitelist(Config().load())
-        bl.learning_start = time.time() - 10 * 3600
+        bl.learned_for = 10 * 3600          # monitored long enough
         bl.check_learning_complete()
         bl.observe_beacon('192.168.1.50', '93.184.1.30', 60.0)
         self.det.baseline_whitelist = bl

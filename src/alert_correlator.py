@@ -386,4 +386,5 @@ class AlertCorrelator:
                 self._all_incidents.append(inc)
             logger.info("Loaded %d historical incidents", len(data))
         except Exception as e:
-            logger.error("Failed to load incidents: %s", e)
+            from src.config import set_aside
+            set_aside(self._db_path, e, 'incident history')

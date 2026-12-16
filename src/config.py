@@ -7,7 +7,9 @@ import json
 import copy
 import math
 import stat
+import time
 import logging
+import threading
 
 logger = logging.getLogger("NetSentinel.Config")
 
@@ -37,18 +39,86 @@ def atomic_write_json(path, data, secure=True, **dump_kwargs):
     rewrite, so an interruption mid-write truncated the file and the loader then
     silently started from empty.
     """
+    if os.path.normcase(os.path.abspath(path)) in _KEEP_AS_IS:
+        raise OSError(f"{path} could not be read and could not be set aside; "
+                      f"it is left as it is until that is sorted out")
     os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
-    tmp = f"{path}.tmp"
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(data, f, **dump_kwargs)
-        f.flush()
-        os.fsync(f.fileno())
-    if secure:
+    # A name of its own for each write: two saves of one file at once (the
+    # autosave and a click) shared "path.tmp", and on Windows one of them
+    # failed with PermissionError.
+    tmp = f"{path}.{os.getpid()}-{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(data, f, **dump_kwargs)
+            f.flush()
+            os.fsync(f.fileno())
+        if secure:
+            try:
+                os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)  # 0600
+            except OSError:
+                pass
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                # Windows refuses while another thread's replace of the same
+                # file is in flight; that lasts a moment.
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
+    finally:
         try:
-            os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)  # 0600
+            os.remove(tmp)
         except OSError:
             pass
-    os.replace(tmp, path)
+
+
+# State files found unreadable since this process started: what the window and
+# the dashboard say, since the log alone is where nobody looks.
+_broken_state = []
+_KEEP_AS_IS = set()
+_broken_lock = threading.Lock()
+
+
+def set_aside(path, why, what='saved state'):
+    """
+    Move a state file that cannot be read out of the way, as
+    <name>.broken-<date>, and remember that it happened (broken_state()).
+
+    The loaders used to carry on from empty or from the defaults, and the next
+    save wrote that over the file: one stray comma in a hand-edited
+    config.json lost every setting, in alerts.json every alert, in the
+    verdicts file every verdict, with one line in the log (review,
+    2026-12-16). Set aside, the file is still there to be mended and put back.
+    If it cannot be moved either, saving over it is refused
+    (atomic_write_json). Returns where it went, or None.
+    """
+    aside = f"{path}.broken-{time.strftime('%Y%m%d-%H%M%S')}"
+    try:
+        os.replace(path, aside)
+    except OSError as e:
+        logger.error("%s cannot be read (%s) and could not be set aside (%s). It is left "
+                     "as it is, and nothing will be saved over it.", path, why, e)
+        aside = None
+        with _broken_lock:
+            _KEEP_AS_IS.add(os.path.normcase(os.path.abspath(path)))
+    else:
+        logger.error("%s cannot be read (%s). It was set aside as %s; NetSentinel carries "
+                     "on without what it held. Mend it and put it back, then restart.",
+                     path, why, os.path.basename(aside))
+    with _broken_lock:
+        _broken_state.append({'file': os.path.basename(path), 'what': what,
+                              'why': str(why)[:200],
+                              'set_aside_as': os.path.basename(aside) if aside else None,
+                              'when': time.time()})
+    return aside
+
+
+def broken_state():
+    """What set_aside has recorded in this run, oldest first."""
+    with _broken_lock:
+        return [dict(entry) for entry in _broken_state]
 
 
 _warned_settings = set()
@@ -505,7 +575,9 @@ class Config:
                 if self._migrate():
                     self.save()
             except Exception as e:
-                logger.error("Failed to load config: %s. Using defaults.", e)
+                # Set aside before anything saves: the defaults used to be
+                # written over the owner's settings at the next save.
+                set_aside(CONFIG_FILE, e, 'settings (now the defaults)')
                 self._data = copy.deepcopy(DEFAULT_CONFIG)
         else:
             self._data = copy.deepcopy(DEFAULT_CONFIG)

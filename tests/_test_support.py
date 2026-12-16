@@ -33,6 +33,12 @@ TEST_HOME = os.environ.get('NETSENTINEL_TEST_HOME')
 if not TEST_HOME:
     TEST_HOME = tempfile.mkdtemp(prefix='ns_tests_')
     os.environ['NETSENTINEL_TEST_HOME'] = TEST_HOME
+    # Removed by the process that made it: every run used to leave its folder
+    # in Temp (47 of them on the owner's PC). A child process inherits the
+    # variable, so it neither makes nor removes one.
+    import atexit
+    import shutil
+    atexit.register(shutil.rmtree, TEST_HOME, ignore_errors=True)
 os.environ['HOME'] = TEST_HOME
 os.environ['USERPROFILE'] = TEST_HOME
 os.environ.setdefault('NETSENTINEL_TEST', '1')

@@ -73,7 +73,7 @@ class TestBaselineLearningWindow(unittest.TestCase):
         self.bl = BaselineWhitelist(self.cfg)
 
     def test_learning_flag_clears_after_the_window(self):
-        self.bl.learning_start = time.time() - (self.bl.learning_hours * 3600) - 60
+        self.bl.learned_for = self.bl.learning_hours * 3600 + 60
         self.bl.check_learning_complete()
         self.assertFalse(self.bl.is_learning)
 
@@ -89,7 +89,7 @@ class TestBaselineLearningWindow(unittest.TestCase):
                         "observe_connection must be inside the is_learning gate")
 
     def test_post_baseline_domain_is_not_whitelisted(self):
-        self.bl.learning_start = time.time() - 10 * 3600
+        self.bl.learned_for = 10 * 3600
         self.bl.check_learning_complete()
         # Base32 of random bytes, as a real tunnel sends: DNS-TUNNEL now also asks
         # for encoded-looking entropy, which a six-letter repeating string lacks.

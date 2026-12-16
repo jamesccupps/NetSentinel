@@ -119,6 +119,13 @@ def _is_group_address(ip):
     return addr.is_multicast or addr.is_unspecified or str(addr) == '255.255.255.255'
 
 
+def _added(entry):
+    try:
+        return float(entry.get('added') or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 class ConfirmedFalsePositives:
     """
     Alerts a person marked as false positives, by rule and subject.
@@ -177,7 +184,9 @@ class ConfirmedFalsePositives:
         local = self._local()
         with self._lock:
             self._reload()
-            out = sorted(self._entries.values(), key=lambda e: e['added'])
+            # .get: an entry written by hand has no 'added', and that stopped
+            # NetSentinel from starting.
+            out = sorted(self._entries.values(), key=_added)
         return [dict(e, names_this_pc=e.get('kind') in ('src_ip', 'dst_ip')
                      and _bare(e.get('value', '')) in local) for e in out]
 
@@ -208,11 +217,21 @@ class ConfirmedFalsePositives:
         try:
             with open(self.path, encoding='utf-8') as f:
                 data = json.load(f)
+            if not isinstance(data, list):
+                raise ValueError('the file does not hold a list of verdicts')
             self._entries = {self.key(e['rule_id'], e['kind'], e['value']): e
                              for e in data if isinstance(e, dict) and 'rule_id' in e}
             self._mtime = mtime
-        except (OSError, ValueError, KeyError) as e:
+        except OSError as e:
             logger.error("Could not read confirmed false positives: %s", e)
+        except (ValueError, KeyError, TypeError) as e:
+            # Edited by hand into something unreadable. It was read again, and
+            # an error logged, for every alert checked, and the next verdict
+            # wrote the few entries in memory over it. The verdicts read
+            # before stay in force; the file is set aside to be mended.
+            from src.config import set_aside
+            set_aside(self.path, e, 'verdicts (confirmed false positives)')
+            self._mtime = None
 
     def _save(self):
         from src.config import atomic_write_json
@@ -225,10 +244,26 @@ class ConfirmedFalsePositives:
             pass
 
 
+# Packets further apart than this are not one stretch of monitoring: the time
+# between them is not time spent learning.
+LEARNING_GAP_SEC = 60
+# A file from before learning was counted in monitored time, holding fewer
+# learned domains than this, is one the old pruning emptied: learn again.
+RELEARN_BELOW_DOMAINS = 20
+
+
 class BaselineWhitelist:
     """
     Learns and maintains a whitelist of normal network behavior.
     No hardcoded values — everything is learned from observed traffic.
+
+    Learning lasts ml.baseline_learning_hours of monitoring. It used to be
+    that long on the clock from the first launch, monitoring or not, and
+    last_seen was written only while learning: thirty days after install the
+    pruning at each start removed every entry, and nothing was ever learned
+    again, so the DNS rules and DATA-EXFIL lost the baseline for good
+    (review, 2026-12-16). Now what was learned is kept fresh by touch() for
+    as long as it keeps being seen, and pruned only when it is not.
     """
 
     def __init__(self, config):
@@ -241,6 +276,9 @@ class BaselineWhitelist:
         # Learning state
         self.learning_start = time.time()
         self.is_learning = True
+        self.learned_for = 0.0          # seconds of monitoring learned from
+        self._last_observed = 0.0
+        self._counted_learning = True   # False for a file from before learned_for
 
         # Learned data
         self._domains = {}          # {domain: {first_seen, last_seen, count, source_ips}}
@@ -263,11 +301,14 @@ class BaselineWhitelist:
         self.confirmed = ConfirmedFalsePositives(
             os.path.join(DB_DIR, "confirmed_false_positives.json"))
 
-        # If we have existing data, check if learning is complete
-        if self._domains:
-            elapsed = time.time() - self.learning_start
-            if elapsed > self.learning_duration:
-                self.is_learning = False
+        if not self._counted_learning:
+            if len(self._domains) >= RELEARN_BELOW_DOMAINS:
+                self.learned_for = float(self.learning_duration)
+            else:
+                logger.info("The learned baseline holds %d domains, which an old pruning "
+                            "fault left; learning normal traffic again for %s hours of "
+                            "monitoring.", len(self._domains), self.learning_hours)
+        self.is_learning = self.learned_for < self.learning_duration
 
         logger.info(
             "Baseline whitelist: %d domains, %d IPs learned. Learning: %s",
@@ -329,11 +370,16 @@ class BaselineWhitelist:
         with self._lock:
             self._periodic_ips[(src_ip, dst_ip)] = avg_interval
 
-    def check_learning_complete(self):
-        """Check if baseline learning period has elapsed."""
+    def check_learning_complete(self, now=None):
+        """Count the monitoring since the last packet, and end learning once
+        there has been enough of it. Called per packet while learning."""
         if self.is_learning:
-            elapsed = time.time() - self.learning_start
-            if elapsed > self.learning_duration:
+            now = now or time.time()
+            gap = now - self._last_observed
+            if 0 < gap <= LEARNING_GAP_SEC:
+                self.learned_for += gap
+            self._last_observed = now
+            if self.learned_for >= self.learning_duration:
                 self.is_learning = False
                 self.save()
                 logger.info(
@@ -341,6 +387,22 @@ class BaselineWhitelist:
                     len(self._domains), len(self._ips), len(self._port_patterns)
                 )
         return not self.is_learning
+
+    def touch(self, domain, ip, now=None):
+        """
+        Note that something already learned was seen again, so pruning keeps
+        it. Adds nothing: after learning, a name or address an attacker uses
+        must not make itself normal.
+        """
+        now = now or time.time()
+        if ip:
+            entry = self._ips.get(ip)
+            if entry is not None:
+                entry['last_seen'] = now
+        if domain:
+            entry = self._domains.get(self._base_domain(domain))
+            if entry is not None:
+                entry['last_seen'] = now
 
     def is_learned_domain(self, domain):
         """Check if this domain was seen during baseline (normal traffic)."""
@@ -414,9 +476,9 @@ class BaselineWhitelist:
                 'learned_ips': len(self._ips),
                 'learned_port_patterns': len(self._port_patterns),
                 'learned_beacons': len(self._periodic_ips),
-                'learning_elapsed_min': int((time.time() - self.learning_start) / 60),
+                'learning_elapsed_min': int(self.learned_for / 60),
                 'learning_remaining_min': max(0, int(
-                    (self.learning_duration - (time.time() - self.learning_start)) / 60
+                    (self.learning_duration - self.learned_for) / 60
                 )) if self.is_learning else 0,
             }
 
@@ -445,6 +507,7 @@ class BaselineWhitelist:
         with self._lock:
             data = {
                 'learning_start': self.learning_start,
+                'learned_for': self.learned_for,
                 'is_learning': self.is_learning,
                 'domains': {
                     k: {
@@ -488,6 +551,11 @@ class BaselineWhitelist:
                 data = json.load(f)
 
             self.learning_start = data.get('learning_start', time.time())
+            self._counted_learning = 'learned_for' in data
+            try:
+                self.learned_for = max(0.0, float(data.get('learned_for', 0)))
+            except (TypeError, ValueError):
+                self.learned_for = 0.0
 
             # Restore domains
             for k, v in data.get('domains', {}).items():
@@ -519,12 +587,22 @@ class BaselineWhitelist:
             logger.info("Loaded baseline whitelist: %d domains, %d IPs",
                        len(self._domains), len(self._ips))
         except Exception as e:
-            logger.error("Failed to load baseline whitelist: %s", e)
+            from src.config import set_aside
+            set_aside(self._db_path, e, 'the learned baseline')
+            self._domains, self._ips = {}, {}
 
     def prune_stale(self, max_age_days=30):
-        """Remove entries not seen in max_age_days."""
-        cutoff = time.time() - (max_age_days * 86400)
+        """
+        Remove entries last seen max_age_days before the newest one. Measured
+        from the newest, not from now: after a month switched off, everything
+        is a month old and nothing has gone out of use.
+        """
         with self._lock:
+            seen = [v['last_seen'] for v in self._domains.values()] + \
+                   [v['last_seen'] for v in self._ips.values()]
+            if not seen:
+                return
+            cutoff = min(time.time(), max(seen)) - (max_age_days * 86400)
             stale_d = [k for k, v in self._domains.items() if v['last_seen'] < cutoff]
             for k in stale_d:
                 del self._domains[k]

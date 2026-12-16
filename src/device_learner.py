@@ -533,7 +533,8 @@ class DeviceLearner:
                     self._mac_to_ip[dev_data['mac'].lower()] = dev.ip
             logger.info("Loaded %d learned device profiles from disk", len(self.devices))
         except Exception as e:
-            logger.error("Failed to load device learner data: %s", e)
+            from src.config import set_aside
+            set_aside(self._db_path, e, 'learned devices')
 
     def prune_stale(self, max_age_days=30):
         """Remove devices not seen in max_age_days."""

@@ -3932,7 +3932,21 @@ class NetSentinelGUI:
         """Start the GUI main loop."""
         logger.info("GUI started.")
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        # Windows shutting down, restarting or signing out: Tk passes its
+        # WM_QUERYENDSESSION on under this name, to every top-level window,
+        # shown or in the tray. The process is ended a few seconds later
+        # whatever it is doing, so this only saves.
+        self.root.protocol("WM_SAVE_YOURSELF", self._session_ending)
         self.root.mainloop()
+
+    def _session_ending(self):
+        """Save everything kept across a restart: Windows is about to end this
+        process, and that is not a stop (see NetSentinelApp.save_state)."""
+        logger.info("Windows is ending the session: saving.")
+        try:
+            self.app.save_state()
+        except Exception as e:
+            logger.error("Could not save at the end of the session: %s", e)
 
     def _on_close(self):
         """The window's close button: hide to the tray if there is one, else quit."""

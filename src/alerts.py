@@ -14,6 +14,10 @@ from collections import deque
 
 logger = logging.getLogger("NetSentinel.Alerts")
 
+# How long a change to stored alerts (an acknowledgement, a verdict) waits to
+# be written, so that a hundred of them are one write.
+SAVE_SOON_SEC = 5
+
 
 class AlertManager:
     """Manages alert storage, filtering, and notifications."""
@@ -58,6 +62,8 @@ class AlertManager:
 
         self._last_save = time.time()
         self._autosave_interval = 60  # Flush alert history at most once a minute
+        self._save_timer = None
+        self._save_soon_lock = threading.Lock()
 
     def add_alert(self, alert):
         """Add a new alert to the store. Returns whether it was kept."""
@@ -140,6 +146,7 @@ class AlertManager:
             for alert in self._alerts:
                 if alert.id == alert_id:
                     alert.acknowledged = True
+                    self.save_soon()
                     return True
         return False
 
@@ -175,6 +182,21 @@ class AlertManager:
         with self._lock:
             for alert in self._alerts:
                 alert.acknowledged = True
+        self.save_soon()
+
+    def save_soon(self):
+        """
+        Write the alerts in a few seconds, once, however many changes come in
+        that time. An acknowledgement or a verdict used to reach the disk only
+        with the next autosave, which runs while monitoring: made with
+        monitoring stopped, it waited for Quit.
+        """
+        with self._save_soon_lock:
+            if self._save_timer is not None and self._save_timer.is_alive():
+                return
+            self._save_timer = threading.Timer(SAVE_SOON_SEC, self.save_alerts)
+            self._save_timer.daemon = True
+            self._save_timer.start()
 
     def clear_alerts(self):
         """Clear all stored alerts."""
@@ -222,7 +244,12 @@ class AlertManager:
                     data = json.load(f)
                 from src.file_scan import remask
                 from src.ids_engine import Alert
-                for item in data:
+                if not isinstance(data, list):
+                    raise ValueError('the file does not hold a list of alerts')
+                # Newest first in the file: with a lower alerts.max_stored than
+                # last time, all of it went through the deque and the oldest
+                # were the ones kept.
+                for item in data[:self.max_stored]:
                     evidence = item.get('evidence') or {}
                     if item.get('rule_id') == 'FORENSICS-CREDENTIAL' and 'value' in evidence:
                         # Masked before 1.17.0: the first characters and the length.
@@ -250,9 +277,12 @@ class AlertManager:
                         self.stats['by_severity'].get(alert.severity, 0) + 1
                     self.stats['by_category'][alert.category] = \
                         self.stats['by_category'].get(alert.category, 0) + 1
-                logger.info("Loaded %d historical alerts", len(data))
+                logger.info("Loaded %d historical alerts", len(self._alerts))
             except Exception as e:
-                logger.error("Failed to load alerts: %s", e)
+                # Not left for the next autosave to write an empty list over.
+                from src.config import set_aside
+                set_aside(self.db_path, e, 'alert history')
+                self._alerts.clear()
 
     def export_alerts(self, filepath, format='json', severity=None,
                      category=None, since=None, until=None):

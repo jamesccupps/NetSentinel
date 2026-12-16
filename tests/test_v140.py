@@ -471,6 +471,7 @@ class TestBaselineWhitelist(unittest.TestCase):
 
     def test_learning_completes(self):
         self.bl.learning_duration = 0.01  # Instant for testing
+        self.bl.check_learning_complete()       # the first packet starts the count
         time.sleep(0.02)
         self.bl.check_learning_complete()
         self.assertFalse(self.bl.is_learning)
@@ -519,8 +520,13 @@ class TestBaselineWhitelist(unittest.TestCase):
             'first_seen': 0, 'last_seen': 1,  # epoch = very old
             'count': 100, 'source_ips': set(), 'full_domains': set()
         }
+        self.bl._domains["new.com"] = {
+            'first_seen': 0, 'last_seen': time.time(),
+            'count': 100, 'source_ips': set(), 'full_domains': set()
+        }
         self.bl.prune_stale(max_age_days=1)
         self.assertNotIn("old.com", self.bl._domains)
+        self.assertIn("new.com", self.bl._domains)
 
 
 # ═══════════════════════════════════════════════════════════════════

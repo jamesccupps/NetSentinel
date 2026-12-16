@@ -15,6 +15,9 @@ logger = logging.getLogger("NetSentinel.App")
 
 # How long a restart waits for the last run's capture threads to exit.
 CAPTURE_EXIT_WAIT = 6
+# What was learned (devices, incidents, the baselines) is written this often
+# while monitoring, not only at a clean stop.
+LEARNED_SAVE_EVERY_SEC = 300
 
 # How often to look for a change of network (NetSentinelApp._check_network_change).
 NETWORK_CHECK_SEC = 60
@@ -266,6 +269,7 @@ class NetSentinelApp:
         self.ml_engine.baseline_whitelist = self.baseline_whitelist
 
         self.review = None
+        self.review_problem = ''
 
         self.forensics_enabled = self.config.get('forensics', 'enabled', default=True)
 
@@ -320,7 +324,14 @@ class NetSentinelApp:
         if not review_dir and self.config.get('review', 'enabled', default=False):
             review_dir = self.config.get('review', 'directory', default='') or True
         if review_dir:
-            self.enable_review(None if review_dir is True else review_dir)
+            try:
+                self.enable_review(None if review_dir is True else review_dir)
+            except OSError as e:
+                # A review folder on a drive that is not there (USB, a share)
+                # stopped the whole program from starting, for an optional part.
+                self.review = None
+                self.review_problem = f"Review mode is off: its folder cannot be used ({e})."
+                logger.error(self.review_problem)
 
         logger.info("NetSentinel App initialized.")
 
@@ -719,7 +730,12 @@ class NetSentinelApp:
                 if pkt_info.dst_ip and pkt_info.dst_port:
                     self.baseline_whitelist.observe_connection(
                         pkt_info.src_ip, pkt_info.dst_ip, pkt_info.dst_port)
-                self.baseline_whitelist.check_learning_complete()
+                self.baseline_whitelist.check_learning_complete(pkt_info.timestamp)
+            else:
+                # What was learned stays fresh while it keeps being seen; nothing
+                # new is added (see BaselineWhitelist).
+                self.baseline_whitelist.touch(pkt_info.domain, pkt_info.dst_ip,
+                                              pkt_info.timestamp)
         except Exception as e:
             logger.debug("Baseline whitelist error: %s", e)
 
@@ -957,6 +973,8 @@ class NetSentinelApp:
             activity = getattr(self, 'activity', None)
             if activity is not None:
                 activity.maybe_write()  # every 5 minutes
+            if time.time() - getattr(self, '_learned_saved', 0) >= LEARNED_SAVE_EVERY_SEC:
+                self.save_learned()
             try:
                 # Only packets from the interval just elapsed. _packet_window is a
                 # rolling buffer that is never cleared, so passing all of it while
@@ -1179,6 +1197,7 @@ class NetSentinelApp:
 
             self.last_start_error = ''
             self._running = True
+            self._learned_saved = time.time()      # the first periodic save is a while off
             stop = self._stop_event = threading.Event()
             self.feature_store.start()
             if self.review is not None:
@@ -1205,22 +1224,44 @@ class NetSentinelApp:
         self.capture_engine.stop()
         if self.review is not None:
             self.review.stop()
-        self.alert_manager.save_alerts()
-        self.ml_engine.baseline.save()
         self.feature_store.shutdown()
-        # Save learned data from new modules
+        self.save_state()
         try:
-            self.device_learner.save()
+            self.pcap_writer.cleanup()
         except Exception as e:
-            logger.debug("Device learner save error: %s", e)
+            logger.debug("PCAP writer cleanup error: %s", e)
+        logger.info("Monitoring stopped. Data saved.")
+
+    def save_learned(self):
+        """
+        Write what monitoring has learned: devices, incidents and the baselines.
+
+        Only a clean stop used to. Windows restarting for updates, a power cut
+        or a killed process is not one, so a week of incidents and everything
+        learned about the devices went with it (review, 2026-12-16). The
+        analysis loop calls this every LEARNED_SAVE_EVERY_SEC.
+        """
+        for name, save in (('ML baseline', lambda: self.ml_engine.baseline.save()),
+                           ('device learner', lambda: self.device_learner.save()),
+                           ('baseline whitelist', lambda: self.baseline_whitelist.save()),
+                           ('alert correlator', lambda: self.alert_correlator.save())):
+            try:
+                save()
+            except Exception as e:
+                logger.warning("Could not save the %s: %s", name, e)
+        self._learned_saved = time.time()
+
+    def save_state(self):
+        """
+        Write everything that is kept across a restart, without stopping
+        anything: a stop does this, and so does Windows ending the session
+        (the window is told and has a few seconds).
+        """
         try:
-            self.baseline_whitelist.save()
+            self.alert_manager.save_alerts()
         except Exception as e:
-            logger.debug("Baseline whitelist save error: %s", e)
-        try:
-            self.alert_correlator.save()
-        except Exception as e:
-            logger.debug("Alert correlator save error: %s", e)
+            logger.warning("Could not save the alerts: %s", e)
+        self.save_learned()
         try:
             self.ids_engine.uploads.flush(time.time())
             self.ids_engine.uploads.save(force=True)
@@ -1230,17 +1271,15 @@ class NetSentinelApp:
             self.exposures.save(force=True)
         except Exception as e:
             logger.debug("Exposures save error: %s", e)
-        if getattr(self, 'activity', None) is not None:
-            self.activity.write()
         try:
-            self.pcap_writer.cleanup()
+            if getattr(self, 'activity', None) is not None:
+                self.activity.write()
         except Exception as e:
-            logger.debug("PCAP writer cleanup error: %s", e)
+            logger.debug("Activity write error: %s", e)
         try:
             self.forensics_db.flush()
         except Exception as e:
             logger.debug("Forensics DB flush error: %s", e)
-        logger.info("Monitoring stopped. Data saved.")
 
     def _history_counters(self):
         """The counters metrics_history turns into rates; None while stopped."""
@@ -1253,6 +1292,32 @@ class NetSentinelApp:
                 'bytes': stats.get('bytes_captured', 0),
                 'dropped': stats.get('packets_dropped', 0),
                 'alerts': alerts.stats.get('total', 0) if alerts is not None else 0}
+
+    def problems(self):
+        """
+        What is wrong with this run that the owner should know and would
+        otherwise find only in the log: state files that could not be read,
+        review mode that could not start, a capture seeing nothing. One
+        sentence each, for the window and the dashboard.
+        """
+        from src.config import broken_state
+        out = []
+        for entry in broken_state():
+            kept = (f"It was kept as {entry['set_aside_as']} in NetSentinel's data folder: "
+                    f"mend it, put it back under its own name and restart."
+                    if entry['set_aside_as'] else
+                    "It could not be set aside, so nothing is being saved over it.")
+            out.append(f"{entry['file']} could not be read, so NetSentinel is running "
+                       f"without its {entry['what']}. {kept}")
+        if self.review_problem:
+            out.append(self.review_problem)
+        try:
+            capture = self.capture_engine.capture_problem()
+        except Exception:
+            capture = ''
+        if capture:
+            out.append(capture)
+        return out
 
     def network_rows(self):
         """This network, as (label, value) rows for both dashboards."""

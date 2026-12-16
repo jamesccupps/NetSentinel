@@ -261,7 +261,10 @@ class ExposureRegistry:
         except FileNotFoundError:
             return
         except Exception as e:
-            logger.warning("Exposures %s unreadable, starting fresh: %s", path, e)
+            # Set aside, or the next save writes an empty list over what the
+            # owner accepted and fixed.
+            from src.config import set_aside
+            set_aside(path, e, 'exposures and their accepted/fixed states')
             return
         loaded = {}
         for e in (data.get('entries') if isinstance(data, dict) else None) or []:
