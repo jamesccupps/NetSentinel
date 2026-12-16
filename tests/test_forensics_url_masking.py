@@ -179,6 +179,24 @@ class TestWhatWasKeptBefore(unittest.TestCase):
         self.assertEqual(evidence['full_request'],
                          'GET /item?id=1+un********&session=DUMM******** HTTP')
 
+    def test_a_request_masked_before_the_gaps_were_closed(self):
+        """The 'request' of a FORENSICS-SENSITIVE-DATA alert (an attack pattern, a
+        malicious user agent) and a capture's FORENSICS-USER-AGENT 'url' were
+        masked by mask_url alone: a target with "://" inside it came through
+        whole, and so did a credential that was a short number."""
+        from src.forensics import mask_kept_urls
+        for evidence in ({'data_type': 'HTTP Attack Pattern', 'host': 'nas.example',
+                          'method': 'GET', 'request': '/go?next=http://203.0.113.9/&password='
+                                                      + SECRET},
+                         {'data_type': 'Suspicious User Agent', 'host': 'nas.example',
+                          'request': 'http://nas.example/login?user=bob&password=482913'},
+                         {'matched_signature': 'sqlmap', 'destination': 'nas.example:80',
+                          'url': 'http://nas.example/login?user=bob&password=482913'}):
+            self.assertTrue(mask_kept_urls(evidence), evidence)
+            self.assertNotIn(SECRET, json.dumps(evidence))
+            self.assertNotIn('482913', json.dumps(evidence))
+            self.assertFalse(mask_kept_urls(evidence), evidence)
+
     def test_what_is_masked_is_left_alone(self):
         from src.forensics import mask_kept_urls
         for old in (self.OLD_FORM, self.OLD_DIGEST, self.OLD_ATTACK,

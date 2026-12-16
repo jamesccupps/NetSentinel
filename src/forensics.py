@@ -983,17 +983,20 @@ def mask_kept_urls(kept):
     """
     Masks, in place, the request URLs in something kept before they were
     masked when found: a vault entry, or the evidence of a saved
-    FORENSICS-CREDENTIAL or FORENSICS-HTTP-ATTACK alert. They are 'url' and
-    'uri', in it and in its 'extra'; 'full_request'; the uri a Digest login's
-    value quotes; and the URL an attack pattern's value ends with. True if
-    anything changed, so what was loaded can be saved again.
+    FORENSICS-CREDENTIAL, FORENSICS-HTTP-ATTACK, FORENSICS-USER-AGENT or
+    FORENSICS-SENSITIVE-DATA alert. They are 'url', 'uri' and 'request', in it
+    and in its 'extra'; 'full_request'; the uri a Digest login's value quotes;
+    and the URL an attack pattern's value ends with. ('request' and a user
+    agent's 'url' were masked by mask_url alone, which let a target with
+    "://" inside it, and a credential that was a short number, through.)
+    True if anything changed, so what was loaded can be saved again.
     """
     changed = False
     extra = kept.get('extra')
     for holder in (kept, extra if isinstance(extra, dict) else {}):
         host = holder.get('host')
         host = host if isinstance(host, str) else ''
-        for key in ('url', 'uri'):
+        for key in ('url', 'uri', 'request'):
             value = holder.get(key)
             if isinstance(value, str) and value not in ('', '?'):
                 changed |= _mask_again(holder, key, masked_target(value, host))
