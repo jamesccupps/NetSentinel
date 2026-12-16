@@ -254,14 +254,22 @@ class TestRulesOnOwnTraffic(unittest.TestCase):
                                    src_port=50000 + i, dst_port=443, protocol='TCP', flags='R'))
         self.assertNotIn('BRUTE-FORCE', rules(alerts))
 
-    def test_an_ssh_server_refusing_one_client_is_brute_force(self):
+    def test_an_ssh_server_resetting_one_clients_logins_is_brute_force(self):
+        """Twelve connections the server accepted and then reset. The resets
+        alone used to be enough: a closed port answers a retrying client with
+        the same, and that is not a login (tests/test_rule_defects.py)."""
         ids, alerts = _engine()
         for i in range(12):
-            ids.inspect_packet(pkt(src_ip='192.168.1.20', dst_ip='203.0.113.66', src_port=22,
-                                   dst_port=40000 + i, protocol='TCP', flags='R'))
+            for src, sport, dst, dport, flags in (
+                    ('203.0.113.66', 40000 + i, '192.168.1.20', 22, 'S'),
+                    ('192.168.1.20', 22, '203.0.113.66', 40000 + i, 'SA'),
+                    ('192.168.1.20', 22, '203.0.113.66', 40000 + i, 'R')):
+                ids.inspect_packet(pkt(src_ip=src, dst_ip=dst, src_port=sport, dst_port=dport,
+                                       protocol='TCP', flags=flags))
         hit = [a for a in alerts if a.rule_id == 'BRUTE-FORCE']
         self.assertTrue(hit)
         self.assertEqual(hit[0].evidence['attacker_ip'], '203.0.113.66')
+        self.assertEqual((hit[0].src_ip, hit[0].dst_ip), ('203.0.113.66', '192.168.1.20'))
 
 
 class TestPacketTime(unittest.TestCase):

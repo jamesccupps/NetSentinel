@@ -328,6 +328,39 @@ _SERVICE_NAMES = {
 }
 
 
+class _RecentTable(OrderedDict):
+    """
+    A state table that keeps its `limit` most recently used keys.
+
+    The rules' tables are keyed by addresses off the wire, and a flood from
+    made-up sources supplies new ones without end. Pruning the idle every few
+    minutes does not bound that: beyond the limit the key used longest ago is
+    dropped as a new one arrives, so no traffic can grow a table past it.
+    """
+
+    def __init__(self, limit, factory):
+        super().__init__()
+        self.limit = limit
+        self._factory = factory
+
+    def touch(self, key):
+        """The entry for `key`, made if it is new, and marked the most recent."""
+        try:
+            value = self[key]
+        except KeyError:
+            value = self[key] = self._factory()
+            while len(self) > self.limit:
+                self.popitem(last=False)
+        else:
+            self.move_to_end(key)
+        return value
+
+
+# Connections to login services followed from their SYN, and client and
+# service pairs whose short connections are counted (Rule 6).
+_LOGIN_TABLE_MAX = 4096
+
+
 class SlidingPortWindow:
     """
     Distinct destination ports seen from one source within a time window.
@@ -551,6 +584,11 @@ class IDSEngine:
         self._port_access = defaultdict(
             lambda: SlidingPortWindow(self.port_scan_window))  # {src_ip: SlidingPortWindow}
         self._conn_failures = defaultdict(lambda: deque(maxlen=500))  # {src_ip: [time]}
+        # Rule 6. Connections to login services, from their SYN until they
+        # close: (client, its port, server, service port) -> [opened, accepted].
+        # And when each client's short ones to a service ended.
+        self._login_opens = OrderedDict()
+        self._short_logins = _RecentTable(_LOGIN_TABLE_MAX, lambda: deque(maxlen=500))
         self._arp_table = {}  # {ip: mac}
         self._dns_queries_by_ip = defaultdict(lambda: deque(maxlen=200))
         self._icmp_flood_tracker = defaultdict(lambda: deque(maxlen=200))  # (src, dst)
@@ -1485,45 +1523,61 @@ class IDSEngine:
                             category="Reconnaissance"
                         ))
 
-        # === Rule 6: Brute Force / Failed Connections ===
-        # Only on login services, and keyed by client and server however the
-        # reset travels. Counting every RST by packet direction made a browser
-        # closing connections to one CDN look like a brute force on port 443 —
-        # invisible while this machine's own traffic was skipped, constant since.
-        if pkt_info.flags and 'R' in pkt_info.flags:
-            if pkt_info.dst_port in _SERVICE_NAMES:
-                client, server, service_port = pkt_info.src_ip, pkt_info.dst_ip, pkt_info.dst_port
-            elif pkt_info.src_port in _SERVICE_NAMES:
-                client, server, service_port = pkt_info.dst_ip, pkt_info.src_ip, pkt_info.src_port
-            else:
-                client = server = service_port = None
-        else:
-            client = server = service_port = None
-        if service_port:
-            key = f"{client}->{server}:{service_port}"
-            self._conn_failures[key].append(now)
-            recent = [t for t in self._conn_failures[key]
-                       if now - t < self.brute_force_window]
-            if len(recent) >= self.brute_force_threshold:
+        # === Rule 6: Brute Force ===
+        # Only on login services, per client and service. What is counted is
+        # login attempts as the network shows them: connections the service
+        # accepted that closed again within the window, however they closed. It
+        # used to be resets. A guessing tool's connections end with a FIN after
+        # the refused password, so 300 SSH logins in a row had none to count,
+        # while a client retrying a service that was not running had three per
+        # try: a HIGH "Brute Force (SMB)" for a stopped file server. A refused
+        # port is not a login attempt.
+        ended = self._login_connection_ended(pkt_info, now) if pkt_info.flags else None
+        if ended:
+            client, client_port, server, service_port = ended
+            times = self._short_logins.touch((client, server, service_port))
+            times.append(now)
+            recent = sum(1 for t in times if 0 <= now - t < self.brute_force_window)
+            if recent >= self.brute_force_threshold:
                 service = _SERVICE_NAMES.get(service_port, f'port {service_port}')
+                # About the connection, from the client: the packet that closed
+                # it may be the server's.
+                shown = pkt_info
+                if pkt_info.src_ip != client or pkt_info.src_port != client_port:
+                    shown = copy.copy(pkt_info)
+                    shown.src_ip, shown.dst_ip = pkt_info.dst_ip, pkt_info.src_ip
+                    shown.src_port, shown.dst_port = pkt_info.dst_port, pkt_info.src_port
+                    shown.src_mac, shown.dst_mac = pkt_info.dst_mac, pkt_info.src_mac
+                    shown._initiator = 1
                 alerts.append(self._create_alert(
                     "BRUTE-FORCE", Severity.HIGH,
                     f"Potential Brute Force ({service})",
-                    f"{len(recent)} failed connections to {service} in {self.brute_force_window}s",
-                    pkt_info,
+                    f"{recent} short connections to {service} from {client} in "
+                    f"{self.brute_force_window:.0f}s",
+                    shown,
                     evidence={
                         'attacker_ip': client,
                         'target': f"{server}:{service_port}",
                         'target_service': service,
-                        'failed_attempts': len(recent),
+                        'short_connections': recent,
+                        # The name the alert checker reads the count under.
+                        'failed_attempts': recent,
                         'window_seconds': self.brute_force_window,
-                        'rate': f"{len(recent) / self.brute_force_window:.1f} attempts/sec",
-                        'recommendation': 'Multiple failed connections suggest credential '
-                            'guessing. Consider blocking the source IP and checking '
-                            'authentication logs.',
+                        'rate': f"{recent / self.brute_force_window:.1f} attempts/sec",
+                        'description': (
+                            f'{service} accepted each of these connections, and each '
+                            'closed again within seconds: what one login attempt after '
+                            'another looks like. Whether the logins failed is inside the '
+                            'session and cannot be seen from the network; a script that '
+                            'connects over and over (a backup, a deployment, a program '
+                            'that opens a connection for every query) looks the same.'),
+                        'recommendation': 'If nothing you run explains it, this is '
+                            'credential guessing: check the authentication log on '
+                            f'{server} and consider blocking {client}.',
                     },
                     category="Brute Force",
                     cooldown_key=f"BRUTE-FORCE:{client}:{server}:{service_port}",
+                    hold_sec=600,
                 ))
 
         # === Rule 7: SYN Flood Detection ===
@@ -1998,6 +2052,49 @@ class IDSEngine:
             checked.clear()
         checked[ip] = entry
         return entry
+
+    def _login_connection_ended(self, pkt_info, now):
+        """
+        Follows TCP connections to the login services (_SERVICE_NAMES) from
+        their SYN. Returns (client, its port, server, service port) for the
+        packet that closes one, by FIN or reset, if the service had accepted it
+        (answered SYN-ACK) and it lasted no longer than the brute-force window;
+        else None. A SYN answered with a reset was refused, and is no attempt.
+        """
+        src_port, dst_port = pkt_info.src_port, pkt_info.dst_port
+        if dst_port not in _SERVICE_NAMES and src_port not in _SERVICE_NAMES:
+            return None
+        flags = pkt_info.flags
+        opens = self._login_opens
+        if 'S' in flags:
+            if 'A' in flags:
+                entry = opens.get((pkt_info.dst_ip, dst_port, pkt_info.src_ip, src_port))
+                if entry is not None:
+                    entry[1] = True
+            elif dst_port in _SERVICE_NAMES:
+                key = (pkt_info.src_ip, src_port, pkt_info.dst_ip, dst_port)
+                opens[key] = [now, False]
+                opens.move_to_end(key)
+                # Oldest first. One open longer than the window cannot be a
+                # short one, and the table is bounded whatever arrives.
+                while opens:
+                    oldest = next(iter(opens))
+                    if len(opens) <= _LOGIN_TABLE_MAX and \
+                            now - opens[oldest][0] <= self.brute_force_window:
+                        break
+                    del opens[oldest]
+            return None
+        if 'F' not in flags and 'R' not in flags:
+            return None
+        for key in ((pkt_info.src_ip, src_port, pkt_info.dst_ip, dst_port),
+                    (pkt_info.dst_ip, dst_port, pkt_info.src_ip, src_port)):
+            entry = opens.pop(key, None) if key[3] in _SERVICE_NAMES else None
+            if entry is not None:
+                opened, accepted = entry
+                if accepted and 0 <= now - opened <= self.brute_force_window:
+                    return key
+                return None
+        return None
 
     def _is_path_probe(self, pkt_info):
         """A traceroute-style probe from this network to the internet (see

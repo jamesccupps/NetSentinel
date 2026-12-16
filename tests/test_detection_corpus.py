@@ -569,6 +569,16 @@ class TestAttacksStillAlert(unittest.TestCase):
             ids.inspect_packet(syn(EVIL, f'192.168.10.{i}', 8080, t + i * 0.01))
         self.assertRaised(alerts, 'PORT-SWEEP', 'MEDIUM')
 
+    def test_password_guessing_against_ssh(self):
+        """300 logins in three and a half minutes, each connection closed with
+        a FIN: nothing was reset, and resets were what the rule counted."""
+        ids, alerts = defects.engine()
+        for i in range(300):
+            for p in defects.connection(EVIL, 40000 + i, NAS, 22, T0 + i * 0.7):
+                ids.inspect_packet(p)
+        [alert] = self.assertRaised(alerts, 'BRUTE-FORCE', 'HIGH')
+        self.assertEqual((alert.src_ip, alert.dst_ip, alert.dst_port), (EVIL, NAS, 22))
+
     def test_a_port_scan_sent_from_port_53(self):
         """nmap -g 53: taken for a DNS server's replies, SYNs and all."""
         ids, alerts = defects.engine()
@@ -966,6 +976,37 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
                     ids.inspect_packet(syn(PC, f'192.168.10.{i}', port, t + 5 + i * 0.01))
         self.assertEqual([a.rule_id for a in alerts if a.rule_id.endswith('-SWEEP')], [])
 
+    def test_a_client_retrying_a_file_server_that_is_stopped(self):
+        """A HIGH "Potential Brute Force (SMB)": four tries in thirty seconds,
+        each SYN and its two repeats refused with a reset."""
+        ids, alerts = defects.engine()
+        for attempt in range(4):
+            for retry in range(3):
+                for p in defects.connection(PC, 50000 + attempt, NAS, 445,
+                                            T0 + attempt * 7 + retry * 0.5, accepted=False):
+                    ids.inspect_packet(p)
+        self.assertNotIn('BRUTE-FORCE', [a.rule_id for a in alerts])
+
+    def test_database_connections_opened_together_and_kept(self):
+        """Logins are counted by connections now: twelve opened in a second by
+        one program and used for an hour are not attempts."""
+        ids, alerts = defects.engine()
+        for i in range(12):
+            for p in defects.connection(PC, 50000 + i, NAS, 5432, T0 + i * 0.05)[:5]:
+                ids.inspect_packet(p)
+        for i in range(12):
+            ids.inspect_packet(tcp(PC, 50000 + i, NAS, 5432, flags='FA', server=5432,
+                                   ts=T0 + 3600 + i))
+        self.assertNotIn('BRUTE-FORCE', [a.rule_id for a in alerts])
+
+    def test_ssh_sessions_one_after_another_through_an_hour(self):
+        """A short session every ten seconds: three in any thirty."""
+        ids, alerts = defects.engine()
+        for i in range(360):
+            for p in defects.connection(PC, 50000 + i, NAS, 22, T0 + i * 10):
+                ids.inspect_packet(p)
+        self.assertNotIn('BRUTE-FORCE', [a.rule_id for a in alerts])
+
     def test_a_vpn_reaching_twenty_peers_behind_one_nat(self):
         """The nine HIGH "Port Scan Detected" of the third review, with more
         peers: scans of high ports alert now, and this must not be one."""
@@ -1078,6 +1119,21 @@ class TestAttacksStillAlertOnAMirror(unittest.TestCase):
             sensor.feed(mirror.tcp(mirror.PHONE, 40000 + i, mirror.SERVER, 20 + i * 7, 'S',
                                    ts=T0 + i))
         self.assertRaised(verified(sensor.alerts), 'PORT-SCAN', 'MEDIUM')
+
+    def test_password_guessing_against_a_server(self):
+        """Seen from the mirror, the alert reads from the client whichever end
+        closed the connection."""
+        sensor = mirror.Sensor(self)
+        for i in range(40):
+            ts, port = T0 + i * 0.7, 40000 + i
+            sensor.feed(mirror.tcp(mirror.PHONE, port, mirror.SERVER, 22, 'S', ts=ts),
+                        mirror.tcp(mirror.SERVER, 22, mirror.PHONE, port, 'SA', ts=ts + 0.01),
+                        mirror.tcp(mirror.PHONE, port, mirror.SERVER, 22, 'PA', 600, ts=ts + 0.1),
+                        mirror.tcp(mirror.SERVER, 22, mirror.PHONE, port, 'FA', ts=ts + 0.5),
+                        mirror.tcp(mirror.PHONE, port, mirror.SERVER, 22, 'FA', ts=ts + 0.51))
+        [alert] = self.assertRaised(verified(sensor.alerts), 'BRUTE-FORCE', 'HIGH')
+        self.assertEqual((alert.src_ip, alert.dst_ip, alert.dst_port),
+                         (mirror.PHONE, mirror.SERVER, 22))
 
     def test_poisoning_the_networks_arp(self):
         sensor = mirror.Sensor(self)

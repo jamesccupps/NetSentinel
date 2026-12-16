@@ -516,5 +516,108 @@ class TestPortScansByChoiceOfPorts(unittest.TestCase):
         self.assertEqual(self.scans(packets), [])
 
 
+# ─── Brute force: logins, not resets ─────────────────────────────────────────
+
+def connection(client, port, server, service, ts, lasted=1.0, accepted=True, close='FA'):
+    """One TCP connection's packets: the SYN, the service's answer (SYN-ACK, or
+    a reset when nothing listens), a little data and the close from both ends."""
+    if not accepted:
+        return [tcp(client, port, server, service, flags='S', server=service, ts=ts),
+                tcp(server, service, client, port, flags='RA', server=service, ts=ts + 0.001)]
+    return [tcp(client, port, server, service, flags='S', server=service, ts=ts),
+            tcp(server, service, client, port, flags='SA', server=service, ts=ts + 0.001),
+            tcp(client, port, server, service, flags='A', server=service, ts=ts + 0.002),
+            tcp(client, port, server, service, b'x' * 600, server=service, ts=ts + 0.1),
+            tcp(server, service, client, port, b'y' * 400, server=service, ts=ts + 0.2),
+            tcp(client, port, server, service, flags=close, server=service, ts=ts + lasted),
+            tcp(server, service, client, port, flags=close, server=service,
+                ts=ts + lasted + 0.001)]
+
+
+class TestBruteForceCountsLogins(unittest.TestCase):
+
+    def brute(self, packets, **settings):
+        ids, alerts = engine(**settings)
+        for p in packets:
+            ids.inspect_packet(p)
+        self.ids = ids
+        return [a for a in alerts if a.rule_id == 'BRUTE-FORCE']
+
+    def test_logins_one_after_another_each_closed_normally(self):
+        """300 SSH connections in three and a half minutes, each closed with a
+        FIN: the rule counted resets, and there were none."""
+        raised = self.brute(p for i in range(300)
+                            for p in connection(EVIL, 40000 + i, NAS, 22, T0 + i * 0.7))
+        self.assertEqual(len(raised), 1, 'once for the run, not every thirty seconds')
+        alert = raised[0]
+        self.assertEqual((alert.src_ip, alert.dst_ip, alert.dst_port), (EVIL, NAS, 22))
+        self.assertEqual(alert.evidence['attacker_ip'], EVIL)
+        self.assertEqual(alert.evidence['target'], f'{NAS}:22')
+        self.assertEqual(alert.evidence['target_service'], 'SSH')
+        self.assertEqual(alert.evidence['failed_attempts'], 10)
+
+    def test_a_client_retrying_a_service_that_is_not_running(self):
+        """Four tries at a stopped file server, each SYN and its two repeats
+        refused: twelve resets in thirty seconds were a HIGH "Brute Force (SMB)"."""
+        packets = [p for attempt in range(4) for retry in range(3)
+                   for p in connection(PC, 50000 + attempt, NAS, 445,
+                                       T0 + attempt * 7 + retry * 0.5, accepted=False)]
+        self.assertEqual(self.brute(packets), [])
+        self.assertEqual(self.brute(
+            p for i in range(200) for p in connection(PC, 50000 + i, NAS, 3389, T0 + i * 0.1,
+                                                     accepted=False)), [])
+
+    def test_connections_the_service_resets_count(self):
+        raised = self.brute(p for i in range(12)
+                            for p in connection(EVIL, 40000 + i, NAS, 3389, T0 + i,
+                                                close='RA'))
+        self.assertEqual(len(raised), 1)
+        self.assertEqual(raised[0].evidence['attacker_ip'], EVIL)
+
+    def test_the_alert_names_the_client_whoever_closed(self):
+        """The tenth connection is closed by the server first."""
+        packets = [p for i in range(9) for p in connection(EVIL, 40000 + i, NAS, 22, T0 + i)]
+        packets += [tcp(EVIL, 41000, NAS, 22, flags='S', server=22, ts=T0 + 9),
+                    tcp(NAS, 22, EVIL, 41000, flags='SA', server=22, ts=T0 + 9.001),
+                    tcp(NAS, 22, EVIL, 41000, flags='FA', server=22, ts=T0 + 9.5)]
+        [alert] = self.brute(packets)
+        self.assertEqual((alert.src_ip, alert.src_port, alert.dst_ip, alert.dst_port),
+                         (EVIL, 41000, NAS, 22))
+
+    def test_fewer_than_the_threshold(self):
+        self.assertEqual(self.brute(p for i in range(9)
+                                    for p in connection(PC, 50000 + i, NAS, 22, T0 + i)), [])
+
+    def test_sessions_through_the_day(self):
+        """A session every ten seconds is three in any thirty."""
+        self.assertEqual(self.brute(p for i in range(60)
+                                    for p in connection(PC, 50000 + i, NAS, 22, T0 + i * 10)), [])
+
+    def test_connections_that_stay_open_are_not_attempts(self):
+        """A program opening twelve database connections at once and keeping
+        them: closed an hour later, none was a short one."""
+        packets = [p for i in range(12)
+                   for p in connection(PC, 50000 + i, NAS, 5432, T0 + i * 0.05)[:5]]
+        packets += [tcp(PC, 50000 + i, NAS, 5432, flags='FA', server=5432, ts=T0 + 3600 + i)
+                    for i in range(12)]
+        self.assertEqual(self.brute(packets), [])
+
+    def test_other_services_are_not_login_services(self):
+        self.assertEqual(self.brute(p for i in range(40)
+                                    for p in connection(PC, 50000 + i, INTERNET, 443, T0 + i)), [])
+
+    def test_the_threshold_and_window_are_the_settings(self):
+        packets = [p for i in range(4) for p in connection(EVIL, 40000 + i, NAS, 22, T0 + i * 15)]
+        self.assertEqual(self.brute(packets), [])
+        self.assertEqual(len(self.brute(packets, **{'ids.brute_force_threshold': 4,
+                                                    'ids.brute_force_window_sec': 60})), 1)
+
+    def test_open_connections_are_not_remembered_without_limit(self):
+        """A SYN to a login port from each of 20,000 made-up addresses."""
+        self.brute(tcp(f'10.{i >> 16}.{(i >> 8) & 255}.{i & 255}', 40000, NAS, 22, flags='S',
+                       server=22, ts=T0 + i * 0.0001) for i in range(20000))
+        self.assertLessEqual(len(self.ids._login_opens), 4096)
+
+
 if __name__ == '__main__':
     unittest.main()
