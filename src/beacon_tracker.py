@@ -22,13 +22,15 @@ byte) are left out by the caller: an idle connection a browser keeps open is
 probed on a timer, and is not a check-in.
 """
 
+import ipaddress
+import re
 import threading
 from collections import OrderedDict, deque
 
 from src.beaconing import MIN_OBSERVATIONS
 
 __all__ = ['BeaconTracker', 'BURST_GAP_SEC', 'MAX_PAIRS', 'MAX_EVENTS', 'KEEP_SEC',
-           'MIN_SPAN_SEC']
+           'MIN_SPAN_SEC', 'HOLD_GAP_FACTOR', 'schedule_held_for', 'claim_subject']
 
 # Silence that separates one check-in from the next. Anything that repeats
 # faster is a keep-alive or a stream, and is below what beaconing.py scores.
@@ -43,6 +45,43 @@ KEEP_SEC = 24 * 3600
 # A schedule seen for less than this is not yet one: twelve retries of a
 # connection that is failing are regular for a minute.
 MIN_SPAN_SEC = 15 * 60
+# A gap up to this many intervals is the schedule still holding (a missed
+# check-in or two, or jitter); a longer one is the program gone quiet.
+HOLD_GAP_FACTOR = 3.0
+
+
+def schedule_held_for(times, interval, factor=HOLD_GAP_FACTOR):
+    """
+    Seconds of the series during which the schedule held: the sum of the
+    gaps no longer than `factor` intervals. A first and last check-in an hour
+    apart are not an hour of schedule when most of that hour was one silence:
+    an agent polling every 3 s with a 56-minute pause inside the 64 check-ins
+    kept spans an hour and held for three minutes (replay, 2026-12-16).
+    """
+    if len(times) < 2 or interval <= 0:
+        return 0.0
+    ordered = sorted(times)
+    limit = factor * interval
+    return float(sum(b - a for a, b in zip(ordered, ordered[1:]) if b - a <= limit))
+
+
+def claim_subject(name, ip):
+    """
+    What a schedule to an address with only a claimed name (a TLS server
+    name, the sender's own word) is learned and repeat-limited under: the
+    claimed registrable domain together with the address's /24 (IPv4) or /48
+    (IPv6). A relay that moves within its network is the same schedule; the
+    same name claimed from some other network is not, since anyone can put
+    any name in a handshake. Space-separated: the learned table is saved with
+    '>' between source and subject.
+    """
+    from src.public_suffix import registrable_domain
+    domain = registrable_domain(name) or name.lower().strip('.')
+    # The name came off the network: nothing in it may split the saved key.
+    domain = re.sub(r'[^a-z0-9._-]', '', domain) or '?'
+    addr = ipaddress.ip_address(ip)
+    network = ipaddress.ip_network(f"{addr}/{24 if addr.version == 4 else 48}", strict=False)
+    return f"{domain} {network}"
 
 
 class _Pair:

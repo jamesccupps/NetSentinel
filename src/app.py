@@ -9,6 +9,7 @@ import logging
 import threading
 from collections import deque
 
+from src.beaconing import is_expected_periodic
 from src.ids_engine import Severity
 from src.ipcache import is_global
 
@@ -28,6 +29,11 @@ BEACON_REPEAT_SEC = 7 * 86400
 # is open; an implant keeps it up for hours.
 BEACON_MIN_CHECK_INS = 20
 BEACON_MIN_SPAN_SEC = 3600
+# ...and a schedule no faster than this. Faster is a program's keep-alive or
+# an agent polling an open connection (a tunnel agent asked its API every 3 s,
+# replay of 2026-12-16), not a check-in. The anomaly model's use of the
+# tracker keeps its own floor.
+BEACON_MIN_INTERVAL_SEC = 10.0
 
 # How often to look for a change of network (NetSentinelApp._check_network_change).
 NETWORK_CHECK_SEC = 60
@@ -828,6 +834,11 @@ class NetSentinelApp:
         flags = pkt_info.flags or ''
         if not (pkt_info.payload_size > 1 or ('S' in flags and 'A' not in flags)):
             return
+        # A VPN peer's keep-alive leaves from the client's fixed port (41641,
+        # 51820) for whatever high port the peer has: a keep-alive by its
+        # source. UDP only: a TCP client's ephemeral port can be anything.
+        if pkt_info.protocol == 'UDP' and is_expected_periodic(src_port=pkt_info.src_port):
+            return
         src = pkt_info.src_ip
         if not is_global(src) or src in getattr(self.net_env, 'local_ips', ()):
             self.beacons.note(src, dst, pkt_info.dst_port, pkt_info.timestamp,
@@ -1134,11 +1145,20 @@ class NetSentinelApp:
         known provider's or a software updater's, is whitelisted, or was
         learned as normal; and every schedule found in the first day of
         watching, which is learned as this network's own (most programs poll
-        their maker's servers on a timer). What is left is rated LOW when the
-        destination has a name and MEDIUM when it is a bare address, once a
-        week per device and destination.
+        their maker's servers on a timer). Nor a schedule faster than
+        BEACON_MIN_INTERVAL_SEC, or one that has not held for
+        BEACON_MIN_SPAN_SEC (schedule_held_for: long silences do not count).
+
+        A destination with no vouched name but a TLS server name has only the
+        sender's claim: it explains nothing away, but is shown, rates the alert
+        LOW, and is learned and repeat-limited under the claimed domain and the
+        address's network (claim_subject), so a relay that moves within its
+        network is the same schedule. What is left is rated LOW when the
+        destination has a name, vouched or claimed, and MEDIUM when it has
+        none, once a week per device and destination.
         """
-        from src.beaconing import is_expected_periodic, score_beacon
+        from src.beacon_tracker import claim_subject, schedule_held_for
+        from src.beaconing import score_beacon
         from src.ids_engine import Alert
         from src.public_suffix import registrable_domain
         now = time.time() if now is None else now
@@ -1155,13 +1175,23 @@ class NetSentinelApp:
             if is_expected_periodic(dst_port=port):
                 continue
             names = sorted(self.ids_engine._vouched_domains_for_ip(dst))
+            claimed = [] if names else sorted(
+                set(self.ids_engine._get_domains_for_ip(dst) or ()) - set(names))
             # A service's addresses change and its name does not: learned and
             # reported under the name when there is one.
-            subject = (registrable_domain(names[0]) or names[0]) if names else dst
+            if names:
+                subject = registrable_domain(names[0]) or names[0]
+            elif claimed:
+                subject = claim_subject(claimed[0], dst)
+            else:
+                subject = dst
             if whitelist.is_learned_beacon(src, subject) or whitelist.is_learned_beacon(src, dst):
                 continue
             result = score_beacon(times, sizes)
             if not result['qualified'] or result['score'] < threshold:
+                continue
+            if result['interval'] < BEACON_MIN_INTERVAL_SEC or \
+                    schedule_held_for(times, result['interval']) < BEACON_MIN_SPAN_SEC:
                 continue
             if learning:
                 whitelist.observe_beacon(src, subject, result['interval'])
@@ -1174,19 +1204,35 @@ class NetSentinelApp:
             if len(self._beacon_alerted) > 2000:
                 self._beacon_alerted = {k: t for k, t in self._beacon_alerted.items()
                                         if now - t < BEACON_REPEAT_SEC}
-            where = f"{names[0]} ({dst})" if names else dst
+            if names:
+                where = f"{names[0]} ({dst})"
+                named = "That name is the one this network's own DNS gave the address."
+                name_source = "a name this network's own DNS gave it"
+            elif claimed:
+                where = dst
+                named = (f"It has no name from this network's DNS; it calls itself "
+                         f"{claimed[0]} in its TLS handshake, which it claims and "
+                         f"nothing confirms.")
+                name_source = "a name the destination claims (TLS server name), not confirmed"
+            else:
+                where = dst
+                named = "It has no name at all: no DNS answer or TLS server name was seen for it."
+                name_source = "no name: a bare address"
             span_min = int((times[-1] - times[0]) // 60)
             self._alert_gateway(Alert(
                 rule_id='BEACON',
-                severity=Severity.LOW if names else Severity.MEDIUM,
+                severity=Severity.LOW if (names or claimed) else Severity.MEDIUM,
                 title='Regular Check-ins to One Destination',
                 description=(f"{src} contacts {where} on port {port} {result['reason']}, "
-                             f"for the last {span_min} minutes. Malware calling home looks "
-                             f"like this; so does a program polling its own service."),
+                             f"for the last {span_min} minutes. {named} Malware calling "
+                             f"home looks like this; so does a program polling its own "
+                             f"service."),
                 src_ip=src, dst_ip=dst, dst_port=port, category='Command and Control',
                 evidence={
                     'destination': dst,
                     'destination_names': names[:5],
+                    'claimed_names': claimed[:5],
+                    'name_source': name_source,
                     'interval_seconds': round(result['interval'], 1),
                     'median_deviation_pct': round(result['deviation_pct'], 1),
                     'check_ins': result['observations'],

@@ -123,17 +123,19 @@ class TestTheTracker(unittest.TestCase):
         self.assertEqual(detector.last_beacon['destination'], C2)
 
 
-def packet(dst=C2, port=443, payload=180, flags='PA', src=PC, server_port=0, ts=T0):
+def packet(dst=C2, port=443, payload=180, flags='PA', src=PC, server_port=0, ts=T0,
+           protocol='TCP', src_port=50123):
     p = PacketInfo()
     p.src_ip, p.dst_ip, p.dst_port, p.timestamp = src, dst, port, ts
-    p.protocol, p.flags, p.payload_size, p.server_port = 'TCP', flags, payload, server_port
+    p.protocol, p.flags, p.payload_size, p.server_port = protocol, flags, payload, server_port
+    p.src_port = src_port
     return p
 
 
 class _App:
     """NetSentinelApp with only what the beacon code touches."""
 
-    def __new__(cls, learning=False, names=None, learned=(), cloud=()):
+    def __new__(cls, learning=False, names=None, learned=(), cloud=(), claims=None):
         app = app_module.NetSentinelApp.__new__(app_module.NetSentinelApp)
         app.beacons = BeaconTracker()
         app._beacons_checked = 0.0
@@ -149,6 +151,9 @@ class _App:
             lambda name: name in cloud and not tenant_named_suffix(name)
         app.ids_engine = mock.Mock(whitelist_ips=set(), whitelist_domains=set())
         app.ids_engine._vouched_domains_for_ip = lambda ip: set((names or {}).get(ip, ()))
+        # Every name seen: the vouched ones and what a TLS hello claimed.
+        app.ids_engine._get_domains_for_ip = lambda ip: (
+            set((names or {}).get(ip, ())) | set((claims or {}).get(ip, ())))
         wl = mock.Mock(learning_beacons=learning, learned=set(learned), seen=[])
         wl.is_learned_beacon = lambda src, dst: (src, dst) in wl.learned
         wl.is_learned_ip = lambda ip: False
@@ -180,6 +185,16 @@ class TestWhatCountsAsACheckIn(unittest.TestCase):
 
     def test_not_a_reply_from_a_server_here(self):
         self.assertEqual(self.noted(port=51000, server_port=443), 0)
+
+    def test_not_a_keep_alive_sent_from_a_vpns_own_port(self):
+        """A mesh VPN's direct peer: from the client's fixed port 41641 to
+        whatever high port the peer has, every minute (replay, 2026-12-16)."""
+        for src_port in (41641, 51820):
+            with self.subTest(src_port=src_port):
+                self.assertEqual(self.noted(protocol='UDP', src_port=src_port,
+                                            port=60123, flags=''), 0)
+        # The same datagram from an ordinary port is a check-in like any other.
+        self.assertEqual(self.noted(protocol='UDP', src_port=50123, port=60123, flags=''), 1)
 
 
 class TestTheBeaconRule(unittest.TestCase):
@@ -255,6 +270,111 @@ class TestTheBeaconRule(unittest.TestCase):
 
     def test_a_page_left_open_for_twenty_minutes_is_not_reported(self):
         self.assertEqual(self.run_rule(_App(), every=30.0, count=40), [])
+
+    def test_an_hour_that_is_mostly_one_silence_is_not_an_hour_of_schedule(self):
+        """An agent polling every 20 s on an open connection: the hour was met
+        only because one silence of most of it sat inside the check-ins kept."""
+        app = _App()
+        end = check_ins(app.beacons, every=20.0, count=30)
+        end = check_ins(app.beacons, every=20.0, count=34, start=end + 55 * 60)
+        app._check_beacons(end)
+        self.assertEqual(app.alerts, [])
+
+    def test_a_schedule_faster_than_ten_seconds_is_not_reported_by_itself(self):
+        """A tunnel agent polling its vendor's API every 3 s (replay,
+        2026-12-16), with a 58-minute silence inside what is kept."""
+        app = _App()
+        end = check_ins(app.beacons, every=3.0, count=30)
+        end = check_ins(app.beacons, every=3.0, count=40, start=end + 58 * 60)
+        app._check_beacons(end)
+        self.assertEqual(app.alerts, [])
+        self.assertGreaterEqual(app_module.BEACON_MIN_INTERVAL_SEC, 10)
+
+    def test_missed_check_ins_still_count_as_the_schedule_holding(self):
+        """A beacon that skips a turn now and then is still holding to it."""
+        app = _App()
+        t = T0
+        for n in range(80):
+            if n % 7 != 3:                                  # every seventh missed
+                for k in range(8):
+                    app.beacons.note(PC, C2, 443, t + k * 0.03, 180)
+            t += 60.0
+        app._check_beacons(t)
+        self.assertEqual([a.rule_id for a in app.alerts], ['BEACON'])
+
+    def test_how_long_a_schedule_held(self):
+        times = [T0 + 60 * n for n in range(10)] + [T0 + 9 * 60 + 3000 + 60 * n for n in range(10)]
+        self.assertAlmostEqual(beacon_tracker.schedule_held_for(times, 60.0), 18 * 60)
+        self.assertEqual(beacon_tracker.schedule_held_for([], 60.0), 0.0)
+
+
+RELAY = 'relay7.meshvpn.example'
+
+
+class TestANameTheDestinationOnlyClaims(unittest.TestCase):
+    """A TLS server name is the sender's own claim: it never explains a
+    schedule away, but it says what the destination calls itself, and a relay
+    that moves within its network is the same schedule (replay, 2026-12-16)."""
+
+    def run_rule(self, app, **kw):
+        end = check_ins(app.beacons, **kw)
+        app._check_beacons(end)
+        return app.alerts
+
+    def test_it_is_shown_and_the_alert_is_low(self):
+        [alert] = self.run_rule(_App(claims={C2: {RELAY}}))
+        self.assertEqual(alert.severity, Severity.LOW)
+        self.assertEqual(alert.evidence['destination_names'], [])
+        self.assertEqual(alert.evidence['claimed_names'], [RELAY])
+        self.assertIn('claims', alert.evidence['name_source'])
+        self.assertIn(RELAY, alert.description)
+        self.assertIn('calls itself', alert.description)
+
+    def test_each_kind_of_name_is_said_plainly(self):
+        vouched = self.run_rule(_App(names={C2: {'api.example.net'}}))[0]
+        self.assertIn("DNS", vouched.evidence['name_source'])
+        self.assertIn("DNS", vouched.description)
+        bare = self.run_rule(_App())[0]
+        self.assertIn('no name', bare.evidence['name_source'])
+        self.assertIn('no name', bare.description)
+
+    def test_it_never_explains_a_schedule_away(self):
+        for name in ('ctldl.windowsupdate.com', 'clients4.google.com'):
+            with self.subTest(name=name):
+                app = _App(claims={C2: {name}}, cloud={name})
+                [alert] = self.run_rule(app)
+                self.assertEqual(alert.evidence['claimed_names'], [name])
+
+    def test_it_is_learned_under_its_domain_and_the_addresses_network(self):
+        app = _App(learning=True, claims={C2: {RELAY}})
+        self.assertEqual(self.run_rule(app), [])
+        self.assertEqual(app.baseline_whitelist.seen, [(PC, 'meshvpn.example 93.184.1.0/24')])
+        moved = '93.184.1.140'
+        later = _App(claims={moved: {'relay9.meshvpn.example'}},
+                     learned=set(app.baseline_whitelist.seen))
+        self.assertEqual(self.run_rule(later, dst=moved), [])
+
+    def test_the_same_claim_from_another_network_is_not_what_was_learned(self):
+        app = _App(learning=True, claims={C2: {RELAY}})
+        self.run_rule(app)
+        elsewhere = '93.184.77.5'
+        forged = _App(claims={elsewhere: {RELAY}}, learned=set(app.baseline_whitelist.seen))
+        [alert] = self.run_rule(forged, dst=elsewhere)
+        self.assertEqual(alert.dst_ip, elsewhere)
+
+    def test_a_relay_that_moves_within_its_network_is_alerted_once(self):
+        app = _App(claims={C2: {RELAY}, '93.184.1.140': {RELAY}})
+        end = check_ins(app.beacons)
+        app._check_beacons(end)
+        end = check_ins(app.beacons, dst='93.184.1.140', start=end)
+        app._check_beacons(end)
+        self.assertEqual(len(app.alerts), 1)
+
+    def test_the_network_is_a_slash_24_or_a_slash_48(self):
+        self.assertEqual(beacon_tracker.claim_subject(RELAY, '93.184.1.66'),
+                         'meshvpn.example 93.184.1.0/24')
+        self.assertEqual(beacon_tracker.claim_subject(RELAY, '2001:db8:1234:5678::9'),
+                         'meshvpn.example 2001:db8:1234::/48')
 
     def test_random_arrivals_are_not_a_beacon(self):
         app = _App()

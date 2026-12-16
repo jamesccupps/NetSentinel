@@ -184,12 +184,13 @@ def bad_certificate(name):
     return alerts
 
 
-def beacon_app(names=None, learning=False):
+def beacon_app(names=None, learning=False, claims=None, learned=()):
     """The app's BEACON check (test_beacon_tracker._App), judging names with
     the real list of cloud names. Addresses are 93.184.1.x there: Python counts
-    the documentation ranges as private, and a beacon goes to a public one."""
+    the documentation ranges as private, and a beacon goes to a public one.
+    `claims` are names only a TLS hello gave an address."""
     from test_verifier_evidence import cloud_env
-    app = beacons._App(names=names, learning=learning)
+    app = beacons._App(names=names, learning=learning, claims=claims, learned=learned)
     app.net_env = cloud_env()
     return app
 
@@ -664,6 +665,16 @@ class TestAttacksStillAlert(unittest.TestCase):
 
     def test_a_device_checking_in_every_minute_with_a_bare_address(self):
         self.assertRaised(checked_in(beacon_app()), 'BEACON', 'MEDIUM')
+
+    def test_a_beacon_claiming_a_learned_vendors_name_from_another_network(self):
+        """A schedule learned under a claimed name is learned with its network:
+        an implant naming the same vendor in its handshake from elsewhere is
+        still reported."""
+        app = beacon_app(claims={beacons.C2: {'relay7.meshvpn.example'}}, learning=True)
+        checked_in(app)
+        forged = beacon_app(claims={'93.184.77.5': {'relay7.meshvpn.example'}},
+                            learned=set(app.baseline_whitelist.seen))
+        self.assertRaised(checked_in(forged, dst='93.184.77.5'), 'BEACON', 'LOW')
 
     def test_a_beacon_to_a_machine_anyone_can_rent(self):
         """Not raised: any known cloud name explained a schedule, and the name
@@ -1157,6 +1168,45 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
 
     def test_a_page_left_open_for_twenty_minutes(self):
         self.assertEqual(checked_in(beacon_app(), every=30.0, count=40), [])
+
+    def test_a_mesh_vpn_relay_or_push_channel_known_only_by_its_tls_name(self):
+        """Raised MEDIUM, "bare address" (replay, 2026-12-16): a mesh VPN's
+        relay on 443 every minute, and a security product's 24-byte push every
+        three minutes, each found without ordinary DNS and naming its vendor
+        only in the handshake. Learned in the first day under the claimed
+        domain and the address's network, they stay quiet when the address
+        moves within it."""
+        for name, every, size in (('relay7.meshvpn.example', 60.0, 180),
+                                  ('push.secvendor.example', 180.0, 24)):
+            with self.subTest(name=name):
+                app = beacon_app(claims={beacons.C2: {name}}, learning=True)
+                self.assertEqual(checked_in(app, every=every, size=size, packets=1), [])
+                moved = '93.184.1.140'
+                later = beacon_app(claims={moved: {name}}, learned=set(app.baseline_whitelist.seen))
+                self.assertEqual(checked_in(later, dst=moved, every=every, size=size,
+                                            packets=1), [])
+
+    def test_a_mesh_vpn_peer_keep_alive_from_its_fixed_port(self):
+        """Raised (replay, 2026-12-16): UDP from the client's port 41641 to the
+        peer's own high port every minute. The port list knew 41641 only as a
+        destination."""
+        app = beacon_app()
+        t = beacons.T0
+        for _ in range(120):
+            app._note_check_in(beacons.packet(protocol='UDP', src_port=41641, port=60123,
+                                              flags='', payload=32, ts=t))
+            t += 60.0
+        app._check_beacons(t)
+        self.assertEqual(app.alerts, [])
+
+    def test_a_tunnel_agent_polling_every_three_seconds(self):
+        """Raised (replay, 2026-12-16): the hour of schedule was met only
+        because one 56-minute silence sat inside the check-ins kept."""
+        app = beacon_app()
+        end = beacons.check_ins(app.beacons, every=3.0, count=30)
+        end = beacons.check_ins(app.beacons, every=3.0, count=40, start=end + 58 * 60)
+        app._check_beacons(end)
+        self.assertEqual(app.alerts, [])
 
     def test_a_providers_own_host_with_an_odd_certificate(self):
         """A provider's own name, as this PC's resolver gave it, stays quiet."""
