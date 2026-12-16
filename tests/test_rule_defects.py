@@ -440,5 +440,81 @@ class TestIcmpv6IsCounted(unittest.TestCase):
         self.assertEqual([r for r in rules(alerts) if r in ('ICMP-FLOOD', 'PING-SWEEP')], [])
 
 
+# ─── Port scans, whatever ports the scanner chooses ──────────────────────────
+
+SERVICES_ABOVE_1023 = (1433, 1521, 2049, 2375, 3306, 3389, 5432, 5900, 5985, 5986, 6379,
+                       8080, 8443, 9200, 11211, 27017)
+
+
+class TestPortScansByChoiceOfPorts(unittest.TestCase):
+
+    def scans(self, packets, net_env=None):
+        ids, alerts = engine(net_env)
+        for p in packets:
+            ids.inspect_packet(p)
+        return [a for a in alerts if a.rule_id == 'PORT-SCAN']
+
+    def test_a_syn_scan_from_a_service_port(self):
+        """nmap -g 53: any packet from port 53, 80 or 443 was taken for a reply,
+        a bare SYN included, which no reply is."""
+        for source_port in (53, 80, 443):
+            with self.subTest(source_port=source_port):
+                [scan] = self.scans(tcp(EVIL, source_port, NAS, 20 + i * 7, flags='S',
+                                        server=20 + i * 7, ts=T0 + i) for i in range(20))
+                self.assertEqual((scan.src_ip, scan.dst_ip), (EVIL, NAS))
+
+    def test_replies_from_a_service_port_are_still_replies(self):
+        self.assertEqual(self.scans(
+            tcp(NAS, 443, PC, 50000 + i * 7, flags=flags, server=443, ts=T0 + i)
+            for i in range(30) for flags in ('SA', 'PA')), [])
+        self.assertEqual(self.scans(
+            tcp(NAS, 443, PC, 50000 + i * 7, flags='PA', ts=T0 + i) for i in range(30)), [])
+        self.assertEqual(self.scans(
+            udp(GATEWAY, 53, PC, 50000 + i * 7, ts=T0 + i) for i in range(30)), [])
+
+    def test_a_syn_scan_of_ports_above_1023(self):
+        """An alert needed a target with a probed port below 1024."""
+        [scan] = self.scans(tcp(EVIL, 40000 + i, NAS, 2000 + i * 211, flags='S', ts=T0 + i)
+                            for i in range(20))
+        self.assertEqual((scan.src_ip, scan.dst_ip), (EVIL, NAS))
+        self.assertEqual(scan.evidence['unique_port_count'], 15)
+
+    def test_a_scan_for_services_above_1023_on_two_hosts(self):
+        """Databases, remote desktops and the like: eight ports on each host,
+        so neither has the fifteen that make a scan by number alone."""
+        [scan] = self.scans(
+            tcp(EVIL, 40000 + i, (NAS, '192.168.10.22')[i % 2], port, flags='S', ts=T0 + i)
+            for i, port in enumerate(SERVICES_ABOVE_1023))
+        self.assertIn(scan.dst_ip, (NAS, '192.168.10.22'))
+
+    def test_a_server_answering_one_client_on_many_ports(self):
+        """Not connection attempts: a server on a port of its own answering the
+        ports its client connected from, seen with the handshake and without."""
+        for server in (8123, 0):
+            with self.subTest(server_port=server):
+                self.assertEqual(self.scans(
+                    tcp(NAS, 8123, PC, 1024 + i * 331, flags=flags, server=server, ts=T0 + i)
+                    for i in range(40) for flags in ('SA', 'PA')), [])
+
+    def test_a_vpn_reaching_many_peers_behind_one_nat(self):
+        """Not connection attempts either: one UDP socket, twenty peers' ports
+        on one address, some of them numbers a service also uses."""
+        ports = [3306, 3389, 8080] + [20011 + i * 1777 for i in range(17)]
+        packets = [udp(PC, 41641, PEER, port, ts=T0 + i) for i, port in enumerate(ports)]
+        packets += [udp(PC, 50000 + port, GATEWAY, port, ts=T0 + 30) for port in (53, 123)]
+        self.assertEqual(self.scans(packets), [])
+
+    def test_a_page_of_services_on_one_host(self):
+        """Ten connections to ten ports of a server that runs ten services, in
+        a minute of ordinary traffic elsewhere."""
+        packets = [tcp(PC, 50000 + i, NAS, port, flags='S', server=port, ts=T0 + i)
+                   for i, port in enumerate((3000, 5000, 7878, 8080, 8096, 8123, 8989, 9000,
+                                             19999, 32400))]
+        packets += [tcp(PC, 51000 + port, INTERNET, port, flags='S', server=port, ts=T0 + 20)
+                    for port in (80, 443, 853, 993, 5228)]
+        packets += [udp(PC, 52000 + port, GATEWAY, port, ts=T0 + 21) for port in (53, 123)]
+        self.assertEqual(self.scans(packets), [])
+
+
 if __name__ == '__main__':
     unittest.main()

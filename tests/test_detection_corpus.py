@@ -569,6 +569,27 @@ class TestAttacksStillAlert(unittest.TestCase):
             ids.inspect_packet(syn(EVIL, f'192.168.10.{i}', 8080, t + i * 0.01))
         self.assertRaised(alerts, 'PORT-SWEEP', 'MEDIUM')
 
+    def test_a_port_scan_sent_from_port_53(self):
+        """nmap -g 53: taken for a DNS server's replies, SYNs and all."""
+        ids, alerts = defects.engine()
+        for i in range(20):
+            ids.inspect_packet(tcp(EVIL, 53, NAS, 20 + i * 7, flags='S', ts=T0 + i))
+        self.assertRaised(alerts, 'PORT-SCAN', 'MEDIUM')
+
+    def test_a_port_scan_of_the_ports_above_1023(self):
+        ids, alerts = defects.engine()
+        for i in range(20):
+            ids.inspect_packet(tcp(EVIL, 40000 + i, NAS, 2000 + i * 211, flags='S', ts=T0 + i))
+        self.assertRaised(alerts, 'PORT-SCAN', 'MEDIUM')
+
+    def test_a_scan_for_databases_and_remote_desktops(self):
+        """Sixteen service ports above 1023, eight on each of two servers."""
+        ids, alerts = defects.engine()
+        for i, port in enumerate(defects.SERVICES_ABOVE_1023):
+            ids.inspect_packet(tcp(EVIL, 40000 + i, (NAS, HA)[i % 2], port, flags='S',
+                                   ts=T0 + i))
+        self.assertRaised(alerts, 'PORT-SCAN', 'MEDIUM')
+
     def test_a_port_scan_between_link_local_addresses(self):
         """Through the real noise skip, which used to end inspection for any
         fe80:: address."""
@@ -944,6 +965,42 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
                 for i in range(2, 255):
                     ids.inspect_packet(syn(PC, f'192.168.10.{i}', port, t + 5 + i * 0.01))
         self.assertEqual([a.rule_id for a in alerts if a.rule_id.endswith('-SWEEP')], [])
+
+    def test_a_vpn_reaching_twenty_peers_behind_one_nat(self):
+        """The nine HIGH "Port Scan Detected" of the third review, with more
+        peers: scans of high ports alert now, and this must not be one."""
+        ids, alerts = defects.engine()
+        ports = [3306, 3389, 8080] + [20011 + i * 1777 for i in range(17)]
+        for i, port in enumerate(ports):
+            ids.inspect_packet(udp(PC, 41641, '45.60.10.114', port, ts=T0 + i))
+        for port in (53, 123, 1900, 5351):
+            ids.inspect_packet(udp(PC, 50000 + port, GATEWAY, port, ts=T0 + 30))
+        self.assertNotIn('PORT-SCAN', [a.rule_id for a in alerts])
+
+    def test_a_server_answering_its_client_on_many_ports(self):
+        """Home Assistant answering forty connections from this PC, seen with
+        their handshakes and joined mid-way."""
+        for server in (8123, 0):
+            ids, alerts = defects.engine()
+            for i in range(40):
+                for flags in ('SA', 'PA'):
+                    ids.inspect_packet(tcp(HA, 8123, PC, 1024 + i * 331, flags=flags,
+                                           server=server, ts=T0 + i))
+            self.assertNotIn('PORT-SCAN', [a.rule_id for a in alerts])
+
+    def test_a_page_of_services_on_one_server(self):
+        """Ten connections to ten services on one host, and a minute of the
+        usual traffic elsewhere."""
+        ids, alerts = defects.engine()
+        for i, port in enumerate((3000, 5000, 7878, 8080, 8096, 8123, 8989, 9000, 19999,
+                                  32400)):
+            ids.inspect_packet(tcp(PC, 50000 + i, NAS, port, flags='S', server=port, ts=T0 + i))
+        for port in (80, 443, 853, 993, 5228):
+            ids.inspect_packet(tcp(PC, 51000 + port, '45.60.10.114', port, flags='S',
+                                   server=port, ts=T0 + 20))
+        for port in (53, 123):
+            ids.inspect_packet(udp(PC, 52000 + port, GATEWAY, port, ts=T0 + 21))
+        self.assertNotIn('PORT-SCAN', [a.rule_id for a in alerts])
 
     def test_discovery_and_its_ports_on_the_local_network(self):
         """What the noise skip is for, through the real one: ten minutes of

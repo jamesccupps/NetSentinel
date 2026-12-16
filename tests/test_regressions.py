@@ -699,9 +699,9 @@ class TestPortScanDetection(unittest.TestCase):
         self.alerts = []
         self.ids = IDSEngine(fresh_config(), alert_callback=self.alerts.append)
 
-    def _probe(self, port):
+    def _probe(self, port, flags='S'):
         return pkt(src_ip='203.0.113.9', dst_ip='192.168.1.50', src_port=44444,
-                   dst_port=port, protocol='TCP', flags='S', length=60)
+                   dst_port=port, protocol='TCP', flags=flags, length=60)
 
     def _fired(self):
         return bool([a for a in self.alerts if a.rule_id == 'PORT-SCAN'])
@@ -714,8 +714,15 @@ class TestPortScanDetection(unittest.TestCase):
     def test_ephemeral_only_is_not_a_scan(self):
         """A server answering many clients hits only high ports."""
         for port in range(40000, 40030):
-            self.ids.inspect_packet(self._probe(port))
+            self.ids.inspect_packet(self._probe(port, flags='SA'))
         self.assertFalse(self._fired())
+
+    def test_connection_attempts_to_high_ports_are_a_scan(self):
+        """The answers above used to be sent here as bare SYNs, which no answer
+        is, and the rule agreed: a scan of the ports from 1024 up never alerted."""
+        for port in range(40000, 40030):
+            self.ids.inspect_packet(self._probe(port))
+        self.assertTrue(self._fired())
 
     def test_high_volume_on_few_ports_is_not_a_scan(self):
         for port in [80, 443] * 40:

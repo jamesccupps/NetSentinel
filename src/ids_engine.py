@@ -85,6 +85,14 @@ _COMMON_SERVICE_PORTS = frozenset({
     8443, 8888, 9090, 27017,
 })
 
+# Ports above 1023 that well-known services listen on: databases, remote
+# desktops and shells, management interfaces. A scan for services looks for
+# these as it does for the ports below 1024.
+_HIGH_SERVICE_PORTS = frozenset({
+    1433, 1521, 1723, 2049, 2375, 3306, 3389, 5432, 5900, 5985, 5986, 6379,
+    8080, 8443, 9200, 11211, 27017,
+})
+
 # Standard outbound ports where local machines legitimately open many connections
 _STANDARD_OUTBOUND_PORTS = frozenset({80, 443, 8080, 8443, 27015, 27016, 27017, 27018})
 
@@ -336,13 +344,14 @@ class SlidingPortWindow:
     __slots__ = ('_events', '_port_counts', '_window', '_max_events')
 
     def __init__(self, window_sec, max_events=2000):
-        self._events = deque()          # (timestamp, port, dst_ip), oldest first
+        self._events = deque()          # (timestamp, port, dst_ip, attempt), oldest first
         self._port_counts = Counter()   # port -> occurrences still inside the window
         self._window = window_sec
         self._max_events = max_events
 
-    def add(self, timestamp, port, dst_ip):
-        self._events.append((timestamp, port, dst_ip))
+    def add(self, timestamp, port, dst_ip, attempt=False):
+        """`attempt`: the packet opens a TCP connection (a SYN without ACK)."""
+        self._events.append((timestamp, port, dst_ip, attempt))
         self._port_counts[port] += 1
         self._evict(timestamp)
 
@@ -352,7 +361,7 @@ class SlidingPortWindow:
         # Time-based eviction, then a hard cap so a burst cannot grow this without
         # bound before the window advances.
         while events and (events[0][0] < cutoff or len(events) > self._max_events):
-            _, port, _ = events.popleft()
+            port = events.popleft()[1]
             if self._port_counts[port] <= 1:
                 del self._port_counts[port]
             else:
@@ -368,7 +377,7 @@ class SlidingPortWindow:
 
     def destinations(self):
         """Distinct destinations in the window. Only called when an alert fires."""
-        return {dst for _, _, dst in self._events if dst}
+        return {event[2] for event in self._events if event[2]}
 
     def ports_per_destination(self):
         """
@@ -376,10 +385,20 @@ class SlidingPortWindow:
         on its targets; peer-to-peer and voice apps reach many peers on one or
         two ports each, which adds up to many ports but few per peer.
         """
-        per_dst = {}
-        for _, port, dst in self._events:
+        return self.per_destination()[0]
+
+    def per_destination(self):
+        """
+        (destination -> the distinct ports it received, destination -> those
+        of them it was sent a connection attempt on). An attempt is the one
+        packet that is never a reply, whatever port it comes from or goes to.
+        """
+        per_dst, attempted = {}, {}
+        for _, port, dst, attempt in self._events:
             per_dst.setdefault(dst, set()).add(port)
-        return per_dst
+            if attempt:
+                attempted.setdefault(dst, set()).add(port)
+        return per_dst, attempted
 
     @property
     def last_seen(self):
@@ -1373,8 +1392,10 @@ class IDSEngine:
         # Key exclusions to avoid false positives:
         #   - Server response traffic: a DNS server (src_port 53) sending replies to
         #     many ephemeral dst_ports is NOT a scan — it's answering queries.
-        #   - Ephemeral-only: if ALL "scanned" ports are >= 1024, the source is a
-        #     server responding to client connections, not probing for services.
+        #   - Ephemeral-only: where ALL the ports a host received are >= 1024 and
+        #     the packets could be replies, the source is a server responding to
+        #     client connections, not probing for services. Connection attempts
+        #     cannot be replies, and are judged on their own (below).
         #   - Single-service fan-out: a device responding on one service port (8008,
         #     8009, 80, 443) to many clients' ephemeral ports is normal.
         #   - Spread over many peers: peer-to-peer and voice apps reach dozens of
@@ -1385,19 +1406,26 @@ class IDSEngine:
             # Don't track as "scanning" if src is sending FROM a well-known service
             # port — that's response traffic, not reconnaissance. Nor when the
             # handshake says the destination is the client (capture.TcpRoles).
+            # A SYN without ACK opens a connection and is never a reply: taken
+            # for one by its source port, a scan sent from port 53 (nmap -g 53)
+            # was not counted at all.
             server = getattr(pkt_info, 'server_port', 0)
             initiator = getattr(pkt_info, '_initiator', 0) if self.sensor is not None else 0
+            flags = pkt_info.flags or ''
+            attempt = pkt_info.protocol == 'TCP' and 'S' in flags and 'A' not in flags
             if initiator:
                 # A sensor knows which end started each connection: only what
                 # that end sends counts, and never a reply (src/sensor.py).
                 src_is_service_response = initiator < 0
+            elif attempt:
+                src_is_service_response = False
             else:
                 src_is_service_response = (pkt_info.src_port in _COMMON_SERVICE_PORTS
                                            or server not in (0, pkt_info.dst_port))
 
             if not src_is_service_response:
                 window = self._port_access[pkt_info.src_ip]
-                window.add(now, pkt_info.dst_port, pkt_info.dst_ip)
+                window.add(now, pkt_info.dst_port, pkt_info.dst_ip, attempt)
                 unique_ports = window.unique_ports
 
                 if unique_ports >= self.port_scan_threshold:
@@ -1408,10 +1436,23 @@ class IDSEngine:
                     # Both are judged on the same host. Across hosts, Tailscale
                     # reaching three peers behind one NAT, each on its own high
                     # port, plus DNS to the router and HTTPS elsewhere, was a scan.
-                    per_dst = window.ports_per_destination()
+                    per_dst, attempted = window.per_destination()
                     needed = max(2, self.port_scan_threshold // 2)
                     probed = {d: p for d, p in per_dst.items()
                               if len(p) >= needed and min(p) < 1024}
+                    # That test never saw a scan of the ports from 1024 up, nor
+                    # one for MySQL, RDP, VNC and the like. Only connection
+                    # attempts are judged without a port below 1024: one host
+                    # sent them on as many ports as make a scan, or on half as
+                    # many with service ports among them. Two, since a peer
+                    # behind a NAT can be on any one port. A VPN's UDP to its
+                    # peers and a server's answers are not attempts.
+                    for d, tried in attempted.items():
+                        if d not in probed and (
+                                len(tried) >= self.port_scan_threshold
+                                or (len(tried) >= needed
+                                    and len(tried & _HIGH_SERVICE_PORTS) >= 2)):
+                            probed[d] = per_dst[d]
 
                     if probed:
                         # One alert per scanner, about its main target. The count
