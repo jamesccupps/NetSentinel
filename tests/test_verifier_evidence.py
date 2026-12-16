@@ -9,7 +9,10 @@ made up, and no program is ever really checked: the process verifier is a stub.
 
 import os
 import sys
+import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(1, os.path.dirname(os.path.abspath(__file__)))  # tests/, for _test_support
@@ -147,6 +150,67 @@ def verdict_of(alert):
 
 def reasons(alert):
     return ' '.join(alert.evidence['alert_verification']['reasoning'])
+
+
+SIGNED_MICROSOFT = {'signed': True, 'valid': True, 'publisher': 'Microsoft Corporation'}
+SIGNED_GOOGLE = {'signed': True, 'valid': True, 'publisher': 'Google LLC'}
+NOT_SIGNED = {'signed': False, 'valid': False, 'publisher': ''}
+SYSTEM32, PROGRAM_FILES, TEMP = ({'is_system_dir': True}, {'is_program_dir': True},
+                                 {'is_suspicious_dir': True})
+
+
+def program_checker(case, signature, location):
+    """The real process verifier, with what it would learn from PowerShell and
+    the file system answered here, and a made-up file for it to hash: (verifier,
+    path). No signature is really checked, no program is run, and nothing is
+    kept as known-good for the tests that share this data folder."""
+    from src.process_verify import ProcessVerifier
+    handle, exe = tempfile.mkstemp(suffix='.exe')
+    os.write(handle, os.urandom(32))
+    os.close(handle)
+    case.addCleanup(os.remove, exe)
+    verifier = ProcessVerifier(reset_config())
+    for method, answer in (('_check_signature', signature), ('_check_location', location),
+                           ('_get_file_metadata', {'age_days': 400}),
+                           ('_add_known_good', None)):
+        patcher = mock.patch.object(verifier, method, return_value=answer)
+        patcher.start()
+        case.addCleanup(patcher.stop)
+    return verifier, exe
+
+
+def checked_connection(case, process, signature, location, rule='IOC-ACTIVE-THREAT',
+                       feed=None, ids=None, remote_port=443, local_port=51000):
+    """An alert about process's open connection to the listed address, after
+    the verifier has been over it."""
+    from src.alert_verify import AlertVerifier
+    from src.ids_engine import Alert
+    checker, exe = program_checker(case, signature, location)
+    alert = Alert(rule, 'CRITICAL', 'Active Connection to Threat Intel IP', 'd', evidence={
+        'remote_ip': C2, 'remote_port': remote_port, 'local_port': local_port,
+        'process': process, 'pid': 0, 'executable': exe,
+        'threat_feed': 'feodo_c2', 'threat_category': 'Botnet C2'})
+    verifier = AlertVerifier(reset_config(), threat_intel=feed or _Feed(),
+                             process_verifier=checker)
+    verifier.verify_alert(alert, ids_engine=ids)
+    return alert
+
+
+def scanner_list():
+    """A feed of hosts seen attacking (CINS, DShield) that names the address."""
+    feed = _Feed()
+    feed.check_ip = lambda ip: ({'feed': 'cins_army', 'category': 'Active Attacker',
+                                 'description': 'x', 'attacker_feed': True}
+                                if ip == C2 else None)
+    return feed
+
+
+def shared_edge():
+    """An engine that knows the address as one of Cloudflare's published ones."""
+    from src.cloud_ranges import CloudRanges
+    ranges = CloudRanges({'providers': {'cloudflare': {'kind': 'cdn',
+                                                       'v4': ['203.0.113.0/24']}}})
+    return SimpleNamespace(cloud_ranges=ranges, edge_network=lambda ip: None)
 
 
 def raised(alerts, rule):
@@ -324,6 +388,84 @@ class TestWhereAnUploadWent(unittest.TestCase):
         alert = checked_upload('Unknown', 150, 'www.dropbox.com')
         self.assertIn('known service', reasons(alert))
         self.assertIn('Not lowered', reasons(alert))
+
+
+class TestAConnectionToAListedAddress(unittest.TestCase):
+    """IOC-ACTIVE-THREAT, a connection open to a feed-listed address, was judged
+    only by the program file's signature and folder: rundll32.exe in System32
+    was "[FALSE POSITIVE]" LOW at 90%, and so were PowerShell, mshta and a
+    browser. A signature says who made a program, not where it should connect."""
+
+    def open_connection(self, process, signature, location, **kw):
+        return checked_connection(self, process, signature, location, **kw)
+
+    def test_a_signed_program_that_runs_other_peoples_code_gets_no_credit(self):
+        for process in ('rundll32.exe', 'powershell.exe', 'mshta.exe', 'regsvr32.exe',
+                        'MSBuild.exe', 'certutil.exe', 'bitsadmin.exe', 'curl.exe',
+                        'wscript.exe'):
+            with self.subTest(process=process):
+                alert = self.open_connection(process, SIGNED_MICROSOFT, SYSTEM32)
+                self.assertEqual(alert.evidence['verification']['verdict'], 'VERIFIED_SAFE',
+                                 'the file itself is what it says it is')
+                self.assertEqual(verdict_of(alert), 'LIKELY_THREAT')
+                self.assertEqual(sev(alert), 'CRITICAL')
+                self.assertIn('LIKELY THREAT', alert.title)
+
+    def test_a_signed_browser_explains_nothing_about_the_connection(self):
+        alert = self.open_connection('chrome.exe', SIGNED_GOOGLE, PROGRAM_FILES)
+        self.assertEqual(verdict_of(alert), 'INCONCLUSIVE')
+        self.assertEqual(sev(alert), 'CRITICAL')
+        self.assertEqual(alert.title, 'Active Connection to Threat Intel IP')
+        self.assertIn('Google LLC', reasons(alert), 'who made it is still shown')
+        self.assertIn('not where it should connect', reasons(alert))
+
+    def test_an_unsigned_program_in_a_temp_folder_is_still_a_threat(self):
+        alert = self.open_connection('svch0st.exe', NOT_SIGNED, TEMP)
+        self.assertIn(verdict_of(alert), ('LIKELY_THREAT', 'VERIFIED_THREAT'))
+        self.assertEqual(sev(alert), 'CRITICAL')
+
+    def test_the_rules_about_the_program_itself_are_judged_as_before(self):
+        """A listening port and a tool's name are about the program, which its
+        signature does speak to."""
+        alert = self.open_connection('svchost.exe', SIGNED_MICROSOFT, SYSTEM32,
+                                     rule='IOC-LISTEN-PORT')
+        self.assertEqual(verdict_of(alert), 'FALSE_POSITIVE')
+
+    # What may still lower it: what is known about the listing, as the engine's
+    # own rule for packets to a listed address already has it.
+
+    def test_a_list_of_scanners_naming_a_shared_edge_this_pc_called(self):
+        """Discord's servers on Cloudflare addresses that are on the CINS list:
+        the packet rule does not alert on them at all."""
+        alert = self.open_connection('Discord.exe', NOT_SIGNED, {}, feed=scanner_list(),
+                                     ids=shared_edge())
+        self.assertEqual(verdict_of(alert), 'LIKELY_FALSE_POSITIVE')
+        self.assertEqual(sev(alert), 'LOW')
+        self.assertIn('cloudflare', reasons(alert).lower())
+
+    def test_a_listed_scanner_connected_to_this_pc_is_not_lowered(self):
+        alert = self.open_connection('sshd.exe', SIGNED_MICROSOFT, SYSTEM32,
+                                     feed=scanner_list(), ids=shared_edge(),
+                                     remote_port=50222, local_port=22)
+        self.assertEqual(sev(alert), 'CRITICAL')
+        self.assertNotIn('FALSE_POSITIVE', verdict_of(alert))
+
+    def test_a_c2_listing_on_a_shared_edge_is_not_lowered(self):
+        alert = self.open_connection('chrome.exe', SIGNED_GOOGLE, PROGRAM_FILES,
+                                     ids=shared_edge())
+        self.assertEqual(sev(alert), 'CRITICAL')
+
+    def test_a_c2_listed_on_another_port_is_another_service(self):
+        feed = _Feed()
+        feed.check_ip = lambda ip: ({'feed': 'threatfox', 'category': 'Botnet C2',
+                                     'description': 'x', 'ports': {8443}}
+                                    if ip == C2 else None)
+        other = self.open_connection('chrome.exe', SIGNED_GOOGLE, PROGRAM_FILES, feed=feed)
+        self.assertEqual(verdict_of(other), 'LIKELY_FALSE_POSITIVE')
+        self.assertIn('8443', reasons(other))
+        same = self.open_connection('chrome.exe', SIGNED_GOOGLE, PROGRAM_FILES, feed=feed,
+                                    remote_port=8443)
+        self.assertEqual(sev(same), 'CRITICAL')
 
 
 if __name__ == '__main__':

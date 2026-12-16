@@ -93,6 +93,16 @@ UPLOAD_TOOLS = {
     'python.exe', 'pythonw.exe', 'wget.exe', 'nc.exe', 'ncat.exe',
 }
 
+# Programs that run whatever they are handed: a script, a DLL, a project file,
+# an installer from a URL. The file is its publisher's and its signature
+# verifies, which says nothing about the code it is running or where that code
+# connects.
+CODE_RUNNERS = UPLOAD_TOOLS | {
+    'msbuild.exe', 'installutil.exe', 'regasm.exe', 'regsvcs.exe', 'msiexec.exe',
+    'wmic.exe', 'cmstp.exe', 'odbcconf.exe', 'forfiles.exe', 'hh.exe',
+    'java.exe', 'javaw.exe', 'node.exe', 'wsl.exe', 'bash.exe',
+}
+
 
 def _common_name(subject):
     """'Tailscale Inc.' from 'CN=Tailscale Inc., O=Tailscale Inc., C=CA'; else the whole."""
@@ -201,7 +211,7 @@ class AlertVerifier:
                 verdict_info = self._verify_ml_anomaly(alert, evidence)
             elif rule in ('IOC-SUSPICIOUS-PROC', 'IOC-PROC-NAME',
                           'IOC-LISTEN-PORT', 'IOC-ACTIVE-THREAT'):
-                verdict_info = self._verify_ioc_process(alert, evidence)
+                verdict_info = self._verify_ioc_process(alert, evidence, ids_engine)
             elif rule == 'ARP-SPOOF':
                 verdict_info = self._verify_arp_spoof(alert, evidence)
             elif rule in ('SYN-FLOOD', 'ICMP-FLOOD'):
@@ -940,7 +950,7 @@ class AlertVerifier:
     # ═══════════════════════════════════════════════════════════════
     # IOC PROCESS
     # ═══════════════════════════════════════════════════════════════
-    def _verify_ioc_process(self, alert, evidence):
+    def _verify_ioc_process(self, alert, evidence, ids_engine=None):
         """Delegates to ProcessVerifier for deep process analysis."""
         if self.process_verifier:
             self.process_verifier.verify_alert(alert)
@@ -948,6 +958,8 @@ class AlertVerifier:
             pv_verdict = pv.get('verdict', '')
 
             from src.process_verify import Verdict
+            if alert.rule_id == 'IOC-ACTIVE-THREAT':
+                return self._verify_active_threat(evidence, pv, ids_engine)
             if pv_verdict == Verdict.VERIFIED_SAFE:
                 return {'verdict': AlertVerdict.FALSE_POSITIVE, 'confidence': 0.9,
                         'reasoning': [pv.get('summary', 'Verified safe')],
@@ -965,9 +977,86 @@ class AlertVerifier:
                         'reasoning': [pv.get('summary', 'Suspicious indicators')],
                         'summary': pv.get('summary', '')}
 
+        if alert.rule_id == 'IOC-ACTIVE-THREAT':
+            return self._verify_active_threat(evidence, {}, ids_engine)
         return {'verdict': AlertVerdict.INCONCLUSIVE, 'confidence': 0.3,
                 'reasoning': ['Could not fully verify process'],
                 'summary': 'Process verification incomplete'}
+
+    def _verify_active_threat(self, evidence, pv, ids_engine):
+        """
+        A connection open to a feed-listed address. It was judged like the
+        rules about a program itself, by the program file's signature and
+        folder, so rundll32.exe in System32 was "[FALSE POSITIVE]" LOW at 90%,
+        and so were PowerShell, mshta and any browser. A signature says who
+        made a program, not where it should connect: it is shown, and lowers
+        nothing. A program that runs what it is handed gets no credit at all.
+        Only what is known about the listing can lower this.
+        """
+        from src.process_verify import Verdict
+        process = str(evidence.get('process') or '')
+        pv_verdict, pv_summary = pv.get('verdict', ''), pv.get('summary', '')
+        if pv_verdict == Verdict.MALICIOUS:
+            return {'verdict': AlertVerdict.VERIFIED_THREAT, 'confidence': 0.9,
+                    'reasoning': [pv_summary or 'Malicious indicators'],
+                    'summary': pv_summary}
+        if pv_verdict == Verdict.SUSPICIOUS:
+            return {'verdict': AlertVerdict.LIKELY_THREAT, 'confidence': 0.6,
+                    'reasoning': [pv_summary or 'Suspicious indicators'],
+                    'summary': pv_summary}
+        elsewhere = self._listing_about_someone_else(evidence, ids_engine)
+        if elsewhere:
+            return {'verdict': AlertVerdict.LIKELY_FALSE_POSITIVE, 'confidence': 0.6,
+                    'reasoning': [elsewhere],
+                    'summary': 'The listing is most likely about someone else at this address'}
+        if process.lower() in CODE_RUNNERS:
+            return {'verdict': AlertVerdict.LIKELY_THREAT, 'confidence': 0.7,
+                    'reasoning': [f"{process} runs whatever script or code it is handed, so "
+                                  f"its own signature says nothing about this connection"],
+                    'summary': f'{process} is connected to a listed address: find what it '
+                               f'is running'}
+        if pv_verdict in (Verdict.VERIFIED_SAFE, Verdict.LIKELY_SAFE):
+            return {'verdict': AlertVerdict.INCONCLUSIVE, 'confidence': 0.4,
+                    'reasoning': [pv_summary or 'The program itself checks out',
+                                  "That says who made the program, not where it should "
+                                  "connect: the connection still needs explaining"],
+                    'summary': 'A known program connected to a listed address'}
+        return {'verdict': AlertVerdict.INCONCLUSIVE, 'confidence': 0.3,
+                'reasoning': ['Could not fully verify process'],
+                'summary': 'Process verification incomplete'}
+
+    def _listing_about_someone_else(self, evidence, ids_engine):
+        """
+        Why a feed's entry for an open connection's address is likely not about
+        that connection, in a sentence, or None. The same two cases the engine's
+        rule for packets to a listed address does not alert on: a C2 listed
+        with its port, reached on another port; and a list of attacking hosts
+        naming a cloud's or CDN's shared address that this PC itself called.
+        """
+        remote = evidence.get('remote_ip', '')
+        if not (self.threat_intel and remote):
+            return None
+        listed = self.threat_intel.check_ip(remote)
+        if not listed:
+            return None
+        remote_port, local_port = evidence.get('remote_port'), evidence.get('local_port')
+        ports = listed.get('ports')
+        if ports and remote_port and remote_port not in ports:
+            listed_ports = ', '.join(str(p) for p in sorted(ports))
+            return (f"The feed lists {remote} for a service on port {listed_ports}; this "
+                    f"connection is to port {remote_port}, which on a hosting provider is "
+                    f"another tenant's service or the provider's own")
+        called_from_here = bool(remote_port and local_port and remote_port < local_port)
+        if listed.get('attacker_feed') and called_from_here and ids_engine is not None:
+            ranges = getattr(ids_engine, 'cloud_ranges', None)
+            provider = ranges.provider(remote) if ranges is not None else None
+            if not provider and hasattr(ids_engine, 'edge_network'):
+                provider = ids_engine.edge_network(remote)
+            if provider:
+                return (f"The feed is a list of hosts seen attacking, this PC made the "
+                        f"connection, and {remote} is {provider}'s, shared by its "
+                        f"customers: the listing is about someone else")
+        return None
 
     # ═══════════════════════════════════════════════════════════════
     # ARP SPOOFING

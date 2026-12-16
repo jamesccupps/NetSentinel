@@ -37,8 +37,11 @@ import test_sensor_mode as mirror  # noqa: E402
 from test_snmp_community import snmp, sweep  # noqa: E402
 from test_third_review import T0, DAY, http_get, tcp, udp  # noqa: E402
 from test_upload_history import engine as upload_engine, exfil, upload  # noqa: E402
-from test_verifier_evidence import (GOOGLE, MICROSOFT, UNSIGNED, checked_upload,  # noqa: E402
-                                    connect, engine as cloud_engine, resolve)
+from test_verifier_evidence import (GOOGLE, MICROSOFT, NOT_SIGNED, PROGRAM_FILES,  # noqa: E402
+                                    SIGNED_GOOGLE, SIGNED_MICROSOFT, SYSTEM32, UNSIGNED,
+                                    checked_connection, checked_upload, connect,
+                                    engine as cloud_engine, resolve, scanner_list,
+                                    shared_edge)
 
 PC = '192.168.10.32'
 GATEWAY = '192.168.10.1'
@@ -440,6 +443,17 @@ class TestAttacksStillAlert(unittest.TestCase):
         self.assertRaised(verified(alerts), 'THREAT-INTEL-IP', 'CRITICAL',
                           title='Known Malicious IP')
 
+    def test_a_script_host_with_a_connection_open_to_a_c2_server(self):
+        """"[FALSE POSITIVE]" LOW at 90%: rundll32.exe is Microsoft's and in
+        System32, which says nothing about what it was handed to run. The same
+        for a browser, whose signature says who made it."""
+        for process, signature, folder in (('rundll32.exe', SIGNED_MICROSOFT, SYSTEM32),
+                                           ('powershell.exe', SIGNED_MICROSOFT, SYSTEM32),
+                                           ('chrome.exe', SIGNED_GOOGLE, PROGRAM_FILES)):
+            with self.subTest(process=process):
+                alert = checked_connection(self, process, signature, folder)
+                self.assertRaised([alert], 'IOC-ACTIVE-THREAT', 'CRITICAL')
+
     def test_an_exposure_back_after_it_was_marked_fixed(self):
         pipeline = _Pipeline()
         pipeline.feed(ha_token_request())
@@ -574,6 +588,13 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
         [blocked] = app.raised
         self.assertEqual(blocked.severity, 'LOW')
         self.assertEqual(blocked.evidence['alert_verification']['verdict'], 'LIKELY_FALSE_POSITIVE')
+
+    def test_a_connection_open_to_a_shared_edge_on_a_list_of_scanners(self):
+        """The same Cloudflare addresses on the CINS list, found by the check of
+        connections already open when monitoring starts."""
+        alert = checked_connection(self, 'Discord.exe', NOT_SIGNED, {}, feed=scanner_list(),
+                                   ids=shared_edge())
+        self.assertEqual(sev(alert), 'LOW')
 
     def test_a_path_monitor_mapping_its_routes(self):
         """56 HIGH "ICMP Flood" and two CRITICAL "SYN Flood" in two hours on 11-12:
