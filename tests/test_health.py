@@ -97,7 +97,7 @@ class TestSavesThatFail(_CleanSaves):
         self.assertEqual(config_module.save_failures(min_age=0), [])
 
 
-class TestTheVault(unittest.TestCase):
+class TestTheVault(_CleanSaves):
 
     def test_a_read_only_vault_is_a_problem(self):
         vault = SimpleNamespace(get_stats=lambda: {'read_only': True})
@@ -124,7 +124,7 @@ def _stats(t0, captured, driver=None, cap=0, queue=0, sampled=0, shed=0, pps=200
             'packets_sampled_out': sampled, 'packets_shed': shed, 'max_pps': pps}
 
 
-class TestPacketsLost(unittest.TestCase):
+class TestPacketsLost(_CleanSaves):
 
     def test_loss_by_cause(self):
         loss = presentation.packet_loss(_stats(1.0, 1000, driver=0),
@@ -166,7 +166,7 @@ class TestPacketsLost(unittest.TestCase):
         self.assertEqual(app._packet_loss(later, now=now + 400), '')
 
 
-class TestCaptureGaveUp(unittest.TestCase):
+class TestCaptureGaveUp(_CleanSaves):
 
     def test_the_watchdog_giving_up_is_said_once_and_shown(self):
         import threading
@@ -190,7 +190,7 @@ class TestCaptureGaveUp(unittest.TestCase):
         self.assertIn('Packet capture stopped', app.problems()[0])
 
 
-class TestDiskAndNotifications(unittest.TestCase):
+class TestDiskAndNotifications(_CleanSaves):
 
     def test_little_free_space_where_captures_go(self):
         app = _bare_app()
@@ -277,7 +277,7 @@ class TestHealthRows(_CleanSaves):
         self.assertIn(('Start at sign-in', 'Off'), [row[:2] for row in health['rows']])
 
 
-class TestNotificationsOnTheThreatDataPage(unittest.TestCase):
+class TestNotificationsOnTheThreatDataPage(_CleanSaves):
     """G4: a row like VirusTotal's: off, or on with what it last did. No
     address, no key."""
 
