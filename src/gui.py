@@ -138,6 +138,9 @@ PCAP_ALERTS_SHOWN = 2000
 # How often alerts heard from other threads are added to the window (ms).
 ALERT_BATCH_MS = 500
 
+# How often the window runs what other threads handed it (MainThreadCalls).
+UI_CALLS_MS = 100
+
 # The Forensics Vault's services list shows at most this many.
 SERVICES_SHOWN = 300
 
@@ -158,6 +161,68 @@ class _Choice:
 
     def get(self):
         return self._values.get(self._var.get(), self._var.get())
+
+
+class MainThreadCalls:
+    """
+    Work other threads hand to the window, run on the Tk thread when the window
+    drains it (run_pending, on a timer). Tk is not thread-safe, and
+    `root.after` from a worker is a Tk call too: a folder scan made one per
+    alert, 20,000 of them for a big folder. No Tk in here, so any thread may
+    call call, gather and latest.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._pending = deque()     # [key, fn, args, items]
+        self._open = {}             # key -> its entry still waiting in _pending
+
+    def call(self, fn, *args):
+        """Run fn(*args) on the Tk thread, in turn."""
+        with self._lock:
+            self._pending.append([None, fn, args, None])
+
+    def gather(self, key, fn, item):
+        """
+        Collect items for one fn(items) call: a flood of alerts becomes one batch.
+        The batch keeps its place among other calls; an item that comes after a
+        later call starts a new batch, so nothing runs out of order.
+        """
+        with self._lock:
+            entry = self._open.get(key)
+            if entry is None or entry is not (self._pending[-1] if self._pending else None):
+                entry = [key, fn, (), []]
+                self._pending.append(entry)
+                self._open[key] = entry
+            entry[3].append(item)
+
+    def latest(self, key, fn, *args):
+        """Run fn(*args) on the Tk thread; a newer one for the same key, still
+        waiting, replaces it (progress text: only the newest is worth showing)."""
+        with self._lock:
+            entry = self._open.get(key)
+            if entry is not None and entry[3] is None:
+                entry[1], entry[2] = fn, args
+                return
+            entry = [key, fn, args, None]
+            self._pending.append(entry)
+            self._open[key] = entry
+
+    def run_pending(self):
+        """On the Tk thread: run what is waiting. What those calls hand over in
+        turn waits for the next drain. Returns how many ran."""
+        with self._lock:
+            entries, self._pending = self._pending, deque()
+            self._open.clear()
+        for _key, fn, args, items in entries:
+            try:
+                if items is None:
+                    fn(*args)
+                else:
+                    fn(items)
+            except Exception as e:      # one failure must not stop the others
+                logger.error("Window update from another thread failed: %s", e)
+        return len(entries)
 
 
 # ─── Mouse wheel ───────────────────────────────────────────────────────────────
@@ -858,6 +923,8 @@ class NetSentinelGUI:
         self._lifecycle_was_start = False
         # Alerts from other threads wait here; _drain_alerts adds them a batch at a time.
         self._pending_alerts = deque()
+        # Everything else other threads hand the window (MainThreadCalls).
+        self._ui = MainThreadCalls()
         self._alert_actions = AlertActions(app, open_vault=self._open_alert_in_vault)
         # gui.max_log_lines was declared in config but never read.
         self._max_log_lines = max(20, int(
@@ -871,6 +938,7 @@ class NetSentinelGUI:
         # Register alert listener
         self.app.alert_manager.register_listener(self._on_new_alert)
         self.root.after(ALERT_BATCH_MS, self._drain_alerts)
+        self.root.after(UI_CALLS_MS, self._run_ui_calls)
 
         # The tray icon. With it, closing the window hides it and monitoring
         # carries on; without one (no library, no tray on this desktop), closing
@@ -1727,10 +1795,7 @@ class NetSentinelGUI:
         self._pcap_batch = batch
 
         def on_alert(alert):
-            try:
-                self.root.after(0, self._pcap_add_alert, alert)
-            except Exception:
-                pass
+            self._ui.gather('pcap-alerts', self._pcap_add_alerts, alert)
 
         def on_progress(index, total, name):
             batch.update(index=index, total=total, name=name)
@@ -1743,10 +1808,7 @@ class NetSentinelGUI:
                 logger.error("Batch scan failed: %s", e)
                 report = {'error': str(e)}
             batch['running'] = False
-            try:
-                self.root.after(0, self._pcap_show_batch, report)
-            except Exception:
-                pass
+            self._ui.call(self._pcap_show_batch, report)
 
         threading.Thread(target=run, daemon=True, name="PcapBatchScan").start()
         self._pcap_update_progress()
@@ -1873,18 +1935,12 @@ class NetSentinelGUI:
 
         # Start analysis in background
         def on_alert(alert):
-            """Add alert to GUI as it's found."""
-            try:
-                self.root.after(0, self._pcap_add_alert, alert)
-            except Exception:
-                pass
+            """From the analysis thread, as each alert is found."""
+            self._ui.gather('pcap-alerts', self._pcap_add_alerts, alert)
 
         def on_done(result):
-            """Called when analysis completes."""
-            try:
-                self.root.after(0, self._pcap_show_results, result)
-            except Exception:
-                pass
+            """From the analysis thread, when it is done."""
+            self._ui.call(self._pcap_show_results, result)
 
         self.app.pcap_analyzer.analyze_file_async(filepath, callback=on_alert, done_callback=on_done)
 
@@ -1913,12 +1969,13 @@ class NetSentinelGUI:
                 text="Scan complete" if batch else analyzer.progress_text)
             self._pcap_set_busy(False)
 
-    def _pcap_add_alert(self, alert):
-        """Add a single alert to the PCAP results panel."""
+    def _pcap_add_alerts(self, alerts):
+        """Add the alerts a scan found since the last batch to its results."""
         # A big folder can raise thousands. The table keeps the first
         # PCAP_ALERTS_SHOWN; the report and Export Results have every one.
-        if len(self._pcap_alerts) < PCAP_ALERTS_SHOWN:
-            self._pcap_alerts.add([alert.to_dict()], at_top=False)
+        room = PCAP_ALERTS_SHOWN - len(self._pcap_alerts)
+        if room > 0:
+            self._pcap_alerts.add([a.to_dict() for a in alerts[:room]], at_top=False)
 
     def _pcap_show_results(self, result):
         """Display final analysis results."""
@@ -3025,6 +3082,11 @@ class NetSentinelGUI:
         _drain_alerts picks it up on the main thread."""
         self._pending_alerts.append(alert)
 
+    def _run_ui_calls(self):
+        """What other threads handed the window, run here on the Tk thread."""
+        self._ui.run_pending()
+        self.root.after(UI_CALLS_MS, self._run_ui_calls)
+
     def _drain_alerts(self):
         """
         Add the alerts that arrived since the last call, in one go, twice a second.
@@ -4035,7 +4097,7 @@ class NetSentinelGUI:
 
         def work():
             info = updater.check()
-            self.root.after(0, done, info)
+            self._ui.call(done, info)
 
         def done(info):
             self._sync_update_notice()
@@ -4095,8 +4157,14 @@ class NetSentinelGUI:
         tk.Button(buttons, text="Later", font=('Segoe UI', 9), relief='flat', padx=12,
                   command=win.destroy).pack(side='right')
 
+        def show(text):
+            try:
+                status.config(text=text)
+            except tk.TclError:
+                pass                # the dialog was closed
+
         def say(text):
-            self.root.after(0, lambda: status.config(text=text))
+            self._ui.latest('update-status', show, text)
 
         def work():
             try:
@@ -4108,13 +4176,16 @@ class NetSentinelGUI:
                 # was caught).
                 updater.hand_over(path, monitor=self.app.is_monitoring)
             except Exception as e:
-                self.root.after(0, failed, str(e) or e.__class__.__name__)
+                self._ui.call(failed, str(e) or e.__class__.__name__)
                 return
-            self.root.after(0, finish)
+            self._ui.call(finish)
 
         def failed(message):
-            status.config(text=message, fg=COLORS['red'])
-            install.config(state='normal')
+            try:
+                status.config(text=message, fg=COLORS['red'])
+                install.config(state='normal')
+            except tk.TclError:
+                pass                # the dialog was closed
 
         def finish():
             self._statusbar_text.config(text=f"Updating to {info.version}...")
