@@ -50,6 +50,12 @@ def collect(app):
             rows.append(verifier.virustotal_status())
         except Exception as e:
             logger.debug("VirusTotal status unavailable: %s", e)
+    notifier = getattr(app, 'notifier', None)
+    if notifier is not None:
+        try:
+            rows.append(notifications(notifier.status()))
+        except Exception as e:
+            logger.debug("Notification status unavailable: %s", e)
     rows.extend(_bundled())
     return rows
 
@@ -61,6 +67,33 @@ def when(updated):
     if isinstance(updated, (int, float)):
         return datetime.fromtimestamp(updated).strftime('%Y-%m-%d %H:%M')
     return str(updated)
+
+
+def notifications(status):
+    """
+    Alerts sent to a webhook or by email (src/notify.py), as a row: off, or
+    on with what it last did. Notifier.status() names its channels and never
+    an address or a key, and neither does this row: a failure said only in
+    the log went unseen while alerts stopped arriving.
+    """
+    row = {'name': 'notifications', 'category': 'Alerts',
+           'description': 'Notifications - Alerts sent to a webhook or by email',
+           'updated': status.get('last_sent') or None, 'entries': status.get('sent', 0),
+           'refresh_hours': None}
+    if not status.get('enabled'):
+        return dict(row, state='off', note='Off in settings (notify.enabled).')
+    channels = status.get('channels') or []
+    if not channels:
+        return dict(row, state='waiting', note='On, but no webhook or email address is set.')
+    counts = (f"{status.get('sent', 0)} sent, {status.get('failed', 0)} failed"
+              + (f", {status['held_back']} held back by the hourly limit"
+                 if status.get('held_back') else '') + ' since NetSentinel started.')
+    which = f"{status.get('min_severity', 'HIGH')} and above, by {' and '.join(channels)}"
+    if status.get('last_error'):
+        return dict(row, state='failed', note=(
+            f"The last one failed ({str(status['last_error'])[:160]}). {counts} "
+            f"Check Settings, Notifications, and use Send test."))
+    return dict(row, state='ok', note=f"{which}. {counts}")
 
 
 def _geoip(app):

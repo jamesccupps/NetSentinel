@@ -277,5 +277,43 @@ class TestHealthRows(_CleanSaves):
         self.assertIn(('Start at sign-in', 'Off'), [row[:2] for row in health['rows']])
 
 
+class TestNotificationsOnTheThreatDataPage(unittest.TestCase):
+    """G4: a row like VirusTotal's: off, or on with what it last did. No
+    address, no key."""
+
+    def rows(self, **notify):
+        from src import data_sources
+        from src.notify import Notifier
+        values = {'notify.' + k: v for k, v in notify.items()}
+        notifier = Notifier(_Config(**values))
+        app = SimpleNamespace(notifier=notifier)
+        with mock.patch.object(data_sources, '_bundled', return_value=[]), \
+                mock.patch.object(data_sources, '_hash_lists', return_value={}), \
+                mock.patch.object(data_sources, '_geoip', return_value={}):
+            rows = data_sources.collect(app)
+        return notifier, [r for r in rows if r.get('name') == 'notifications']
+
+    def test_off(self):
+        _, [row] = self.rows()
+        self.assertEqual(row['state'], 'off')
+
+    def test_on_then_failing_never_naming_the_address(self):
+        secret = 'https://hooks.example.com/services/T000/B000/dummytoken'
+        notifier, [row] = self.rows(enabled=True, webhook_url=secret,
+                                    email_to='owner@example.com')
+        self.assertEqual(row['state'], 'ok')
+        self.assertIn('HIGH and above, by webhook and email', row['note'])
+        notifier.stats.update(sent=3, failed=1, last_sent=1_700_000_000.0,
+                              last_error='webhook: timed out')
+        from src import data_sources
+        row = data_sources.notifications(notifier.status())
+        self.assertEqual(row['state'], 'failed')
+        self.assertIn('webhook: timed out', row['note'])
+        self.assertEqual((row['entries'], row['updated']), (3, 1_700_000_000.0))
+        text = repr(row)
+        for part in ('hooks.example.com', 'dummytoken', 'owner@example.com'):
+            self.assertNotIn(part, text)
+
+
 if __name__ == '__main__':
     unittest.main()
