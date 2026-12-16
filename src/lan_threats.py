@@ -8,6 +8,9 @@ intruder moving across it. All passive: nothing here sends a packet.
   all) so traffic flows through it. The sender's MAC and the opcode come from the
   ARP payload, not the Ethernet header, which a relaying or spoofing host can
   make differ. The gateway's MAC is pinned and kept across restarts.
+- **Neighbor-advertisement spoofing.** The same over IPv6: a host claiming the
+  IPv6 router's address in neighbor advertisements. The router's MAC is pinned
+  from its router advertisements, as the gateway's is from ARP.
 - **Rogue DHCP, router advertisements and DHCPv6.** Whoever answers DHCP decides
   a client's gateway and DNS server; an unknown server is a classic redirect, and
   on IPv6 the same is done with router advertisements or DHCPv6 (mitm6).
@@ -333,7 +336,8 @@ class LanThreatMonitor:
         self._dirty = False
         self._last_save = 0.0
         self.state = {'created': time.time(), 'gateway_macs': {}, 'dhcp_servers': [],
-                      'routers': [], 'dhcpv6_servers': [], 'known_macs': {}}
+                      'routers': [], 'dhcpv6_servers': [], 'known_macs': {},
+                      'gateway6_macs': {}}
         self._load()
         # This computer is never its own gateway. Before 1.9.0 read the route table
         # properly it was taken for one, and its MAC pinned; the pin outlived the fix.
@@ -348,6 +352,10 @@ class LanThreatMonitor:
         self._arp = {}                    # ip -> {'mac', 'last', 'history': [mac...]}
         self._mac_ips = {}                # mac -> {ip: last}
         self._garp = {}                   # mac -> deque[timestamps]
+        # Neighbor advertisements: IPv6 router -> last time its pinned MAC spoke,
+        # and the claims to its address waiting for a second ({'pending': ...}).
+        self._gw6_heard = {}
+        self._nd_claims = {}
         # Name poisoning: responder -> {'names': {name: last}, 'ips': set}
         self._responders = OrderedDict()
         self._name_owners = {}            # name -> {responder ids}
@@ -444,6 +452,8 @@ class LanThreatMonitor:
                 findings.extend(self._observe_name_message(pkt, now))
         elif proto == 'ICMPv6' and pkt.icmp_type == 134:
             findings.extend(self._observe_router_advert(pkt, now))
+        elif proto == 'ICMPv6' and pkt.icmp_type == 136:
+            findings.extend(self._observe_neighbor_advert(pkt, now))
 
         if proto == 'TCP' and pkt.dst_port in LATERAL_PORTS:
             findings.extend(self._observe_lateral(pkt, now))
@@ -784,9 +794,9 @@ class LanThreatMonitor:
         ident = _norm_mac(pkt.src_mac) or pkt.src_ip
         known = set(self.state['routers'])
         pinned = {p['mac'] for p in self.state['gateway_macs'].values()}
-        if ident in known or ident in pinned or pkt.src_ip in known:
-            return []
-        if self._learning('routers', ident, now):
+        if ident in known or ident in pinned or pkt.src_ip in known or \
+                self._learning('routers', ident, now):
+            self._pin_router6(pkt.src_ip, _norm_mac(pkt.src_mac), now)
             return []
         return [self._finding(
             'ROGUE-RA', 'HIGH', 'Unknown IPv6 Router Advertisement',
@@ -800,6 +810,94 @@ class LanThreatMonitor:
              'recommendation': 'Identify the device. If IPv6 is not used here, consider '
                                'RA Guard on the switch.'},
             'MITM', key=f"ROGUE-RA:{ident}", hold=3600)]
+
+    def _pin_router6(self, ip, mac, now):
+        """
+        A router this network knows advertised from ip: pin its MAC, for the
+        neighbor-advertisement check, on first sight and across restarts, as
+        _check_gateway pins the IPv4 gateway's. A rogue one is never pinned.
+        """
+        if not ip or not _usable_mac(mac):
+            return
+        pins = self.state['gateway6_macs']
+        pin = pins.get(ip)
+        if pin is None:
+            with self._lock:
+                pins[ip] = {'mac': mac, 'pinned_at': now, 'last_seen': now}
+                while len(pins) > 32:
+                    del pins[next(iter(pins))]
+                self._dirty = True
+        elif pin['mac'] != mac:
+            return
+        self._gw6_heard[ip] = now
+
+    def _observe_neighbor_advert(self, pkt, now):
+        """
+        Someone claiming the IPv6 router's address. Only a claim hosts act on
+        counts: one with the Override flag, which replaces the entry they have,
+        and a link-layer address to put in it. Like ARP, a claim counts when
+        made twice within ARP_CONFIRM_SECONDS; failover MACs move by design;
+        the IPv4 gateway's pinned MAC (or a sensor's router's) is the router
+        itself; and a router unheard for a day of this run was replaced.
+        """
+        advert = getattr(pkt, 'nd_advert', None)
+        try:
+            target, lladdr, override = advert
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(target, str) or not isinstance(lladdr, str):
+            return []
+        mac = _norm_mac(lladdr)
+        pin = self.state['gateway6_macs'].get(target)
+        if pin is None or not override or not _usable_mac(mac):
+            return []
+        if pin['mac'] == mac:
+            self._gw6_heard[target] = now
+            if now - pin.get('last_seen', 0) > 3600:
+                pin['last_seen'] = now
+                self._dirty = True
+            return []
+        if is_failover_mac(mac) or is_failover_mac(pin['mac']) or self._is_router_mac(mac) \
+                or any(p.get('mac') == mac for p in self.state['gateway_macs'].values()):
+            return []
+        claims = self._nd_claims.setdefault(target, {})
+        if len(self._nd_claims) > 64:
+            self._nd_claims = {target: claims}
+        if not self._claim_confirmed(claims, mac, now):
+            return []
+        if now - self._gw6_heard.get(target, self._started) > 86400:
+            with self._lock:
+                old = pin['mac']
+                self.state['gateway6_macs'][target] = {'mac': mac, 'pinned_at': now,
+                                                       'last_seen': now}
+                self._dirty = True
+            self._gw6_heard[target] = now
+            return [self._finding(
+                'NDP-GATEWAY-CHANGED', 'MEDIUM', 'IPv6 Router MAC Address Changed',
+                f"IPv6 router {target} now answers from {mac} (was {old}, not seen for a day)",
+                {'router_ip': target, 'previous_mac': old, 'new_mac': mac,
+                 'new_vendor': vendor_for_mac(mac),
+                 'description': 'The router was probably replaced. The new MAC is now '
+                                'the one expected.',
+                 'recommendation': 'If you did not change your router, check what owns '
+                                   'this MAC.'},
+                'MITM')]
+        return [self._finding(
+            'NDP-SPOOF', 'HIGH', 'IPv6 Router Impersonation (Neighbor Spoofing)',
+            f"IPv6 router {target} claimed by {mac}; it has always been {pin['mac']}",
+            {'ip_address': target, 'gateway': True, 'expected_mac': pin['mac'],
+             'previous_mac': pin['mac'], 'new_mac': mac, 'sender_ip': pkt.src_ip,
+             'expected_vendor': vendor_for_mac(pin['mac']), 'new_vendor': vendor_for_mac(mac),
+             'pinned_since': time.strftime('%Y-%m-%d %H:%M',
+                                           time.localtime(pin.get('pinned_at', now))),
+             'description': ('Another device is sending neighbor advertisements for your '
+                             'IPv6 router\'s address, telling hosts to send their IPv6 '
+                             'traffic to it: ARP spoofing\'s IPv6 form (parasite6, '
+                             'bettercap). It repeated the claim, as these tools do to keep '
+                             'caches poisoned.'),
+             'recommendation': 'Find the device with this MAC. RA Guard and ND '
+                               'inspection on a managed switch stop this.'},
+            'MITM', key=f"NDP-SPOOF:{target}:{mac}")]
 
     def _observe_dhcpv6(self, pkt, now):
         payload = pkt._raw_payload or b''

@@ -35,6 +35,7 @@ from test_gateway_threats import EDGE, _GeoIP, cef  # noqa: E402
 import test_ipv6_lan as v6  # noqa: E402
 from test_lan_sweeps import syn, who_has  # noqa: E402
 from test_lan_threats import arp, dhcp_payload, name_query, name_response, pkt  # noqa: E402
+from test_ndp_spoof import neighbor_advert  # noqa: E402
 from test_path_probes import tcp_traceroute, traceroute_pings  # noqa: E402
 import test_sensor_mode as mirror  # noqa: E402
 from test_snmp_community import snmp, sweep  # noqa: E402
@@ -550,6 +551,16 @@ class TestAttacksStillAlert(unittest.TestCase):
             ids.inspect_packet(who_has(EVIL, EVIL_MAC, f'192.168.10.{i}', t + i * 0.01))
         self.assertRaised(alerts, 'ARP-SWEEP', 'MEDIUM')
 
+    def test_someone_impersonating_the_ipv6_router(self):
+        """parasite6 or bettercap's ndp.spoof: neighbor advertisements for the
+        router's address, with Override, every few seconds."""
+        ids, alerts = _Lan(self).engine()
+        ids.inspect_packet(arp(GATEWAY, GW_MAC, target=PC, ts=T0))
+        ids.inspect_packet(v6.advert('fe80::1', GW_MAC, ts=T0 + 1))
+        for i in range(3):
+            ids.inspect_packet(neighbor_advert('fe80::1', EVIL_MAC, ts=T0 + 10 + i * 2))
+        self.assertRaised(alerts, 'NDP-SPOOF', 'HIGH')
+
     def test_a_sweep_of_one_port_across_the_network(self):
         """A worm or an intruder looking for every web console on the /24."""
         ids, alerts, t = listened(_Lan(self))
@@ -845,6 +856,18 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
                           udp('198.51.100.53', 53, PC, 65535, ts=T0 + 0.02)):
             ids.inspect_packet(p)
         self.assertNotIn('BAD-PORT', [a.rule_id for a in alerts])
+
+    def test_the_ipv6_router_answering_for_itself_and_failing_over(self):
+        """Its own advertisements, its VRRP address's, and one stale answer
+        from a device that once held the address."""
+        ids, alerts = _Lan(self).engine()
+        ids.inspect_packet(arp(GATEWAY, GW_MAC, target=PC, ts=T0))
+        ids.inspect_packet(v6.advert('fe80::1', GW_MAC, ts=T0 + 1))
+        for i in range(5):
+            ids.inspect_packet(neighbor_advert('fe80::1', GW_MAC, ts=T0 + 10 + i))
+            ids.inspect_packet(neighbor_advert('fe80::1', '00:00:5e:00:02:01', ts=T0 + 20 + i))
+        ids.inspect_packet(neighbor_advert('fe80::1', '00:00:5e:00:53:44', ts=T0 + 40))
+        self.assertEqual([a.rule_id for a in alerts if a.rule_id.startswith('NDP')], [])
 
     def test_the_gateway_refreshing_its_neighbor_table(self):
         """A router asks ARP for every address it routes to, its DHCP pool's

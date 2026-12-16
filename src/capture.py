@@ -4,6 +4,7 @@ Captures packets, extracts metadata, and feeds them to the analysis pipeline.
 """
 
 import inspect
+import ipaddress
 import re
 import socket
 import sys
@@ -148,6 +149,31 @@ def _icmpv6_message(ip_layer):
     return None
 
 
+def _neighbor_advert(body):
+    """
+    (target address, target link-layer address or '', Override flag) from a
+    neighbor advertisement (RFC 4861 4.4), or None. Read from the message's
+    bytes, which every byte of is the sender's to choose, so a short one or
+    a bad option ends the reading rather than raising.
+    """
+    try:
+        data = bytes(body)
+    except Exception:
+        return None
+    if len(data) < 24 or data[0] != 136:
+        return None
+    lladdr = ''
+    pos = 24
+    for _ in range(16):
+        if pos + 8 > len(data) or data[pos + 1] == 0:
+            break
+        if data[pos] == 2 and data[pos + 1] == 1:
+            lladdr = ':'.join(f'{b:02x}' for b in data[pos + 2:pos + 8])
+            break
+        pos += data[pos + 1] * 8
+    return str(ipaddress.IPv6Address(data[8:24])), lladdr, bool(data[4] & 0x20)
+
+
 # STUN's magic cookie (RFC 5389), four bytes into every message. Cloudflare's
 # TURN servers listen on UDP 53 among other ports, and Scapy reads anything on
 # port 53 as DNS: a camera recorder's TURN keepalives came out as 82-character
@@ -278,7 +304,7 @@ class PacketInfo:
         'src_mac', 'dst_mac', 'process_name', 'process_pid',
         'tls_sni', 'tls_ja3', 'tls_ja4', 'tls_version',
         'dns_rcode', 'dns_ttl', 'dns_answers', 'dns_qtype',
-        'arp_op', 'arp_hwsrc', 'icmp_type',
+        'arp_op', 'arp_hwsrc', 'icmp_type', 'nd_advert',
         'http_method', 'http_host', 'http_path', 'app_protocol',
         'sample_weight', 'server_port', 'account_only',
         '_raw_payload', '_tls_certs', '_initiator', '_opens', '_conn', '_head',
@@ -321,6 +347,9 @@ class PacketInfo:
         self.arp_op = 0            # 1 = who-has (request), 2 = is-at (reply)
         self.arp_hwsrc = ""
         self.icmp_type = -1        # ICMP or ICMPv6 type (134 = router advertisement)
+        # A neighbor advertisement's (target, target link-layer address or '',
+        # Override flag): IPv6's ARP reply, which the rules pin as ARP's.
+        self.nd_advert = None
         # Plaintext HTTP request line, for exact-URL threat matching.
         self.http_method = ""
         self.http_host = ""
@@ -1234,6 +1263,8 @@ class CaptureEngine:
                     load = getattr(body, 'load', b'')
                     first = load[0] if load else None
                 info.icmp_type = int(first) if first is not None else -1
+                if info.icmp_type == 136:
+                    info.nd_advert = _neighbor_advert(body)
             elif packet.haslayer(ICMP):
                 info.protocol = "ICMPv6" if is_v6 else "ICMP"
                 info.icmp_type = int(packet[ICMP].type)
