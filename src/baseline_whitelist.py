@@ -57,6 +57,11 @@ TARGET_IS_SUBJECT = frozenset({'SYN-FLOOD-TARGET'})
 # name) is not their subject: a verdict on "gstatic.com" would hide any server
 # that says it is one.
 IP_REPUTATION_RULES = frozenset({'THREAT-INTEL-IP', 'BL-IP-SRC', 'BL-IP-DST', 'IOC-TOR'})
+# Rules about one device's use of one service (src/remote_services.py): the
+# pair is the subject. The service alone would hide it on every device, and the
+# device alone every service it might start using; the device is often this PC,
+# which is never a subject by itself.
+DEVICE_SERVICE_RULES = frozenset({'REMOTE-SERVICE'})
 
 
 def _bare(ip):
@@ -95,6 +100,10 @@ def alert_subjects(alert, local_addresses=frozenset()):
     """
     rule_id = _field(alert, 'rule_id') or ''
     evidence = _field(alert, 'evidence') or {}
+    if rule_id in DEVICE_SERVICE_RULES:
+        device = evidence.get('device') if isinstance(evidence, dict) else None
+        service = evidence.get('service_id') if isinstance(evidence, dict) else None
+        return [('device_service', f"{device}|{service}")] if device and service else []
     subjects = []
     if rule_id not in IP_REPUTATION_RULES:
         for key in ('tls_sni', 'dns_query', 'query', 'domain'):

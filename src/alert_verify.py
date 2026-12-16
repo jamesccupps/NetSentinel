@@ -236,6 +236,8 @@ class AlertVerifier:
                 verdict_info = self._verify_ioc_network(alert, evidence)
             elif rule == 'ODD-HOURS':
                 verdict_info = self._verify_odd_hours(alert, evidence)
+            elif rule == 'REMOTE-SERVICE':
+                verdict_info = self._verify_remote_service(alert, evidence)
             else:
                 verdict_info = self._default_verdict(alert, evidence)
         except Exception as e:
@@ -1554,6 +1556,19 @@ class AlertVerifier:
         return {'verdict': AlertVerdict.INCONCLUSIVE, 'confidence': 0.4,
                 'reasoning': reasoning,
                 'summary': 'Off-hours activity — verify if expected'}
+
+    def _verify_remote_service(self, alert, evidence):
+        # The service is a real one, run by its maker: nothing on the wire says
+        # whether someone here started it or an intruder did. Only a person can.
+        service = evidence.get('service', 'the service')
+        reasoning = [
+            f"First use of {service} ({evidence.get('kind', '')}) by this device, from "
+            f"{evidence.get('seen_in', '')} naming {evidence.get('host_name', '')}",
+            "The service itself is legitimate; who started it decides what this is",
+        ]
+        return {'verdict': AlertVerdict.INCONCLUSIVE, 'confidence': 0.4,
+                'reasoning': reasoning,
+                'summary': f"Ask who uses this device whether they set up {service}"}
 
     # ═══════════════════════════════════════════════════════════════
     # DEFAULT

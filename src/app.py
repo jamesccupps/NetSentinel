@@ -234,6 +234,16 @@ class NetSentinelApp:
             logger.info("Network use by device is on: written to %s every 5 minutes.",
                         self.activity.path)
 
+        # Each device's first use of a remote-control tool, a tunnel or a drop
+        # service (src/remote_services.py), remembered in data/remote_services.json
+        # so a tool in use alerts once, not after every restart.
+        from src import __version__ as _version
+        from src.remote_services import RemoteServiceWatch, STATE_FILE as REMOTE_FILE
+        self.remote_services = RemoteServiceWatch(
+            sensor=self.ids_engine.sensor, own_addresses=self._own_addresses,
+            learning=lambda: self.baseline_whitelist.is_learning,
+            path=os.path.join(DB_DIR, REMOTE_FILE), version=_version)
+
         # The dashboard's charts: a day of traffic rates, sampled every 5 s.
         from src.metrics_history import MetricsHistory
         from src.config import DB_DIR
@@ -817,6 +827,14 @@ class NetSentinelApp:
         except Exception as e:
             logger.debug("Beacon tracker error: %s", e)
 
+        remote_services = getattr(self, 'remote_services', None)
+        if remote_services is not None:
+            try:
+                for alert in remote_services.observe(pkt_info):
+                    self._alert_gateway(alert)
+            except Exception as e:
+                logger.debug("Remote services alert error: %s", e)
+
         # Buffer for ML (always, even if IDS errored)
         self._packet_window.append(pkt_info)
 
@@ -1075,6 +1093,9 @@ class NetSentinelApp:
             activity = getattr(self, 'activity', None)
             if activity is not None:
                 activity.maybe_write()  # every 5 minutes
+            remote_services = getattr(self, 'remote_services', None)
+            if remote_services is not None:
+                remote_services.maybe_write()   # at most every 2 minutes, when changed
             if time.time() - getattr(self, '_learned_saved', 0) >= LEARNED_SAVE_EVERY_SEC:
                 self.save_learned()
             try:
@@ -1512,6 +1533,8 @@ class NetSentinelApp:
                 self.activity.write()
         except Exception as e:
             logger.debug("Activity write error: %s", e)
+        if getattr(self, 'remote_services', None) is not None:
+            self.remote_services.write()
         try:
             self.forensics_db.flush()
         except Exception as e:
