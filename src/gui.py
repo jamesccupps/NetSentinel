@@ -848,7 +848,7 @@ class AlertDetailWindow:
                        'method', 'url', 'attack_type', 'full_request',
                        'credential_type', 'value', 'data_type',
                        'packets_observed', 'bytes_transferred', 'clients',
-                       'has_https', 'domain_entropy', 'total_dga_domains',
+                       'has_https', 'domain_entropy', 'name_score_bits', 'total_dga_domains',
                        'sample_domains', 'latest_domain'}
         detect_items = [(k, v) for k, v in evidence.items()
                         if k in detect_keys and k not in shown_keys]
