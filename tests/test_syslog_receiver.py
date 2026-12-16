@@ -143,6 +143,18 @@ class TestWhatIsAccepted(_Case):
             self.assertFalse(r.start())
             self.assertIsNone(r._sock)
 
+    def test_stopping_frees_the_port_for_the_next_receiver(self):
+        """CI on Linux, 2026-12-16: the socket was closed but its thread was
+        still in recvfrom, so the port stayed bound for up to a second and the
+        receiver started next (the next test, on the same port) could not
+        listen."""
+        first = self.receiver(allowed_senders='127.0.0.1')
+        self.assertTrue(first.start())
+        first.stop()
+        self.assertFalse(first._thread.is_alive())
+        second = self.receiver(allowed_senders='127.0.0.1')
+        self.assertTrue(second.start())
+
     def test_a_real_datagram_over_loopback(self):
         r = self.receiver(allowed_senders='127.0.0.1')
         self.assertTrue(r.start())

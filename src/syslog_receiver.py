@@ -443,6 +443,13 @@ class SyslogReceiver:
                 self._sock.close()
             except OSError:
                 pass
+        # Wait for the receiving thread to let go. On Linux a socket closed
+        # here stays bound while that thread is still inside recvfrom, up to
+        # its one-second timeout, so a receiver started straight after (a
+        # restart, the next test) could not bind the same port.
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=3)
 
     def _loop(self):
         try:
