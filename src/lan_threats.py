@@ -30,7 +30,7 @@ see what touches this machine (and broadcasts, which is how ARP, DHCP and the
 name protocols work, so those still see the whole segment).
 
 Each monitor returns finding dicts; IDSEngine turns them into alerts, which is
-where cooldowns apply.
+where cooldowns apply. The names devices give themselves go to on_device_name.
 """
 
 import ipaddress
@@ -40,6 +40,7 @@ import re
 import struct
 import threading
 import time
+import unicodedata
 from collections import OrderedDict, deque
 
 from src.config import as_float, as_int
@@ -93,6 +94,11 @@ SWEEP_LISTEN_SECONDS = 300
 # NetSentinel's own network audit sweeps from this PC; its last requests can
 # reach the rules a little after it ends.
 AUDIT_GRACE_SECONDS = 60
+
+# A name a device gives itself, as on_device_name receives it: at most this long
+# (a DNS label's limit), and told again only when it changes or after this long.
+DEVICE_NAME_MAX = 63
+DEVICE_NAME_RETELL_SECONDS = 3600
 
 # ─── MAC helpers ─────────────────────────────────────────────────────────────
 
@@ -373,6 +379,14 @@ class LanThreatMonitor:
         self._uploads = {}
         self.stats = {'arp_seen': 0, 'dhcp_server_messages': 0, 'router_adverts': 0,
                       'name_responses': 0, 'new_devices': 0}
+        # Called as on_device_name(mac, ip, name, source) with a name a device
+        # gave itself, for the device list: source is 'dhcp' (option 12),
+        # 'dhcp-vendor-class' (option 60), 'mdns', 'llmnr' or 'netbios'. mac is
+        # '' when the frame carried none worth keeping. The name is the
+        # sender's choice, cut and cleaned for display (_display_name), and is
+        # never used to decide anything. None: names are not read.
+        self.on_device_name = None
+        self._names_told = {}             # (mac, ip, source) -> (name, when)
 
     # ─── State ──────────────────────────────────────────────────────────────
 
@@ -445,6 +459,8 @@ class LanThreatMonitor:
         elif proto == 'UDP':
             if pkt.src_port == 67 and pkt.dst_port == 68:
                 findings.extend(self._observe_dhcp(pkt, now))
+            elif pkt.src_port == 68 and pkt.dst_port == 67:
+                self._observe_dhcp_client(pkt, now)
             elif pkt.src_port == 547 and pkt.dst_port == 546:
                 findings.extend(self._observe_dhcpv6(pkt, now))
             elif pkt._raw_payload and (pkt.src_port in NAME_PORTS
@@ -789,6 +805,30 @@ class LanThreatMonitor:
                                'usual causes.'},
             'MITM', key=f"ROGUE-DHCP:{server}", hold=3600)]
 
+    def _observe_dhcp_client(self, pkt, now):
+        """The host name and vendor class a client puts in its REQUEST or
+        INFORM, for on_device_name. A DISCOVER has no address yet."""
+        if self.on_device_name is None:
+            return
+        payload = pkt._raw_payload
+        options = _dhcp_options(payload)
+        if not options or options.get(53) not in (b'\x03', b'\x08'):
+            return
+        if payload[1] != 1 or payload[2] != 6:
+            return                       # not an Ethernet address
+        mac = ':'.join(f'{b:02x}' for b in payload[28:34])
+        ip = str(ipaddress.IPv4Address(payload[12:16]))
+        if ip == '0.0.0.0':
+            requested = options.get(50, b'')
+            if len(requested) != 4:
+                return
+            ip = str(ipaddress.IPv4Address(requested))
+        if not _usable_mac(mac) or not _is_lan(ip):
+            return
+        for code, source in ((12, 'dhcp'), (60, 'dhcp-vendor-class')):
+            if code in options:
+                self._tell_name(mac, ip, options[code].decode('utf-8', 'replace'), source, now)
+
     def _observe_router_advert(self, pkt, now):
         self.stats['router_adverts'] += 1
         ident = _norm_mac(pkt.src_mac) or pkt.src_ip
@@ -936,6 +976,8 @@ class LanThreatMonitor:
         msg = parse_name_message(pkt._raw_payload, netbios=(protocol == 'NBT-NS'))
         if not msg:
             return []
+        if self.on_device_name is not None:
+            self._names_announced(pkt, msg, protocol, now)
         if not msg['response']:
             if pkt.dst_port in NAME_PORTS:
                 for name in msg['questions']:
@@ -1007,6 +1049,50 @@ class LanThreatMonitor:
              'recommendation': 'Find this host. Disable LLMNR and NetBIOS over TCP/IP '
                                'by group policy where they are not needed.'},
             'MITM', key=f"NAME-POISONING:{responder}", hold=1800)]
+
+    def _names_announced(self, pkt, msg, protocol, now):
+        """
+        The names a host gives for its own address, for on_device_name: in an
+        answer nobody just asked for (mDNS announces itself so; Responder
+        answers what was asked, with its own address), or in a NetBIOS name
+        registration. An answer for another address is not the sender's
+        name: a Bonjour sleep proxy answers for the Macs that sleep.
+        """
+        if msg['response']:
+            if pkt.src_port not in NAME_PORTS:
+                return
+        elif not (protocol == 'NBT-NS' and pkt.dst_port == 137):
+            return
+        source = {'mDNS': 'mdns', 'LLMNR': 'llmnr', 'NBT-NS': 'netbios'}[protocol]
+        mac = _norm_mac(pkt.src_mac)
+        for name, address in msg['answers'][:8]:
+            if address != pkt.src_ip:
+                continue
+            short = _short_name(name)
+            if not short or _WEBRTC_NAME.fullmatch(short):
+                continue
+            if msg['response']:
+                asked = self._asked.get(short)
+                if asked is not None and now - asked <= NAME_ASKED_SECONDS:
+                    continue
+            self._tell_name(mac if _usable_mac(mac) else '', pkt.src_ip, short, source, now)
+
+    def _tell_name(self, mac, ip, name, source, now):
+        name = _display_name(name)
+        if not name:
+            return
+        key = (mac, ip, source)
+        told = self._names_told.get(key)
+        if told is not None and told[0] == name and now - told[1] < DEVICE_NAME_RETELL_SECONDS:
+            return
+        if len(self._names_told) >= 4096:
+            for k in list(self._names_told)[:2048]:
+                del self._names_told[k]
+        self._names_told[key] = (name, now)
+        try:
+            self.on_device_name(mac, ip, name, source)
+        except Exception as e:
+            logger.debug("on_device_name failed: %s", e)
 
     # ─── Lateral movement ───────────────────────────────────────────────────
 
@@ -1199,6 +1285,40 @@ LATERAL_PORTS = {445: 'SMB', 3389: 'RDP', 5985: 'WinRM', 5986: 'WinRM/TLS', 135:
 UPLOAD_WINDOW_SEC = 300
 UPLOAD_MIN_WINDOWS = 12          # an hour of history before judging
 UPLOAD_ALPHA = 0.1
+
+
+def _display_name(raw):
+    """
+    A name off the network, fit only to be shown: control and formatting
+    characters out (a terminal escape, a line break, a right-to-left override
+    that makes 'invoice\u202etxt.exe' read as something else), trimmed, and
+    at most DEVICE_NAME_MAX characters.
+    """
+    clean = ''.join(c for c in str(raw)[:4 * DEVICE_NAME_MAX]
+                    if unicodedata.category(c) not in ('Cc', 'Cf'))
+    return clean.strip()[:DEVICE_NAME_MAX].strip()
+
+
+def _dhcp_options(payload):
+    """{code: value} from a BOOTP/DHCP payload's options, {} if it has none."""
+    if not payload or len(payload) < 240 or payload[236:240] != b'\x63\x82\x53\x63':
+        return {}
+    options = {}
+    pos = 240
+    while pos + 1 < len(payload) and len(options) < 64:
+        code = payload[pos]
+        if code == 255:
+            break
+        if code == 0:
+            pos += 1
+            continue
+        length = payload[pos + 1]
+        value = payload[pos + 2:pos + 2 + length]
+        if len(value) != length:
+            break
+        options.setdefault(code, value)
+        pos += 2 + length
+    return options
 
 
 def _dhcp_fields(payload):
