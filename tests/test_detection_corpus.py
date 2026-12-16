@@ -27,6 +27,7 @@ from _test_support import SCAPY_REAL, reset_config  # noqa: E402
 
 from test_bacnet_mode import i_am  # noqa: E402
 import test_beacon_tracker as beacons  # noqa: E402
+import test_brute_force_logins as logins  # noqa: E402
 from test_card_boundaries import apt_by_hash, card_post  # noqa: E402
 from test_dga_names import (  # noqa: E402
     GENERATED, ONEDRIVE_SYNC, READABLE, WEB_PAGES, dga_findings, random_names)
@@ -720,6 +721,23 @@ class TestAttacksStillAlert(unittest.TestCase):
         [alert] = self.assertRaised(alerts, 'BRUTE-FORCE', 'HIGH')
         self.assertEqual((alert.src_ip, alert.dst_ip, alert.dst_port), (EVIL, NAS, 22))
 
+    def test_hydra_against_ssh(self):
+        """Four hundred passwords, one a connection, each refused: what each
+        carries is a key exchange and a refusal."""
+        raised = logins.run(logins.ssh_refused(EVIL, 40000 + i, NAS, T0 + i * 0.25)
+                            for i in range(400))
+        self.assertRaised(raised, 'BRUTE-FORCE', 'HIGH')
+
+    def test_guessing_a_database_password(self):
+        """PostgreSQL saying "password authentication failed" fifty times."""
+        raised = logins.run(logins.pg_refused(EVIL, 40000 + i, T0 + i * 0.2) for i in range(50))
+        self.assertRaised(raised, 'BRUTE-FORCE', 'HIGH')
+
+    def test_guessing_smb_passwords(self):
+        raised = logins.run(logins.smb_session(EVIL, 40000 + i, T0 + i * 0.3, lasted=0.2,
+                                               final=logins.LOGON_FAILURE) for i in range(60))
+        self.assertRaised(raised, 'BRUTE-FORCE', 'HIGH')
+
     def test_a_port_scan_sent_from_port_53(self):
         """nmap -g 53: taken for a DNS server's replies, SYNs and all."""
         ids, alerts = defects.engine()
@@ -1228,6 +1246,23 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
             ids.inspect_packet(tcp(PC, 50000 + i, NAS, 5432, flags='FA', server=5432,
                                    ts=T0 + 3600 + i))
         self.assertNotIn('BRUTE-FORCE', [a.rule_id for a in alerts])
+
+    def test_a_web_application_connecting_to_its_database_for_every_request(self):
+        """Ten requests a second, each on its own connection: every one was a
+        short connection to PostgreSQL, and ten in thirty seconds a HIGH."""
+        raised = logins.run(logins.pg_request(logins.WEB, 30000 + i, T0 + i * 0.1)
+                            for i in range(600))
+        self.assertNotIn('BRUTE-FORCE', [a.rule_id for a in raised])
+
+    def test_a_scripted_ssh_loop_that_succeeds(self):
+        """A deployment script running a command over ssh once a second."""
+        raised = logins.run(logins.ssh_command(PC, 50000 + i, NAS, T0 + i) for i in range(300))
+        self.assertNotIn('BRUTE-FORCE', [a.rule_id for a in raised])
+
+    def test_an_smb_client_reconnecting(self):
+        """A file browser whose connection to the NAS drops and comes back."""
+        raised = logins.run(logins.smb_session(PC, 50000 + i, T0 + i * 2) for i in range(120))
+        self.assertNotIn('BRUTE-FORCE', [a.rule_id for a in raised])
 
     def test_ssh_sessions_one_after_another_through_an_hour(self):
         """A short session every ten seconds: three in any thirty."""

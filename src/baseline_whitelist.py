@@ -256,6 +256,9 @@ RELEARN_BELOW_DOMAINS = 20
 # its maker's servers is a "beacon", and the first day would be all of them.
 BEACON_LEARNING_SEC = 24 * 3600
 MAX_LEARNED_BEACONS = 2000
+# Clients that made runs of short connections to a login service while the
+# baseline was learned (BRUTE-FORCE): a backup or a monitor, not a guesser.
+MAX_LEARNED_LOGIN_RUNS = 2000
 
 
 class BaselineWhitelist:
@@ -292,6 +295,7 @@ class BaselineWhitelist:
         self._ips = {}              # {ip: {first_seen, last_seen, count, ports, domains}}
         self._port_patterns = Counter()  # {port: count during baseline}
         self._periodic_ips = {}     # {(src, dst): avg_interval} - learned beacons
+        self._login_runs = {}       # {(client, server, port): True} - see observe_login_run
 
         # Config-driven exclusions (user can add via config, but starts empty)
         user_dga_suffixes = config.get('whitelists', 'dga_whitelist_suffixes', default=[])
@@ -380,6 +384,18 @@ class BaselineWhitelist:
             self._periodic_ips[(src_ip, dst_ip)] = avg_interval
             while len(self._periodic_ips) > MAX_LEARNED_BEACONS:
                 self._periodic_ips.pop(next(iter(self._periodic_ips)))
+
+    def observe_login_run(self, client, server, port):
+        """Record a client's run of short connections to a login service."""
+        with self._lock:
+            self._login_runs[(str(client), str(server), int(port))] = True
+            while len(self._login_runs) > MAX_LEARNED_LOGIN_RUNS:
+                self._login_runs.pop(next(iter(self._login_runs)))
+
+    def is_learned_login_run(self, client, server, port):
+        """Whether this client made such runs to this service during baseline."""
+        with self._lock:
+            return (str(client), str(server), int(port)) in self._login_runs
 
     @property
     def learning_beacons(self):
@@ -555,6 +571,7 @@ class BaselineWhitelist:
                 'periodic_ips': {
                     f"{k[0]}>{k[1]}": v for k, v in self._periodic_ips.items()
                 },
+                'login_runs': [list(k) for k in self._login_runs],
             }
         try:
             from src.config import atomic_write_json
@@ -609,6 +626,13 @@ class BaselineWhitelist:
                 parts = k.split('>')
                 if len(parts) == 2:
                     self._periodic_ips[(parts[0], parts[1])] = v
+
+            for run in data.get('login_runs', [])[-MAX_LEARNED_LOGIN_RUNS:]:
+                try:
+                    client, server, port = run
+                    self._login_runs[(str(client), str(server), int(port))] = True
+                except (TypeError, ValueError):
+                    continue
 
             logger.info("Loaded baseline whitelist: %d domains, %d IPs",
                        len(self._domains), len(self._ips))

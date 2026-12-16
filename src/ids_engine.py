@@ -371,6 +371,111 @@ _TRACKED_MAX = 4096
 # Connections to login services followed from their SYN, and client and
 # service pairs whose short connections are counted (Rule 6).
 _LOGIN_TABLE_MAX = _TRACKED_MAX
+# What one refused login carries each way, in TCP payload bytes, with room to
+# spare (Rule 6). SSH's post-quantum key exchange with an RSA host key and six
+# refused passwords comes to about 4 KB from the server; RDP's certificate and
+# NTLM challenge to about 3 KB; a database's or file server's refusal, TLS
+# and all, to 2 KB. More from the server is a service rendered (a command's
+# output, a query's rows, a desktop): a session. More from the client is work
+# it sent (an upload, a query), not a password.
+_LOGIN_EXCHANGE_BYTES = {22: 6144, 3389: 16384}
+_LOGIN_EXCHANGE_DEFAULT = 4096
+# A connection is followed this long for its bytes, so a session that grows
+# after the brute-force window still counts as one.
+_LOGIN_FOLLOW_SEC = 300
+# A client that held a session with a service has its short connections to it
+# left uncounted for this long, unless the service says they failed.
+_LOGIN_SESSION_MEMORY_SEC = 3600
+# SQL Server's login errors: failed, untrusted domain, disabled, locked out,
+# password expired, password must change.
+_TDS_LOGIN_ERRORS = frozenset({18456, 18452, 18470, 18486, 18487, 18488})
+_TDS_VERSIONS = frozenset({b'\x74\x00\x00\x04', b'\x73\x0b\x00\x03', b'\x73\x0a\x00\x03',
+                           b'\x72\x09\x00\x02', b'\x71\x00\x00\x01', b'\x07\x00\x00\x00'})
+# MySQL's: access denied (to the server, to a database, without a password),
+# host blocked, host not allowed, account locked.
+_MYSQL_LOGIN_ERRORS = frozenset({1044, 1045, 1129, 1130, 1698, 3118})
+_SMB_MORE_PROCESSING = 0xC0000016
+
+
+def _login_verdict(service_port, payload):
+    """
+    What a login service's reply says of the login, where it says it in the
+    clear: 'ok', 'failed', or None (encrypted, not a login reply, or a
+    service that never says). FTP's 230 and 530; SMB2's status on SESSION_SETUP
+    (encryption starts after it); MySQL's OK and ERR packets, PostgreSQL's
+    AuthenticationOk and its 28xxx errors, and SQL Server's LOGINACK and login
+    errors, when they run without TLS. Read only from the server's packets.
+    """
+    if not payload:
+        return None
+    if service_port == 21:
+        for line in payload.split(b'\n')[:20]:
+            if line[:3] == b'230':
+                return 'ok'
+            if line[:3] == b'530':
+                return 'failed'
+        return None
+    if service_port == 445:
+        # NetBIOS session header, then SMB2's: status at 8, command at 12.
+        if len(payload) < 68 or payload[4:8] != b'\xfeSMB' or \
+                int.from_bytes(payload[16:18], 'little') != 1:
+            return None
+        status = int.from_bytes(payload[12:16], 'little')
+        if status == 0:
+            return 'ok'
+        if status != _SMB_MORE_PROCESSING and status >> 30 == 3:
+            return 'failed'
+        return None
+    if service_port == 3306:
+        # Three bytes of length and one of sequence. A TLS record's length
+        # field is never one packet's.
+        length = int.from_bytes(payload[:3], 'little')
+        if len(payload) < 4 + length or length < 7:
+            return None
+        if payload[4] == 0x00:
+            return 'ok'
+        if payload[4] == 0xff and \
+                int.from_bytes(payload[5:7], 'little') in _MYSQL_LOGIN_ERRORS:
+            return 'failed'
+        return None
+    if service_port == 5432:
+        # Messages one after another: a type byte and a length. SCRAM's last
+        # one comes in the same segment as AuthenticationOk.
+        at = 0
+        for _ in range(8):
+            kind, length = payload[at:at + 1], int.from_bytes(payload[at + 1:at + 5], 'big')
+            if length < 4 or at + 1 + length > len(payload):
+                return None
+            if kind == b'R' and payload[at + 1:at + 9] == b'\x00\x00\x00\x08\x00\x00\x00\x00':
+                return 'ok'
+            if kind == b'E':
+                fields = payload[at + 5:at + 1 + length]
+                if b'C28P01\x00' in fields or b'C28000\x00' in fields:
+                    return 'failed'
+                return None
+            if kind != b'R':
+                return None
+            at += 1 + length
+        return None
+    if service_port == 1433:
+        # A TDS reply (type 4) and its tokens: LOGINACK (0xAD) names the TDS
+        # version, ERROR (0xAA) its number.
+        if len(payload) < 16 or payload[0] != 0x04:
+            return None
+        tokens = payload[8:2048]
+        at = tokens.find(b'\xaa')
+        while at != -1:
+            if int.from_bytes(tokens[at + 3:at + 7], 'little') in _TDS_LOGIN_ERRORS:
+                return 'failed'
+            at = tokens.find(b'\xaa', at + 1)
+        at = tokens.find(b'\xad')
+        while at != -1:
+            if tokens[at + 3:at + 4] in (b'\x00', b'\x01') and \
+                    tokens[at + 4:at + 8] in _TDS_VERSIONS:
+                return 'ok'
+            at = tokens.find(b'\xad', at + 1)
+        return None
+    return None
 # Alert cooldowns and holds, one per rule and address pair: an alert per
 # made-up source left one each behind until the next pruning.
 _ALERT_KEYS_MAX = 16384
@@ -614,10 +719,13 @@ class IDSEngine:
         self._syn_times = _RecentTable(_TRACKED_MAX, lambda: deque(maxlen=600))
         self._syn_targets = _RecentTable(_TRACKED_MAX, lambda: [0.0, 0, set()])
         # Rule 6. Connections to login services, from their SYN until they
-        # close: (client, its port, server, service port) -> [opened, accepted].
-        # And when each client's short ones to a service ended.
+        # close: (client, its port, server, service port) -> [opened, accepted,
+        # client's bytes, server's bytes, the service's verdict]. When each
+        # client's short ones to a service ended, and whether the service said
+        # they failed. And when each client last held a session with one.
         self._login_opens = OrderedDict()
         self._short_logins = _RecentTable(_LOGIN_TABLE_MAX, lambda: deque(maxlen=500))
+        self._login_sessions = _RecentTable(_LOGIN_TABLE_MAX)
         self._arp_table = {}  # {ip: mac}
         self._dns_queries_by_ip = _RecentTable(_TRACKED_MAX, lambda: deque(maxlen=200))
         self._icmp_flood_tracker = _RecentTable(  # (src, dst)
@@ -1563,20 +1671,25 @@ class IDSEngine:
 
         # === Rule 6: Brute Force ===
         # Only on login services, per client and service. What is counted is
-        # login attempts as the network shows them: connections the service
-        # accepted that closed again within the window, however they closed. It
-        # used to be resets. A guessing tool's connections end with a FIN after
-        # the refused password, so 300 SSH logins in a row had none to count,
-        # while a client retrying a service that was not running had three per
-        # try: a HIGH "Brute Force (SMB)" for a stopped file server. A refused
-        # port is not a login attempt.
+        # what looks like failed logins: connections the service accepted that
+        # closed again within the window, and that the service said failed, or,
+        # where it says nothing readable, that carried no more than a refused
+        # login each way, from a client holding no larger session with it.
+        # Every short connection used to count, so a web application opening
+        # a database connection per request, a scripted ssh loop and an SMB
+        # client reconnecting were all "Brute Force", all day. Before that it
+        # was resets, which a guessing tool's FIN-closed connections have none
+        # of, and which a client retrying a stopped service had three per try.
         ended = self._login_connection_ended(pkt_info, now) if pkt_info.flags else None
         if ended:
-            client, client_port, server, service_port = ended
+            (client, client_port, server, service_port), refused = ended
             times = self._short_logins.touch((client, server, service_port))
-            times.append(now)
-            recent = sum(1 for t in times if 0 <= now - t < self.brute_force_window)
-            if recent >= self.brute_force_threshold:
+            times.append((now, refused))
+            recent = [r for t, r in times if 0 <= now - t < self.brute_force_window]
+            if len(recent) >= self.brute_force_threshold and \
+                    not self._login_run_is_normal(client, server, service_port):
+                refused = sum(recent)
+                recent = len(recent)
                 service = _SERVICE_NAMES.get(service_port, f'port {service_port}')
                 # About the connection, from the client: the packet that closed
                 # it may be the server's.
@@ -1587,6 +1700,20 @@ class IDSEngine:
                     shown.src_port, shown.dst_port = pkt_info.dst_port, pkt_info.src_port
                     shown.src_mac, shown.dst_mac = pkt_info.dst_mac, pkt_info.src_mac
                     shown._initiator = 1
+                if refused:
+                    description = (
+                        f'{service} accepted each of these connections and closed '
+                        'again within seconds; it refused the login on '
+                        f'{refused} of them, in so many words.')
+                else:
+                    description = (
+                        f'{service} accepted each of these connections, and each '
+                        'closed again within seconds, having carried no more than a '
+                        'refused login does: what one failed attempt after another '
+                        'looks like. Whether the logins failed is inside the '
+                        'encrypted session and cannot be seen from the network; a '
+                        'script that connects over and over and does next to nothing '
+                        'each time looks the same.')
                 alerts.append(self._create_alert(
                     "BRUTE-FORCE", Severity.HIGH,
                     f"Potential Brute Force ({service})",
@@ -1598,17 +1725,12 @@ class IDSEngine:
                         'target': f"{server}:{service_port}",
                         'target_service': service,
                         'short_connections': recent,
+                        'refused_logins': refused,
                         # The name the alert checker reads the count under.
                         'failed_attempts': recent,
                         'window_seconds': self.brute_force_window,
                         'rate': f"{recent / self.brute_force_window:.1f} attempts/sec",
-                        'description': (
-                            f'{service} accepted each of these connections, and each '
-                            'closed again within seconds: what one login attempt after '
-                            'another looks like. Whether the logins failed is inside the '
-                            'session and cannot be seen from the network; a script that '
-                            'connects over and over (a backup, a deployment, a program '
-                            'that opens a connection for every query) looks the same.'),
+                        'description': description,
                         'recommendation': 'If nothing you run explains it, this is '
                             'credential guessing: check the authentication log on '
                             f'{server} and consider blocking {client}.',
@@ -2096,10 +2218,20 @@ class IDSEngine:
     def _login_connection_ended(self, pkt_info, now):
         """
         Follows TCP connections to the login services (_SERVICE_NAMES) from
-        their SYN. Returns (client, its port, server, service port) for the
-        packet that closes one, by FIN or reset, if the service had accepted it
-        (answered SYN-ACK) and it lasted no longer than the brute-force window;
-        else None. A SYN answered with a reset was refused, and is no attempt.
+        their SYN, with the bytes each end sent and what the service said of
+        the login (_login_verdict). For the packet that closes one, by FIN or
+        reset, returns ((client, its port, server, service port), refused) if
+        it was a login attempt: the service accepted it (answered SYN-ACK), it
+        lasted no longer than the brute-force window, and the service said the
+        login failed (refused is True), or said nothing and the connection
+        carried no more than a refused login (_LOGIN_EXCHANGE_BYTES) from a
+        client that has held no session with the service within the hour.
+        Else None. A SYN answered with a reset was refused, and is no attempt.
+
+        A server that says the login succeeded, or sends more than a refusal,
+        has given the client a session: noted for _LOGIN_SESSION_MEMORY_SEC.
+        Only the server's bytes count for that: the client's are the client's
+        to choose.
         """
         src_port, dst_port = pkt_info.src_port, pkt_info.dst_port
         if dst_port not in _SERVICE_NAMES and src_port not in _SERVICE_NAMES:
@@ -2113,28 +2245,66 @@ class IDSEngine:
                     entry[1] = True
             elif dst_port in _SERVICE_NAMES:
                 key = (pkt_info.src_ip, src_port, pkt_info.dst_ip, dst_port)
-                opens[key] = [now, False]
+                opens[key] = [now, False, 0, 0, None]
                 opens.move_to_end(key)
-                # Oldest first. One open longer than the window cannot be a
-                # short one, and the table is bounded whatever arrives.
+                # Oldest first. The table is bounded whatever arrives.
+                follow = max(self.brute_force_window, _LOGIN_FOLLOW_SEC)
                 while opens:
                     oldest = next(iter(opens))
-                    if len(opens) <= _LOGIN_TABLE_MAX and \
-                            now - opens[oldest][0] <= self.brute_force_window:
+                    if len(opens) <= _LOGIN_TABLE_MAX and now - opens[oldest][0] <= follow:
                         break
                     del opens[oldest]
             return None
+        for key, from_client in (
+                ((pkt_info.src_ip, src_port, pkt_info.dst_ip, dst_port), True),
+                ((pkt_info.dst_ip, dst_port, pkt_info.src_ip, src_port), False)):
+            entry = opens.get(key) if key[3] in _SERVICE_NAMES else None
+            if entry is not None:
+                break
+        else:
+            return None
+        size = pkt_info.payload_size or 0
+        if size:
+            limit = _LOGIN_EXCHANGE_BYTES.get(key[3], _LOGIN_EXCHANGE_DEFAULT)
+            if from_client:
+                entry[2] += size
+                if entry[2] > limit and entry[4] != 'failed':
+                    del opens[key]
+                    return None
+            else:
+                entry[3] += size
+                verdict = _login_verdict(key[3], getattr(pkt_info, '_raw_payload', None))
+                if verdict and entry[4] != 'ok':
+                    entry[4] = verdict
+                if entry[4] == 'ok' or (entry[4] is None and entry[3] > limit):
+                    self._login_sessions.put((key[0], key[2], key[3]), now)
+                    del opens[key]
+                    return None
         if 'F' not in flags and 'R' not in flags:
             return None
-        for key in ((pkt_info.src_ip, src_port, pkt_info.dst_ip, dst_port),
-                    (pkt_info.dst_ip, dst_port, pkt_info.src_ip, src_port)):
-            entry = opens.pop(key, None) if key[3] in _SERVICE_NAMES else None
-            if entry is not None:
-                opened, accepted = entry
-                if accepted and 0 <= now - opened <= self.brute_force_window:
-                    return key
+        del opens[key]
+        opened, accepted, refused = entry[0], entry[1], entry[4] == 'failed'
+        if not accepted or not 0 <= now - opened <= self.brute_force_window:
+            return None
+        if not refused:
+            held = self._login_sessions.get((key[0], key[2], key[3]))
+            if held is not None and 0 <= now - held <= _LOGIN_SESSION_MEMORY_SEC:
                 return None
-        return None
+        return key, refused
+
+    def _login_run_is_normal(self, client, server, service_port):
+        """
+        Whether the learned baseline has this client making runs of short
+        connections to this service. While it is being learned, a run is
+        noted, and still reported.
+        """
+        baseline = self.baseline_whitelist
+        if baseline is None or not hasattr(baseline, 'is_learned_login_run'):
+            return False
+        if getattr(baseline, 'is_learning', False):
+            baseline.observe_login_run(client, server, service_port)
+            return False
+        return bool(baseline.is_learned_login_run(client, server, service_port))
 
     def _syn_flood_at_target(self, pkt_info, now):
         """
