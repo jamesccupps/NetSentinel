@@ -389,8 +389,14 @@ function verdictButtons(a) {
   const send = (verdict) => (e) => {
     e.stopPropagation();
     if (verdict === 'false_positive' &&
-        !confirm(`Never alert on ${a.rule_id} for this host or domain again?`)) return;
-    control(`/api/alerts/verdict?id=${encodeURIComponent(a.id)}&verdict=${verdict}`, refreshCurrent);
+        !confirm(`Stop ${a.rule_id} alerts for this alert's host or domain? `
+          + 'You can undo it under "Silenced by your verdicts".')) return;
+    control(`/api/alerts/verdict?id=${encodeURIComponent(a.id)}&verdict=${verdict}`, async (reply) => {
+      // Say what was silenced: a verdict on one name covers its whole domain.
+      const s = reply && reply.suppressing;
+      if (s) toast(`${s.rule_id} is now silent for ${s.value}.`);
+      await refreshCurrent();
+    });
   };
   return [
     h('button', { type: 'button', class: 'ack secondary', onclick: send('real'),
@@ -549,6 +555,7 @@ async function refreshAlerts() {
   alertView.alerts = data.alerts;
   renderAlerts();
   if ($('rule-record').open) await refreshRuleRecord();
+  if ($('verdict-list').open) await refreshVerdicts();
 }
 
 async function refreshRuleRecord() {
@@ -562,6 +569,27 @@ async function refreshRuleRecord() {
       h('td', { class: 'num' }, pct(r)))));
   $('rule-table').replaceChildren(...[...built.childNodes]);
   if (!rules.length) $('rule-table').replaceChildren(h('tr', null, h('td', null, 'No alerts yet.')));
+}
+
+const VERDICT_KINDS = { domain: 'domain', src_ip: 'source address', dst_ip: 'destination address',
+  dst_service: 'service', src_mac: 'device' };
+
+async function refreshVerdicts() {
+  const d = await api('/api/verdicts');
+  const remove = (v) => () => {
+    if (!confirm(`Let ${v.rule_id} alert for ${v.value} again?`)) return;
+    control(`/api/verdicts/remove?key=${encodeURIComponent(v.key)}`, refreshVerdicts);
+  };
+  const built = table(['Rule', 'Silenced for', 'Since', 'Note', ''],
+    d.verdicts.map((v) => h('tr', null,
+      h('td', null, v.rule_id),
+      h('td', null, `${VERDICT_KINDS[v.kind] || v.kind} ${v.value}`,
+        v.names_this_pc ? h('div', { class: 'hint' }, 'Names this PC, so it no longer applies.') : null),
+      h('td', null, v.added ? new Date(v.added * 1000).toLocaleDateString() : ''),
+      h('td', null, v.note || ''),
+      h('td', null, d.controls ? h('button', { type: 'button', class: 'ack secondary', onclick: remove(v) }, 'Remove') : null))));
+  $('verdict-table').replaceChildren(...[...built.childNodes]);
+  if (!d.verdicts.length) $('verdict-table').replaceChildren(h('tr', null, h('td', null, 'No verdicts: nothing is silenced.')));
 }
 
 function renderAlerts() {
@@ -1246,8 +1274,8 @@ async function control(path, after) {
   if (busy) return;
   busy = true;
   try {
-    await api(path, { method: 'POST' });
-    if (after) await after();
+    const reply = await api(path, { method: 'POST' });
+    if (after) await after(reply);
   } catch (e) {
     toast(e.message);
   } finally {
@@ -1342,6 +1370,7 @@ document.addEventListener('DOMContentLoaded', () => {
   $('device-search').addEventListener('input', (e) => { deviceView.search = e.target.value; renderDevices(); });
   $('exposure-search').addEventListener('input', (e) => { exposureView.search = e.target.value; renderExposures(); });
   $('rule-record').addEventListener('toggle', () => { if ($('rule-record').open) refreshRuleRecord().catch(() => {}); });
+  $('verdict-list').addEventListener('toggle', () => { if ($('verdict-list').open) refreshVerdicts().catch(() => {}); });
   $('monitor-toggle').addEventListener('click', toggleMonitoring);
   $('ack-all').addEventListener('click', () => control('/api/alerts/ack-all', refreshCurrent));
   $('build-bundle').addEventListener('click', buildBundle);

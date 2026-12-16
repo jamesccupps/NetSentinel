@@ -70,6 +70,7 @@ Endpoints
     GET /api/alerts       recent alerts, ?limit= and ?severity=
     GET /api/exposures    standing conditions, one per device and issue
     GET /api/rules        per rule: alerts, and how many were judged real or false
+    GET /api/verdicts     the false-positive verdicts in force, and what each silences
     GET /api/incidents    correlated incidents
     GET /api/devices      discovered devices on the local network
     GET /api/metrics      Prometheus text exposition
@@ -428,6 +429,7 @@ class HeadlessServer:
             '/api/alerts': self._route_alerts,
             '/api/exposures': self._route_exposures,
             '/api/rules': self._route_rules,
+            '/api/verdicts': self._route_verdicts,
             '/api/incidents': self._route_incidents,
             '/api/devices': self._route_devices,
             '/api/metrics': self._route_metrics,
@@ -450,6 +452,7 @@ class HeadlessServer:
             '/api/alerts/ack': self._post_alert_ack,
             '/api/alerts/ack-all': self._post_alerts_ack_all,
             '/api/alerts/verdict': self._post_alert_verdict,
+            '/api/verdicts/remove': self._post_verdict_remove,
             '/api/exposures/state': self._post_exposure_state,
             '/api/review/bundle': self._post_review_bundle,
             '/api/audit/start': self._post_audit_start,
@@ -879,6 +882,35 @@ class HeadlessServer:
         return {'id': alert_id, 'verdict': verdict,
                 'suppressing': entry and {'rule_id': entry['rule_id'], 'kind': entry['kind'],
                                           'value': entry['value']}}, 200
+
+    def _verdict_store(self):
+        whitelist = getattr(self.app, 'baseline_whitelist', None)
+        return getattr(whitelist, 'confirmed', None)
+
+    def _route_verdicts(self, params):
+        """
+        Every false-positive verdict in force: which rule it silences, and for
+        what. A verdict silenced its rule for a whole registrable domain, for
+        good, and nothing listed them or could take one back.
+        """
+        store = self._verdict_store()
+        entries = store.entries() if store is not None else []
+        return {'controls': self.controls_allowed, 'verdicts': [
+            {'key': store.key(e.get('rule_id', ''), e.get('kind', ''), e.get('value', '')),
+             'rule_id': e.get('rule_id', ''), 'kind': e.get('kind', ''),
+             'value': e.get('value', ''), 'note': e.get('note', ''),
+             'added': e.get('added') or 0, 'names_this_pc': bool(e.get('names_this_pc'))}
+            for e in reversed(entries)]}, 'application/json'
+
+    def _post_verdict_remove(self, params, body, length):
+        """?key= from /api/verdicts. The rule alerts for that subject again."""
+        self._control(length)
+        key = _str_param(params, 'key')
+        store = self._verdict_store()
+        if not key or store is None or not store.remove(key):
+            raise RequestRefused('No such verdict.', 404)
+        logger.info("A false-positive verdict was removed from the dashboard: %s", key)
+        return {'removed': key}, 200
 
     # ─── Network audit ───────────────────────────────────────────────────
 
