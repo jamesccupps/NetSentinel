@@ -41,6 +41,7 @@ from test_lan_sweeps import syn, who_has  # noqa: E402
 from test_lan_threats import arp, dhcp_payload, name_query, name_response, pkt  # noqa: E402
 from test_ndp_spoof import neighbor_advert  # noqa: E402
 from test_path_probes import tcp_traceroute, traceroute_pings  # noqa: E402
+from test_remote_services import hello as tls_hello, lookup_of  # noqa: E402
 import test_rule_defects as defects  # noqa: E402
 import test_sensor_mode as mirror  # noqa: E402
 from test_snmp_community import snmp, sweep  # noqa: E402
@@ -835,6 +836,20 @@ class TestAttacksStillAlert(unittest.TestCase):
         [again] = later.raised
         self.assertEqual(again.evidence['exposure']['why'], 'seen again')
 
+    def test_a_pcs_first_connection_to_a_remote_control_relay(self):
+        """A caller talks someone into AnyDesk: its relay, by name."""
+        from src.remote_services import RemoteServiceWatch
+        watch = RemoteServiceWatch(learning=lambda: False)
+        alerts = watch.observe(tls_hello('relay-41.net.anydesk.com', src=PC))
+        self.assertRaised(verified(alerts), 'REMOTE-SERVICE', 'MEDIUM')
+
+    def test_a_pcs_first_teamviewer_session_by_its_lookup(self):
+        """TeamViewer's own protocol names no server: its lookup does."""
+        from src.remote_services import RemoteServiceWatch
+        watch = RemoteServiceWatch(learning=lambda: False)
+        alerts = watch.observe(lookup_of('router14.teamviewer.com', src=PC))
+        self.assertRaised(verified(alerts), 'REMOTE-SERVICE', 'MEDIUM')
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  This week's false alarms: each must stay quiet
@@ -1484,6 +1499,32 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
             raised += pipeline.feed(ha_token_request())
             registry.save(force=True)
         self.assertEqual([sev(a) for a in raised], ['HIGH'])
+
+    def test_reading_the_vendors_website(self):
+        """Reading about a tool is not running it."""
+        from src.remote_services import RemoteServiceWatch
+        watch = RemoteServiceWatch(learning=lambda: False)
+        alerts = []
+        for name in ('anydesk.com', 'www.anydesk.com', 'support.teamviewer.com',
+                     'www.rustdesk.com', 'docs.ngrok.io'):
+            alerts += watch.observe(tls_hello(name, src=PC))
+            alerts += watch.observe(lookup_of(name, src=PC))
+        self.assertEqual(alerts, [])
+
+    def test_a_tool_already_in_use_during_learning(self):
+        """The help desk's ScreenConnect, there before NetSentinel was, and
+        still there after a restart."""
+        from src.remote_services import RemoteServiceWatch
+        path = os.path.join(tempfile.mkdtemp(prefix='ns_corpus_'), 'remote_services.json')
+        self.addCleanup(shutil.rmtree, os.path.dirname(path), True)
+        learning = RemoteServiceWatch(learning=lambda: True, path=path)
+        alerts = learning.observe(tls_hello('instance-7.relay.screenconnect.com', src=PC))
+        learning.write()
+        after = RemoteServiceWatch(learning=lambda: False, path=path)
+        for day in range(3):
+            alerts += after.observe(tls_hello('instance-7.relay.screenconnect.com', src=PC,
+                                              ts=T0 + day * DAY))
+        self.assertEqual(alerts, [])
 
 
 # ═══════════════════════════════════════════════════════════════════════════

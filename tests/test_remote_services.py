@@ -27,12 +27,15 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(1, os.path.dirname(os.path.abspath(__file__)))  # tests/, for _test_support
 
 import _test_support  # noqa: E402,F401
-from _test_support import reset_config  # noqa: E402
+from _test_support import SCAPY_REAL, reset_config  # noqa: E402
 
 from src import remote_services as rs  # noqa: E402
 from src.capture import PacketInfo  # noqa: E402
 from src.remote_services import RemoteServiceWatch, lookup, match  # noqa: E402
 from src.sensor import SensorContext  # noqa: E402
+
+if SCAPY_REAL:
+    from scapy.all import DNS, DNSQR, IP, UDP, Ether, wrpcap  # noqa: E402
 
 T0 = 1_790_000_000.0
 ROUTER, ROUTER_MAC = '192.168.10.1', '00:00:5e:00:53:01'
@@ -541,6 +544,48 @@ class TestApp(_Temp):
         check = alert.evidence['alert_verification']
         self.assertIn('AnyDesk', check['reasoning'][0])
         self.assertIn('AnyDesk', check['auto_assessment'])
+
+
+# ─── The capture-file analyzer ───────────────────────────────────────────────
+
+@unittest.skipUnless(SCAPY_REAL, 'real scapy unavailable')
+class TestCaptureFile(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='ns_remote_pcap_')
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def analyse(self, frames):
+        for i, frame in enumerate(frames):
+            frame.time = T0 + i
+        path = os.path.join(self.tmp, 'cap.pcap')
+        wrpcap(path, frames)
+        from src.pcap_analyzer import PcapAnalyzer
+        return PcapAnalyzer(reset_config()).analyze_file(path)
+
+    @staticmethod
+    def query(name, src=PC, mac=PC_MAC, sport=53000):
+        return (Ether(src=mac, dst=ROUTER_MAC) / IP(src=src, dst=ROUTER) /
+                UDP(sport=sport, dport=53) / DNS(id=7, rd=1, qd=DNSQR(qname=name)))
+
+    def test_first_uses_in_a_capture_are_reported(self):
+        from test_handshakes import big_hello, tcp_frame
+        frames = [self.query('router7.teamviewer.com'),
+                  self.query('router8.teamviewer.com', sport=53001),
+                  self.query('router7.teamviewer.com', src=LAPTOP, mac=LAPTOP_MAC),
+                  tcp_frame(big_hello(b'tunnel.eu.ngrok.com'), src=PC, dst=RELAY),
+                  self.query('www.anydesk.com', sport=53002)]
+        result = self.analyse(frames)
+        found = [(a['src_ip'], a['evidence']['service'], a['evidence']['seen_in'])
+                 for a in result['alerts'] if a['rule_id'] == 'REMOTE-SERVICE']
+        self.assertEqual(sorted(found), [(PC, 'TeamViewer', 'DNS'), (PC, 'ngrok', 'TLS'),
+                                         (LAPTOP, 'TeamViewer', 'DNS')])
+
+    def test_nothing_is_kept_between_files(self):
+        frames = [self.query('router7.teamviewer.com')]
+        for _ in range(2):
+            result = self.analyse([f.copy() for f in frames])
+            self.assertIn('REMOTE-SERVICE', [a['rule_id'] for a in result['alerts']])
 
 
 if __name__ == '__main__':
