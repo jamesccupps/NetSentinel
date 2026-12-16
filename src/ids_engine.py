@@ -1162,8 +1162,14 @@ class IDSEngine:
                 ))
 
         # === Rule 2d: Server certificate (TLS 1.2 and earlier) ===
+        # Guarded like the LAN monitor above: the certificate is the server's
+        # to write, and an error reading one must cost this rule only, not the
+        # rules below and the alerts already built for the packet.
         if getattr(pkt_info, '_tls_certs', ()):
-            alerts.extend(self._check_certificate(pkt_info, now))
+            try:
+                alerts.extend(self._check_certificate(pkt_info, now))
+            except Exception as e:
+                logger.debug("Certificate check error: %s", e)
 
         # === Rule 2c: DNS response analysis (DGA bursts, fast-flux) ===
         # A sensor learns which hosts resolve names for others; their failed

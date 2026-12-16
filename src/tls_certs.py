@@ -212,10 +212,43 @@ def _utc(dt):
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
+def _der_item(buf, pos):
+    """(tag, where its content starts, where the item ends) of the DER item at `pos`."""
+    if pos + 2 > len(buf) or buf[pos] & 0x1f == 0x1f:
+        raise ValueError('not a DER item')
+    start, length = pos + 2, buf[pos + 1]
+    if length & 0x80:
+        size = length & 0x7f
+        if not 1 <= size <= 4 or start + size > len(buf):
+            raise ValueError('bad DER length')
+        length = int.from_bytes(buf[start:start + size], 'big')
+        start += size
+    if start + length > len(buf):
+        raise ValueError('DER item runs past the end')
+    return buf[pos], start, start + length
+
+
+def _raw_names(tbs):
+    """The issuer's and the subject's bytes as they stand in a TBSCertificate:
+    after the optional version come the serial number, the signature algorithm,
+    the issuer, the validity and the subject."""
+    _, pos, _ = _der_item(tbs, 0)
+    tag, _, end = _der_item(tbs, pos)
+    if tag == 0xa0:
+        pos = end
+    fields = []
+    for _ in range(5):
+        _, _, end = _der_item(tbs, pos)
+        fields.append(tbs[pos:end])
+        pos = end
+    return fields[2], fields[4]
+
+
 def inspect_certificate(der, now=None):
     """
     What matters about one DER certificate, as a plain dict, or None when it
-    cannot be parsed (or `cryptography` is missing).
+    cannot be parsed (or `cryptography` is missing). Never raises: the
+    certificate is whatever a server chose to send.
 
     `self_signed` means the issuer is the subject: a certificate nobody else
     vouches for. (Checking the signature as well would only separate a genuine
@@ -223,6 +256,14 @@ def inspect_certificate(der, now=None):
     same look.) `expired` and `not_yet_valid` are against `now` (epoch seconds;
     packet time in a replay).
     """
+    try:
+        return _inspect(der, now)
+    except Exception as e:      # a field read lazily that does not parse, a time out of range
+        logger.debug("Certificate could not be inspected: %s", e)
+        return None
+
+
+def _inspect(der, now):
     try:
         from cryptography import x509
     except ImportError:
@@ -241,7 +282,22 @@ def inspect_certificate(der, now=None):
         not_after = _utc(cert.not_valid_after)
     moment = datetime.fromtimestamp(now, tz=timezone.utc) if now else datetime.now(timezone.utc)
 
-    self_signed = cert.issuer == cert.subject
+    # The names are parsed when first read, and a string in one that is not
+    # valid for its type raises ValueError then. That left inspect_certificate,
+    # and the packet's remaining rules with it. Such a certificate is still
+    # judged: its two names are compared as the bytes they are.
+    def _read(which):
+        try:
+            return getattr(cert, which)
+        except Exception:
+            return None
+
+    issuer, subject = _read('issuer'), _read('subject')
+    if issuer is not None and subject is not None:
+        self_signed = issuer == subject
+    else:
+        raw_issuer, raw_subject = _raw_names(cert.tbs_certificate_bytes)
+        self_signed = raw_issuer == raw_subject
 
     def _name(name):
         try:
@@ -256,8 +312,8 @@ def inspect_certificate(der, now=None):
         dns_names = []
 
     return {
-        'subject': _name(cert.subject),
-        'issuer': _name(cert.issuer),
+        'subject': _name(subject),
+        'issuer': _name(issuer),
         'dns_names': [str(n)[:253] for n in dns_names],
         'not_before': not_before.strftime('%Y-%m-%d'),
         'not_after': not_after.strftime('%Y-%m-%d'),
