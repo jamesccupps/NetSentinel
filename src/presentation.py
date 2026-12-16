@@ -27,6 +27,7 @@ __all__ = [
     'endpoint', 'vault_rows', 'find_vault_entry', 'VAULT_ROWS_SHOWN',
     'network_rows', 'packet_loss', 'packet_loss_problem', 'health_rows',
     'packets_since', 'packet_log_line', 'top_flows', 'flow_key_id', 'flow_row',
+    'ALERT_SORT_KEYS', 'alert_rules', 'alerts_count_note', 'alert_text',
 ]
 
 SEVERITY_ORDER = {'LOW': 0, 'MEDIUM': 1, 'HIGH': 2, 'CRITICAL': 3}
@@ -216,14 +217,16 @@ def flow_row(flow):
 
 
 def filter_alerts(alerts, severity=None, category=None, since=None,
-                  acknowledged=None, search=None, until=None):
+                  acknowledged=None, search=None, until=None, rule=None):
     """
     Apply display filters. `severity` is an exact match, matching the GUI dropdown;
-    use severity_at_least for a threshold.
+    use severity_at_least for a threshold. `rule` is a rule id.
     """
     result = list(alerts)
     if severity and severity != 'ALL':
         result = [a for a in result if _get(a, 'severity') == severity]
+    if rule and rule != 'ALL':
+        result = [a for a in result if _get(a, 'rule_id') == rule]
     if category and category != 'ALL':
         result = [a for a in result if _get(a, 'category') == category]
     if since is not None:
@@ -238,15 +241,98 @@ def filter_alerts(alerts, severity=None, category=None, since=None,
     return result
 
 
+def _route(alert):
+    try:
+        port = int(_get(alert, 'dst_port') or 0)
+    except (TypeError, ValueError):
+        port = 0
+    return (str(_get(alert, 'src_ip') or ''), str(_get(alert, 'dst_ip') or ''), port)
+
+
+# What the desktop window's alert columns sort on. Ties break on time.
+ALERT_SORT_KEYS = {
+    'time': lambda a: 0,
+    'severity': lambda a: severity_rank(_get(a, 'severity')),
+    'title': lambda a: str(_get(a, 'title') or '').lower(),
+    'route': _route,
+    'rule': lambda a: str(_get(a, 'rule_id') or ''),
+    'ack': lambda a: bool(_get(a, 'acknowledged')),
+}
+
+
 def sort_alerts(alerts, key='time', newest_first=True):
-    """Sort by 'time' or 'severity'. Severity ties break on recency."""
-    if key == 'severity':
-        return sorted(alerts,
-                      key=lambda a: (severity_rank(_get(a, 'severity')),
-                                     _get(a, 'timestamp') or 0),
-                      reverse=True)
-    return sorted(alerts, key=lambda a: _get(a, 'timestamp') or 0,
+    """
+    Sort by a column of ALERT_SORT_KEYS ('time', 'severity', 'title', 'route',
+    'rule', 'ack'); newest_first: descending. Ties break on time, in the same
+    direction.
+    """
+    column = ALERT_SORT_KEYS.get(key, ALERT_SORT_KEYS['time'])
+    return sorted(alerts, key=lambda a: (column(a), _get(a, 'timestamp') or 0),
                   reverse=newest_first)
+
+
+def alert_rules(alerts):
+    """The rule ids among these alerts, for a rule filter, in order."""
+    return sorted({str(r) for r in (_get(a, 'rule_id') for a in alerts) if r})
+
+
+def alerts_count_note(matched, total, shown):
+    """What the alert list says about itself: '12 of 3,400 alerts', and
+    when more match than fit, which part is listed."""
+    if matched == total:
+        note = f"{total:,} alert{'' if total == 1 else 's'}"
+    else:
+        note = f"{matched:,} of {total:,} alerts"
+    if matched > shown:
+        note += f", the first {shown:,} listed"
+    return note
+
+
+# Copy details: at most this much of any one evidence value. Evidence comes
+# off the network.
+ALERT_TEXT_VALUE_LIMIT = 4000
+
+
+def _text_value(value, limit=ALERT_TEXT_VALUE_LIMIT):
+    text = str(value)
+    return text if len(text) <= limit else text[:limit] + ' ...'
+
+
+def alert_text(alert):
+    """An alert as plain text, for the clipboard: its fields, then its evidence."""
+    lines = [f"{_get(alert, 'severity') or ''}  {_get(alert, 'title') or ''}".strip()]
+    when = _get(alert, 'time_str') or (format_timestamp(_get(alert, 'timestamp'),
+                                                        '%Y-%m-%d %H:%M:%S')
+                                       if _get(alert, 'timestamp') else '')
+    for label, value in (
+            ('Time', when),
+            ('From', endpoint(_get(alert, 'src_ip'), _get(alert, 'src_port'))),
+            ('To', endpoint(_get(alert, 'dst_ip'), _get(alert, 'dst_port'))),
+            ('Protocol', _get(alert, 'protocol')),
+            ('Rule', _get(alert, 'rule_id')),
+            ('Category', _get(alert, 'category')),
+            ('Acknowledged', 'yes' if _get(alert, 'acknowledged') else '')):
+        if value:
+            lines.append(f"{label}: {_text_value(value)}")
+    description = _get(alert, 'description')
+    if description:
+        lines += ['', _text_value(description)]
+    evidence = _get(alert, 'evidence')
+    if isinstance(evidence, dict) and evidence:
+        lines += ['', 'Evidence:']
+        for key, value in evidence.items():
+            if isinstance(value, (list, tuple, set)):
+                lines.append(f"  {key}:")
+                items = list(value)
+                lines += [f"    - {_text_value(item)}" for item in items[:100]]
+                if len(items) > 100:
+                    lines.append(f"    ... and {len(items) - 100} more")
+            elif isinstance(value, dict):
+                lines.append(f"  {key}:")
+                lines += [f"    {k}: {_text_value(v)}" for k, v in list(value.items())[:100]]
+            else:
+                lines.append(f"  {key}: {_text_value(value)}")
+    return '\n'.join(lines) + '\n'
 
 
 def summarise_alert_counts(alerts):

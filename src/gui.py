@@ -12,7 +12,7 @@ import threading
 import time
 import logging
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox, filedialog, font as tkfont
 from collections import deque
 
 from src import presentation, ui_scale, __version__
@@ -132,6 +132,9 @@ SEVERITY_COLORS = {
 # Rows the Alerts tab shows, newest first; the alert store keeps more
 # (alerts.max_stored), and Export has them all.
 ALERTS_SHOWN = 1000
+
+# The Alerts tab's order until a column heading is clicked: newest first.
+ALERT_SORT_DEFAULT = ('time', True)
 # The File Analyzer's list of what a capture raised.
 PCAP_ALERTS_SHOWN = 2000
 # How often alerts heard from other threads are added to the window (ms).
@@ -462,6 +465,33 @@ class MiniChart(tk.Canvas):
         return f"{val:.0f}"
 
 
+# One evidence value shows at most this many characters; Copy details has more.
+EVIDENCE_SHOWN = 4000
+
+
+def selectable_text(parent, text, fg=None, font=('Consolas', 9), width=500, max_lines=30):
+    """
+    Read-only text that can be selected and copied, sized to its content:
+    the alert window's evidence was all Labels, and none of it could be
+    copied. width is in pixels at 100%. The text came off the network: cut to
+    EVIDENCE_SHOWN.
+    """
+    text = str(text)
+    if len(text) > EVIDENCE_SHOWN:
+        text = text[:EVIDENCE_SHOWN] + ' ...'
+    char = max(1, tkfont.Font(root=parent, font=font).measure('0'))
+    columns = max(10, px(width) // char)
+    lines = sum(max(1, -(-len(line) // columns)) for line in text.split('\n'))
+    bg = parent.cget('bg')
+    widget = tk.Text(parent, font=font, fg=fg or COLORS['text'], bg=bg, relief='flat', bd=0,
+                     highlightthickness=0, wrap='word', width=columns,
+                     height=min(lines, max_lines), padx=0, pady=0, cursor='xterm',
+                     selectbackground=COLORS['accent'], inactiveselectbackground=COLORS['accent'])
+    widget.insert('1.0', text)
+    widget.config(state='disabled')         # selectable, and copied with Ctrl+C
+    return widget
+
+
 class AlertDetailWindow:
     """Popup window showing full alert details with domain resolution and structured analysis."""
 
@@ -629,10 +659,8 @@ class AlertDetailWindow:
             if ek in evidence:
                 exp_card = Card(scroll_inner, title="HOW THIS IS EXPLOITED")
                 exp_card.pack(fill='x', pady=(0, 6))
-                tk.Label(exp_card, text=str(evidence[ek]),
-                        font=('Segoe UI', 9), fg=COLORS['text'],
-                        bg=COLORS['bg_card'], wraplength=px(670),
-                        justify='left', anchor='w', padx=4, pady=4).pack(fill='x')
+                selectable_text(exp_card, evidence[ek], font=('Segoe UI', 9),
+                                width=670).pack(fill='x', padx=4, pady=4)
                 shown_keys.add(ek)
                 break
 
@@ -642,31 +670,24 @@ class AlertDetailWindow:
             if fk in evidence:
                 fix_card = Card(scroll_inner, title="HOW TO FIX")
                 fix_card.pack(fill='x', pady=(0, 6))
-                fix_text = str(evidence[fk])
-                tk.Label(fix_card, text=fix_text,
-                        font=('Segoe UI', 9), fg=COLORS['green'],
-                        bg=COLORS['bg_card'], wraplength=px(670),
-                        justify='left', anchor='w', padx=4, pady=4).pack(fill='x')
+                selectable_text(fix_card, evidence[fk], fg=COLORS['green'],
+                                font=('Segoe UI', 9), width=670).pack(fill='x', padx=4, pady=4)
                 shown_keys.add(fk)
 
         # Section: Is this malicious?
         if 'is_this_malicious' in evidence:
             mal_card = Card(scroll_inner, title="IS THIS MALICIOUS?")
             mal_card.pack(fill='x', pady=(0, 6))
-            tk.Label(mal_card, text=str(evidence['is_this_malicious']),
-                    font=('Segoe UI', 9), fg=COLORS['yellow'],
-                    bg=COLORS['bg_card'], wraplength=px(670),
-                    justify='left', anchor='w', padx=4, pady=4).pack(fill='x')
+            selectable_text(mal_card, evidence['is_this_malicious'], fg=COLORS['yellow'],
+                            font=('Segoe UI', 9), width=670).pack(fill='x', padx=4, pady=4)
             shown_keys.add('is_this_malicious')
 
         # Section: Description (if not already shown)
         if 'description' in evidence and 'description' not in shown_keys:
             desc_card = Card(scroll_inner, title="DETAILS")
             desc_card.pack(fill='x', pady=(0, 6))
-            tk.Label(desc_card, text=str(evidence['description']),
-                    font=('Segoe UI', 9), fg=COLORS['text_dim'],
-                    bg=COLORS['bg_card'], wraplength=px(670),
-                    justify='left', anchor='w', padx=4, pady=4).pack(fill='x')
+            selectable_text(desc_card, evidence['description'], fg=COLORS['text_dim'],
+                            font=('Segoe UI', 9), width=670).pack(fill='x', padx=4, pady=4)
             shown_keys.add('description')
 
         # Section: Extra context fields
@@ -716,6 +737,11 @@ class AlertDetailWindow:
                       bg=COLORS['bg_input'], fg=COLORS['text'], relief='flat',
                       padx=12, pady=4, cursor='hand2',
                       command=lambda: open_vault(alert_dict)).pack(side='left', padx=4)
+        self._copy_button = tk.Button(buttons, text="Copy details", font=('Segoe UI', 9),
+                                      bg=COLORS['bg_input'], fg=COLORS['text'], relief='flat',
+                                      padx=12, pady=4, cursor='hand2',
+                                      command=self._copy_details)
+        self._copy_button.pack(side='left', padx=4)
         close_btn = tk.Button(buttons, text="Close", font=('Segoe UI', 9),
                              bg=COLORS['bg_input'], fg=COLORS['text'],
                              relief='flat', padx=16, pady=4, cursor='hand2',
@@ -747,8 +773,15 @@ class AlertDetailWindow:
         for b in self._judge_buttons:
             b.config(state='disabled')
 
+    def _copy_details(self):
+        """The alert as plain text, on the clipboard."""
+        self.win.clipboard_clear()
+        self.win.clipboard_append(presentation.alert_text(self._alert_dict))
+        self._copy_button.config(text="Copied")
+
     def _render_evidence(self, parent, items):
-        """Render a list of (key, value) evidence pairs."""
+        """Render a list of (key, value) evidence pairs, as text that can be
+        selected and copied."""
         for key, value in items:
             display_key = key.replace('_', ' ').title()
             row = tk.Frame(parent, bg=COLORS['bg_card'])
@@ -759,28 +792,17 @@ class AlertDetailWindow:
                     anchor='nw', width=20).pack(side='left', anchor='n')
 
             if isinstance(value, list):
-                list_frame = tk.Frame(row, bg=COLORS['bg_card'])
-                list_frame.pack(side='left', fill='x', expand=True)
-                for item in value[:10]:
-                    tk.Label(list_frame, text=f"• {item}", font=('Consolas', 9),
-                            fg=COLORS['cyan'], bg=COLORS['bg_card'],
-                            anchor='w', wraplength=px(500)).pack(fill='x')
+                text = '\n'.join(f"• {item}" for item in value[:10])
                 if len(value) > 10:
-                    tk.Label(list_frame, text=f"  ... and {len(value)-10} more",
-                            font=('Consolas', 8), fg=COLORS['text_dim'],
-                            bg=COLORS['bg_card']).pack(fill='x')
+                    text += f"\n  ... and {len(value) - 10} more (Copy details has them)"
+                selectable_text(row, text, fg=COLORS['cyan']).pack(
+                    side='left', fill='x', expand=True)
             elif isinstance(value, dict):
-                dict_frame = tk.Frame(row, bg=COLORS['bg_card'])
-                dict_frame.pack(side='left', fill='x', expand=True)
-                for k, v in value.items():
-                    if v:
-                        tk.Label(dict_frame, text=f"{k}: {v}", font=('Consolas', 9),
-                                fg=COLORS['text'], bg=COLORS['bg_card'],
-                                anchor='w', wraplength=px(500)).pack(fill='x')
+                text = '\n'.join(f"{k}: {v}" for k, v in value.items() if v)
+                selectable_text(row, text).pack(side='left', fill='x', expand=True)
             else:
-                tk.Label(row, text=str(value), font=('Consolas', 9),
-                        fg=COLORS['text'], bg=COLORS['bg_card'],
-                        anchor='w', wraplength=px(500)).pack(side='left', padx=(4, 0))
+                selectable_text(row, value).pack(side='left', fill='x', expand=True,
+                                                 padx=(4, 0))
 
 
 class AlertTable(tk.Frame):
@@ -796,7 +818,8 @@ class AlertTable(tk.Frame):
                ('route', 'From → to', 270), ('rule', 'Rule', 160), ('ack', 'Ack', 40))
 
     def __init__(self, parent, actions=None, lookup=None, limit=ALERTS_SHOWN, height=20,
-                 columns=('time', 'severity', 'title', 'route', 'rule', 'ack'), **kwargs):
+                 columns=('time', 'severity', 'title', 'route', 'rule', 'ack'), on_sort=None,
+                 **kwargs):
         kwargs.setdefault('bg', COLORS['bg_card'])
         super().__init__(parent, **kwargs)
         self._actions = actions
@@ -804,10 +827,15 @@ class AlertTable(tk.Frame):
         self._limit = limit
         self._rows = {}                 # table row -> alert dict
         shown = [c for c in self.COLUMNS if c[0] in columns]
+        self._labels = {col: label for col, label, _width in shown}
         tree = ttk.Treeview(self, columns=[c[0] for c in shown], show='headings',
                             height=height, selectmode='browse')
         for col, label, width in shown:
-            tree.heading(col, text=label)
+            # A click on a column's heading sorts by it, when the owner sorts.
+            if on_sort is not None:
+                tree.heading(col, text=label, command=lambda c=col: on_sort(c))
+            else:
+                tree.heading(col, text=label)
             tree.column(col, width=px(width), minwidth=px(35), anchor='w',
                         stretch=col in ('title', 'route'))
         for sev, colour in SEVERITY_COLORS.items():
@@ -839,11 +867,33 @@ class AlertTable(tk.Frame):
                                 tags=(str(alert.get('severity', '')),))
         self._rows[item] = alert
 
+    def set_sort(self, column, descending):
+        """Mark the column the rows are sorted by."""
+        for col, label in self._labels.items():
+            arrow = (' ▼' if descending else ' ▲') if col == column else ''
+            self.tree.heading(col, text=label + arrow)
+
+    def selected_id(self):
+        """The selected row's alert id, or None."""
+        chosen = self.tree.selection()
+        alert = self._rows.get(chosen[0]) if chosen else None
+        return alert.get('id') if alert else None
+
     def show(self, alerts):
-        """Replace the rows: alerts newest first, at most the limit."""
+        """Replace the rows: alerts in the order given, at most the limit. The
+        selected alert stays selected, and the list where it was scrolled to."""
+        chosen = self.selected_id()
+        top = self.tree.yview()[0]
         self.clear()
         for alert in list(alerts)[:self._limit]:
             self._insert(alert, 'end')
+        if chosen is not None:
+            for item, alert in self._rows.items():
+                if alert.get('id') == chosen:
+                    self.tree.selection_set(item)
+                    self.tree.focus(item)
+                    break
+        self.tree.yview_moveto(top)
 
     def add(self, alerts, at_top=True):
         """Add alerts in the order they came, oldest first: at the top, newest
@@ -1326,18 +1376,51 @@ class NetSentinelGUI:
     # Alerts Tab
     # ──────────────────────────────────────────────────────────────────────────
     def _build_alerts_tab(self, parent):
-        # Toolbar
-        toolbar = tk.Frame(parent, bg=COLORS['bg_dark'])
-        toolbar.pack(fill='x', padx=8, pady=8)
+        # Finding an alert: a search over the alert and its evidence, the
+        # severity, the rule, open only. It was an exact severity over the
+        # newest 1,000 and nothing else.
+        filters = tk.Frame(parent, bg=COLORS['bg_dark'])
+        filters.pack(fill='x', padx=8, pady=(8, 4))
 
-        tk.Label(toolbar, text="Filter:", font=('Segoe UI', 9),
-                fg=COLORS['text_dim'], bg=COLORS['bg_dark']).pack(side='left')
+        def label(text):
+            tk.Label(filters, text=text, font=('Segoe UI', 9), fg=COLORS['text_dim'],
+                     bg=COLORS['bg_dark']).pack(side='left')
 
-        self._alert_filter = ttk.Combobox(toolbar, values=['ALL', 'LOW', 'MEDIUM', 'HIGH', 'CRITICAL'],
-                                           state='readonly', width=12)
+        label("Search:")
+        self._alert_search = tk.StringVar()
+        tk.Entry(filters, textvariable=self._alert_search, font=('Segoe UI', 9),
+                 bg=COLORS['bg_input'], fg=COLORS['text'], insertbackground=COLORS['text'],
+                 relief='flat', width=28).pack(side='left', padx=(4, 12), ipady=2)
+        # A moment after typing stops: each keystroke searched every alert.
+        self._alert_search.trace_add('write', lambda *a: self._alerts_filter_changed(delay=300))
+
+        label("Severity:")
+        self._alert_filter = ttk.Combobox(filters, values=['ALL', 'LOW', 'MEDIUM', 'HIGH', 'CRITICAL'],
+                                          state='readonly', width=10)
         self._alert_filter.set('ALL')
-        self._alert_filter.pack(side='left', padx=8)
-        self._alert_filter.bind('<<ComboboxSelected>>', lambda e: self._refresh_alerts_display())
+        self._alert_filter.pack(side='left', padx=(4, 12))
+        self._alert_filter.bind('<<ComboboxSelected>>', lambda e: self._alerts_filter_changed())
+
+        label("Rule:")
+        self._alert_rule = ttk.Combobox(filters, values=['ALL'], state='readonly', width=26,
+                                        postcommand=self._fill_alert_rules)
+        self._alert_rule.set('ALL')
+        self._alert_rule.pack(side='left', padx=(4, 12))
+        self._alert_rule.bind('<<ComboboxSelected>>', lambda e: self._alerts_filter_changed())
+
+        self._alert_open_only = tk.BooleanVar(value=False)
+        tk.Checkbutton(filters, text="Open only", variable=self._alert_open_only,
+                       font=('Segoe UI', 9), fg=COLORS['text'], bg=COLORS['bg_dark'],
+                       activebackground=COLORS['bg_dark'], activeforeground=COLORS['text'],
+                       selectcolor=COLORS['bg_input'],
+                       command=self._alerts_filter_changed).pack(side='left')
+
+        self._alert_count = tk.Label(filters, text='', font=('Segoe UI', 9),
+                                     fg=COLORS['text_dim'], bg=COLORS['bg_dark'])
+        self._alert_count.pack(side='left', padx=12)
+
+        toolbar = tk.Frame(parent, bg=COLORS['bg_dark'])
+        toolbar.pack(fill='x', padx=8, pady=(0, 8))
 
         tk.Button(toolbar, text="🗑  Clear All", font=('Segoe UI', 8),
                  bg=COLORS['bg_input'], fg=COLORS['text_dim'],
@@ -1361,18 +1444,21 @@ class NetSentinelGUI:
                  relief='flat', cursor='hand2',
                  command=self._show_rule_record).pack(side='right', padx=4)
 
-        tk.Label(toolbar, text="Open an alert to mark it real or a false positive.",
+        tk.Label(toolbar, text="Open an alert to mark it real or a false positive. "
+                               "Click a column's heading to sort by it.",
                  font=('Segoe UI', 8), fg=COLORS['text_dim'],
-                 bg=COLORS['bg_dark']).pack(side='left', padx=12)
+                 bg=COLORS['bg_dark']).pack(side='left')
 
+        self._alert_sort = ALERT_SORT_DEFAULT
+        self._alerts_refresh_pending = None
         self._alerts_table = AlertTable(parent, actions=self._alert_actions,
-                                        lookup=self._current_alert)
+                                        lookup=self._current_alert,
+                                        on_sort=self._sort_alerts_by)
         self._alerts_table.pack(fill='both', expand=True, padx=8, pady=(0, 8))
 
         # The alerts stored before this window existed: the listener never heard them.
         try:
-            self._alerts_table.show(
-                a.to_dict() for a in self.app.alert_manager.get_alerts(limit=ALERTS_SHOWN))
+            self._refresh_alerts_display()
         except Exception as e:
             logger.debug("Failed to load historical alerts into GUI: %s", e)
 
@@ -3127,13 +3213,19 @@ class NetSentinelGUI:
         self.root.after(ALERT_BATCH_MS, self._drain_alerts)
 
     def _add_alerts_to_gui(self, alerts):
-        """Alerts in the order they came: to the Alerts tab (as its filter
-        allows) and the dashboard's most recent."""
-        sev_filter = self._alert_filter.get() if hasattr(self, '_alert_filter') else 'ALL'
-        shown = [a.to_dict() for a in alerts
-                 if sev_filter in ('ALL', '') or a.severity == sev_filter]
-        if shown:
-            self._alerts_table.add(shown)
+        """Alerts in the order they came: to the Alerts tab and the
+        dashboard's most recent."""
+        if self._alerts_filtered() or self._alert_sort != ALERT_SORT_DEFAULT:
+            # Where they belong, and whether at all, takes the whole list:
+            # once a second at most, however fast they come.
+            if self._alerts_refresh_pending is None:
+                self._alerts_refresh_pending = self.root.after(
+                    1000, self._refresh_alerts_display)
+        else:
+            self._alerts_table.add([a.to_dict() for a in alerts])
+            total = len(self._stored_alerts())
+            self._alert_count.config(
+                text=presentation.alerts_count_note(total, total, ALERTS_SHOWN))
         self._update_recent_alerts()
 
     def _current_alert(self, alert_id):
@@ -3141,15 +3233,63 @@ class NetSentinelGUI:
         alert = self.app.alert_manager.get_alert(alert_id)
         return alert.to_dict() if alert is not None else None
 
-    def _refresh_alerts_display(self):
-        """Re-render alerts tab based on current filter selection."""
-        sev_filter = self._alert_filter.get()
+    def _stored_alerts(self):
+        """Every alert kept, newest first."""
+        manager = self.app.alert_manager
+        return manager.get_alerts(limit=manager.max_stored)
 
-        # Reload from the alert manager (newest first), then apply the display filter
-        alerts = presentation.filter_alerts(
-            self.app.alert_manager.get_alerts(limit=self.app.alert_manager.max_stored),
-            severity=sev_filter)
-        self._alerts_table.show(a.to_dict() for a in alerts[:ALERTS_SHOWN])
+    def _alert_filters(self):
+        """The Alerts tab's filters, as presentation.filter_alerts takes them."""
+        return {'search': self._alert_search.get().strip(),
+                'severity': self._alert_filter.get(),
+                'rule': self._alert_rule.get(),
+                'acknowledged': False if self._alert_open_only.get() else None}
+
+    def _alerts_filtered(self):
+        f = self._alert_filters()
+        return bool(f['search'] or f['severity'] not in ('ALL', '')
+                    or f['rule'] not in ('ALL', '') or f['acknowledged'] is not None)
+
+    def _alert_view(self):
+        """(The alerts the filter matches, in the table's order; how many are kept.)"""
+        stored = self._stored_alerts()
+        matched = presentation.filter_alerts(stored, **self._alert_filters())
+        if self._alert_sort != ALERT_SORT_DEFAULT:
+            matched = presentation.sort_alerts(matched, *self._alert_sort)
+        return matched, len(stored)
+
+    def _refresh_alerts_display(self):
+        """List what the filter matches, in the chosen order, and say how many."""
+        self._alerts_refresh_pending = None
+        matched, total = self._alert_view()
+        self._alerts_table.show(a.to_dict() for a in matched[:ALERTS_SHOWN])
+        self._alert_count.config(
+            text=presentation.alerts_count_note(len(matched), total, ALERTS_SHOWN))
+
+    def _alerts_filter_changed(self, delay=0):
+        """A filter changed: list again, now or `delay` ms after the last change."""
+        if self._alerts_refresh_pending is not None:
+            self.root.after_cancel(self._alerts_refresh_pending)
+            self._alerts_refresh_pending = None
+        if delay:
+            self._alerts_refresh_pending = self.root.after(delay, self._refresh_alerts_display)
+        else:
+            self._refresh_alerts_display()
+
+    def _fill_alert_rules(self):
+        """The rule filter offers the rules among the alerts kept, as it opens."""
+        self._alert_rule.config(values=['ALL'] + presentation.alert_rules(self._stored_alerts()))
+
+    def _sort_alerts_by(self, column):
+        """A column heading was clicked: sort by it, or the other way round."""
+        key, descending = self._alert_sort
+        if key == column:
+            self._alert_sort = (column, not descending)
+        else:
+            # Newest, worst and acknowledged first; words from A.
+            self._alert_sort = (column, column in ('time', 'severity', 'ack'))
+        self._alerts_table.set_sort(*self._alert_sort)
+        self._refresh_alerts_display()
 
     def _clear_all_alerts(self):
         if messagebox.askyesno("Clear Alerts", "Clear all alerts?"):
@@ -3184,15 +3324,28 @@ class NetSentinelGUI:
                 r['acknowledged_only'], r['open'], '—' if rate is None else f"{rate:.0%}"))
 
     def _export_alerts(self):
+        """Write the alerts the filter matches, in the table's order. With none,
+        say so: it used to write no file and report success."""
+        matched, _total = self._alert_view()
+        if not matched:
+            messagebox.showinfo("Export", "No alerts match the filter: nothing to export."
+                                if self._alerts_filtered() else "There are no alerts to export.")
+            return
         filepath = filedialog.asksaveasfilename(
             defaultextension='.json',
             filetypes=[('JSON', '*.json'), ('CSV', '*.csv')],
             title='Export Alerts'
         )
-        if filepath:
-            fmt = 'csv' if filepath.endswith('.csv') else 'json'
-            self.app.alert_manager.export_alerts(filepath, format=fmt)
-            messagebox.showinfo("Export", f"Alerts exported to {filepath}")
+        if not filepath:
+            return
+        fmt = 'csv' if filepath.lower().endswith('.csv') else 'json'
+        try:
+            count = self.app.alert_manager.export_alerts(filepath, format=fmt, alerts=matched)
+        except OSError as e:
+            messagebox.showerror("Export", f"Could not write {filepath}: {e}")
+            return
+        messagebox.showinfo("Export", f"{count:,} alert{'' if count == 1 else 's'} "
+                                      f"exported to {filepath}")
 
     # ──────────────────────────────────────────────────────────────────────────
     # Update Loop

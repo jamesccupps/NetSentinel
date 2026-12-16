@@ -310,10 +310,15 @@ class AlertManager:
                 self._alerts.clear()
 
     def export_alerts(self, filepath, format='json', severity=None,
-                     category=None, since=None, until=None):
-        """Export alerts to a file with optional filters. Returns number exported."""
-        with self._lock:
-            data = [a.to_dict() for a in self._alerts]
+                     category=None, since=None, until=None, alerts=None):
+        """Export alerts to a file with optional filters. Returns number exported.
+        alerts: these (Alert objects) instead of every one kept, as the desktop
+        window's filter matched them."""
+        if alerts is not None:
+            data = [a.to_dict() for a in alerts]
+        else:
+            with self._lock:
+                data = [a.to_dict() for a in self._alerts]
 
         # Apply filters
         if severity:
