@@ -37,6 +37,7 @@ import test_sensor_mode as mirror  # noqa: E402
 from test_snmp_community import snmp, sweep  # noqa: E402
 from test_third_review import T0, DAY, http_get, tcp, udp  # noqa: E402
 from test_upload_history import engine as upload_engine, exfil, upload  # noqa: E402
+from test_verifier_evidence import connect, engine as cloud_engine, resolve  # noqa: E402
 
 PC = '192.168.10.32'
 GATEWAY = '192.168.10.1'
@@ -413,6 +414,15 @@ class TestAttacksStillAlert(unittest.TestCase):
                                protocol='TCP', flags='S'))
         self.assertRaised(alerts, 'THREAT-INTEL-IP', 'HIGH')
 
+    def test_a_c2_server_reached_by_its_cloud_machines_name(self):
+        """LOW "Shared Cloud IP in Threat Feed, probably a false positive": the
+        name under amazonaws.com is whoever rented the machine."""
+        ids, alerts = cloud_engine()
+        resolve(ids, 'ec2-203-0-113-66.compute-1.amazonaws.com')
+        connect(ids)
+        self.assertRaised(verified(alerts), 'THREAT-INTEL-IP', 'CRITICAL',
+                          title='Known Malicious IP')
+
     def test_an_exposure_back_after_it_was_marked_fixed(self):
         pipeline = _Pipeline()
         pipeline.feed(ha_token_request())
@@ -470,6 +480,15 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
         self.assertEqual({a.evidence['first_large_upload'] for a in exfil(alerts)}, {True})
         self.assertEqual([round(a.evidence['threshold_mb']) for a in exfil(alerts)],
                          [100, 400, 1600])
+
+    def test_a_listed_address_that_serves_googles_own_service(self):
+        """A shared address reached as docs.google.com, a name only Google holds,
+        is still the LOW "Shared Cloud IP"."""
+        ids, alerts = cloud_engine()
+        resolve(ids, 'docs.google.com')
+        connect(ids)
+        [hit] = [a for a in verified(alerts) if a.rule_id == 'THREAT-INTEL-IP']
+        self.assertEqual(sev(hit), 'LOW')
 
     def test_edges_own_headless_job(self):
         """Five HIGH "Suspicious User Agent" alerts: Edge, headless, asking Microsoft."""

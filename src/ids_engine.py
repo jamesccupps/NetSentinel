@@ -20,6 +20,7 @@ from src.config import as_float, as_int
 from src.dns_analysis import DnsResponseMonitor, DnsTunnelMonitor
 from src.ipcache import is_private
 from src.lan_threats import LanThreatMonitor
+from src.net_detect import tenant_named_suffix
 from src.sensor import SensorContext, sensor_mode
 from src.upload_history import UploadHistory
 
@@ -818,13 +819,17 @@ class IDSEngine:
                     # legitimate cloud services. Only vouched names count as cloud:
                     # one TLS handshake naming docs.google.com made a C2 address
                     # "Shared Cloud IP... probably a false positive" at LOW.
+                    # And only names the provider itself holds: anyone has a
+                    # name under amazonaws.com or cloudfront.net, the C2's
+                    # operator included (net_detect.TENANT_NAMED_DOMAINS).
                     vouched = self._vouched_domains_for_ip(ip_field)
                     is_cloud_service = False
                     cloud_domains = []
                     non_cloud_domains = []
                     if self.net_env and associated_domains:
                         for d in associated_domains:
-                            if d in vouched and self.net_env.is_known_cloud_domain(d):
+                            if d in vouched and self.net_env.is_known_cloud_domain(d) \
+                                    and not tenant_named_suffix(d):
                                 is_cloud_service = True
                                 cloud_domains.append(d)
                             else:
@@ -969,11 +974,17 @@ class IDSEngine:
             # FIRST: Check if this is a first-party cloud domain (docs.google.com,
             # outlook.office365.com, etc.). These appear in feeds like URLhaus
             # because users share malware THROUGH the service, but the domain
-            # itself is legitimate. Skip entirely.
+            # itself is legitimate. Skip entirely. Not a name its tenant chose
+            # (a bucket under s3.amazonaws.com, a CloudFront endpoint): that one
+            # is the tenant's, and a listing of it is about the tenant.
             is_first_party_cloud = False
             is_cloud_hosting = False
             if self.net_env:
-                if self.net_env.is_known_cloud_domain(observed_domain):
+                if tenant_named_suffix(observed_domain):
+                    is_cloud_hosting = bool(
+                        self.net_env.is_known_cloud_domain(observed_domain)
+                        or self.net_env.is_cloud_hosting_domain(observed_domain))
+                elif self.net_env.is_known_cloud_domain(observed_domain):
                     is_first_party_cloud = True
                 elif self.net_env.is_cloud_hosting_domain(observed_domain):
                     is_cloud_hosting = True

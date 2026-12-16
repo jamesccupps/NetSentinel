@@ -31,6 +31,7 @@ import socket
 import threading
 import logging
 
+from src.net_detect import tenant_named_suffix
 from src.upload_history import GROWTH
 
 logger = logging.getLogger("NetSentinel.AlertVerify")
@@ -354,8 +355,10 @@ class AlertVerifier:
         hosted_on_cloud = evidence.get('hosted_on_cloud', False)
 
         # First-party cloud domains should never have reached here (filtered in IDS)
-        # but double-check just in case
-        if self.net_env and self.net_env.is_known_cloud_domain(domain):
+        # but double-check just in case. A tenant's own name under a cloud's
+        # suffix does reach here, and is the tenant's, not the cloud's.
+        if self.net_env and self.net_env.is_known_cloud_domain(domain) \
+                and not tenant_named_suffix(domain):
             reasoning.append(f"First-party cloud service domain: {domain}")
             reasoning.append("Listed in feed because users share malicious content THROUGH the service")
             return {'verdict': AlertVerdict.FALSE_POSITIVE, 'confidence': 0.95,

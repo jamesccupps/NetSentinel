@@ -360,6 +360,11 @@ NOISY_BENIGN_PORTS = {
 # NOTE: Cloud HOSTING domains (appspot.com, azurewebsites.net, herokuapp.com)
 # are listed separately as CLOUD_HOSTING_DOMAINS — they get flagged at reduced
 # severity because legitimate and malicious sites both live there.
+#
+# This list answers "is this a cloud's or a CDN's name", which is all the
+# fast-flux check, the DNS heuristics and forensics ask. It does not answer
+# "is the provider itself at the other end": see TENANT_NAMED_DOMAINS below
+# and tenant_named_suffix(), which anything that lowers an alert must ask too.
 
 KNOWN_CLOUD_DOMAINS = {
     # ─── Google ──────────────────────────────────────────────
@@ -379,6 +384,9 @@ KNOWN_CLOUD_DOMAINS = {
     'onenote.com', 'sharepoint.com', 'onedrive.com', 'live.net',
     'windows.net', 'trafficmanager.net', 'msecnd.net', 'aspnetcdn.com',
     'xbox.com', 'xboxlive.com', 'linkedin.com', 'licdn.com',
+    # Microsoft's own hosts under suffixes its customers also name hosts
+    # under (TENANT_NAMED_DOMAINS): the sign-in page and the Azure portal.
+    'login.windows.net', 'portal.azure.com', 'management.azure.com',
     # Microsoft 365's own domain. .microsoft is Microsoft's brand TLD: nobody
     # else can have a name under it.
     'cloud.microsoft',
@@ -554,6 +562,53 @@ CLOUD_HOSTING_DOMAINS = {
     'carrd.co',              # Carrd
     'notion.site',           # Notion public pages
 }
+
+# The entries of KNOWN_CLOUD_DOMAINS under which a customer of the provider, or
+# anyone with an account, decides what a name points at or serves. A name there
+# says whose platform it is and nothing about who is at the other end:
+# ec2-203-0-113-66.compute-1.amazonaws.com is whoever rented that machine. A
+# feed-listed C2 address reached under such a name was a LOW "Shared Cloud IP",
+# "probably a false positive".
+#
+# Left as first-party: a provider's own application with an account per
+# customer (sharepoint.com, slack.com, zendesk.com), where the provider's
+# servers and software answer whichever customer it is; and Akamai's, Edgecast's
+# and Limelight's names, which are sold by contract rather than to anyone with
+# a card.
+TENANT_NAMED_DOMAINS = frozenset({
+    # A customer's own machine, load balancer, storage account or endpoint
+    'amazonaws.com', 'googleusercontent.com', 'azure.com', 'azure.net',
+    'windows.net', 'trafficmanager.net',
+    # A CDN endpoint in front of whatever server its customer chose
+    'cloudfront.net', 'azureedge.net', 'msecnd.net', 'fastly.net', 'fastlylb.net',
+    'stackpathdns.com',
+    # Sites their authors name
+    'wordpress.com', 'squarespace.com', 'myshopify.com', 'tumblr.com',
+    # Anyone's files, served to anyone, and bots anyone can run
+    'githubusercontent.com', 'dropboxusercontent.com', 'hubspotusercontent.com',
+    'discordapp.com', 'discordapp.net', 'telegram.org', 't.me',
+})
+
+_TENANT_NAMED = TENANT_NAMED_DOMAINS | CLOUD_HOSTING_DOMAINS
+
+
+def tenant_named_suffix(domain):
+    """
+    The suffix of a name under which anyone can have a name of their own
+    ('cloudfront.net' for 'd111.cloudfront.net'), or None: for a name that is
+    not a cloud's at all, and for one only its provider can hold
+    (docs.google.com). The most specific listed suffix decides, so the
+    provider's own host under a shared suffix (login.windows.net) is still the
+    provider's, and s3.amazonaws.com is hosting whatever amazonaws.com is.
+    """
+    name = (domain or '').lower().strip('.')
+    while name:
+        if name in _TENANT_NAMED:
+            return name
+        if name in KNOWN_CLOUD_DOMAINS:
+            return None
+        _, _, name = name.partition('.')
+    return None
 
 
 class NetworkEnvironment:
