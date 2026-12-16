@@ -447,6 +447,14 @@ class TestAttacksStillAlert(unittest.TestCase):
         raised = _Pipeline().feed(card_post())
         self.assertRaised(raised, 'FORENSICS-SENSITIVE-DATA', 'HIGH', title='Credit Card')
 
+    def test_a_card_number_after_an_order_number(self):
+        """Every card-shaped number is Luhn-checked, not only the first."""
+        body = b'order=4000000000000001&cardnumber=4111111111111111&cvv=123'
+        raised = _Pipeline().feed(tcp(PC, 50414, SITE, 80,
+                                      http_get('shop.example', '/checkout', method='POST',
+                                               body=body), server=80))
+        self.assertRaised(raised, 'FORENSICS-SENSITIVE-DATA', 'HIGH', title='Credit Card')
+
     def test_a_redis_that_answers_anyone(self):
         """Judged on a connection seen from its start: one open before capture
         started authenticated where nobody saw it."""

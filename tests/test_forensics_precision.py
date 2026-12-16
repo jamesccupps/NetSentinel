@@ -169,5 +169,27 @@ class TestARedisConnectionOpenBeforeCaptureStarted(unittest.TestCase):
         self.assertEqual(found(f, 'Redis No Auth'), [])
 
 
+
+class TestEveryCardShapedNumberIsChecked(unittest.TestCase):
+    """Only the first card-shaped number was Luhn-checked, so an order number
+    before the card hid the card. 4111111111111111 is the public test Visa."""
+
+    SHOP = '198.51.100.40'
+
+    def cards(self, body):
+        f = forensics()
+        f.analyze_packet(tcp(PC, 50413, self.SHOP, 80,
+                             http_get('shop.example', '/checkout', method='POST', body=body),
+                             server=80))
+        return [d['value'] for d in found(f, 'Credit Card')]
+
+    def test_a_card_after_a_number_that_is_not_one(self):
+        [detail] = self.cards(b'order=4000000000000001&cardnumber=4111111111111111&cvv=123')
+        self.assertTrue(detail.startswith('****1111'), detail)
+
+    def test_numbers_that_are_none_are_still_nothing(self):
+        self.assertEqual(self.cards(b'order=4000000000000001&ref=4000000000000003&cvv=123'), [])
+
+
 if __name__ == '__main__':
     unittest.main()

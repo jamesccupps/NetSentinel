@@ -477,6 +477,9 @@ CC_PATTERN_RE = re.compile(
     rb'(?:4\d{15}|5[1-5]\d{14}|3[47]\d{13}|6(?:011|5\d{2})\d{12})'
     rb'(?![0-9A-Za-z])')
 
+# Card-shaped numbers Luhn-checked in one packet, at most.
+_MAX_CARD_CANDIDATES = 64
+
 # SSN pattern
 SSN_RE = re.compile(rb'\b\d{3}-\d{2}-\d{4}\b')
 
@@ -2493,8 +2496,11 @@ class NetworkForensics:
         is_server_response = sport in HTTP_SERVER_PORTS
 
         if not is_server_response:
-            match = CC_PATTERN_RE.search(payload)
-            if match:
+            # Each card-shaped number is checked, not only the first: an order
+            # or account number before the card used to hide it. The first that
+            # passes Luhn is the finding; a packet of numbers is read to a bound.
+            for match in itertools.islice(CC_PATTERN_RE.finditer(payload),
+                                          _MAX_CARD_CANDIDATES):
                 cc = match.group(0).decode('utf-8', errors='replace')
                 if self._luhn_check(cc):
                     # Build context verdict
@@ -2508,6 +2514,7 @@ class NetworkForensics:
                     else:
                         self._add_timeline_event(ts, 'context_suppressed',
                             f"CC pattern ****{cc[-4:]} suppressed: {cc_context['reason']}")
+                    break
 
         # ─── SSN ─────────────────────────────────────────────
         if not is_server_response:
