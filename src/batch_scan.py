@@ -180,8 +180,9 @@ class _Item:
     def is_member(self):
         return not self.path
 
-    def materialise(self, workdir, index, max_bytes):
-        """Return a path to scan, extracting an archive member if need be."""
+    def materialise(self, workdir, index, max_bytes, open_zip=None):
+        """Return a path to scan, extracting an archive member if need be.
+        open_zip(path) gives an already open ZipFile to read the member from."""
         if self.path:
             return self.path
         if self.extracted:
@@ -192,7 +193,10 @@ class _Item:
         try:
             with contextlib.ExitStack() as stack:
                 if self.member is not None:
-                    zf = stack.enter_context(zipfile.ZipFile(self.archive))
+                    if open_zip is not None:
+                        zf = open_zip(self.archive)
+                    else:
+                        zf = stack.enter_context(zipfile.ZipFile(self.archive))
                     src = stack.enter_context(zf.open(self.member))
                 else:
                     src = stack.enter_context(contextlib.closing(self.opener()))
@@ -576,6 +580,7 @@ class _Run:
         self._index = 0
         self._position = (0, 0)
         self._zips = {}
+        self._open_zip = None      # (path, ZipFile) of the zip members are being read from
 
     # ── plumbing ──
 
@@ -608,6 +613,22 @@ class _Run:
                 self.scan_item(item)
         except _Cancelled:
             self.report['cancelled'] = True
+        finally:
+            self._close_zip()
+
+    def _zip_file(self, path):
+        # A listed zip's members come one after another, and opening the zip
+        # reads its whole central directory: once per member, 8,000 small
+        # members took 265 s against 17 s for the same bytes in a .jar.
+        if self._open_zip is None or self._open_zip[0] != path:
+            self._close_zip()
+            self._open_zip = (path, zipfile.ZipFile(path))
+        return self._open_zip[1]
+
+    def _close_zip(self):
+        if self._open_zip is not None:
+            self._open_zip[1].close()
+            self._open_zip = None
 
     # ── one item ──
 
@@ -643,7 +664,8 @@ class _Run:
         path = None
         record = True
         try:
-            path = item.materialise(self.workdir, self._next_index(), self.max_member_bytes)
+            path = item.materialise(self.workdir, self._next_index(), self.max_member_bytes,
+                                    self._zip_file)
             if item.sha256:
                 entry['sha256'] = item.sha256
             kind = None if item.name.lower().endswith(file_scan.OFFICE_EXTS) else archives.detect(path)

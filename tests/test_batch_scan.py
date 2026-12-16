@@ -206,6 +206,23 @@ class TestScanning(_Case):
         for path in analyzer.paths:
             self.assertRegex(os.path.basename(path), r'^\d{5}\.pcap$')
 
+    def test_a_zip_is_opened_once_not_once_per_member(self):
+        # reopening it re-read the central directory for every member: 8,000
+        # one-line members took 265 s as a .zip and 17 s as the same .jar
+        z = self.zip('many.zip', {f'm{i:03d}.txt': f'line {i}\n' for i in range(200)})
+        opened = []
+        real = zipfile.ZipFile
+
+        def counting(*args, **kwargs):
+            opened.append(args[0] if args else kwargs.get('file'))
+            return real(*args, **kwargs)
+
+        with unittest.mock.patch.object(batch_scan.zipfile, 'ZipFile', counting):
+            report = batch_scan.scan([z], FakeAnalyzer())
+        self.assertEqual(report['summary']['scanned'], 200)
+        self.assertLessEqual(opened.count(z), 2)      # listed once, read once
+        os.remove(z)                                   # and closed afterwards
+
     def test_extracted_copies_are_gone_afterwards(self):
         z = self.zip('z.zip', {'a.pcap': b'ok', 'b.pcap': b'ok'})
         analyzer = FakeAnalyzer()
