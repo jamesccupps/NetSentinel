@@ -546,6 +546,54 @@ class TestApp(_Temp):
         self.assertIn('AnyDesk', check['auto_assessment'])
 
 
+class TestOffSwitch(_Temp):
+    """remote_services.enabled off: nothing recorded, nothing alerts, no file."""
+
+    def test_on_by_default(self):
+        from src.config import DEFAULT_CONFIG
+        self.assertIs(DEFAULT_CONFIG['remote_services']['enabled'], True)
+
+    def test_off_nothing_alerts_and_no_file(self):
+        watch = self.watch()
+        app, raised = bare_app(watch)
+        app.config = _Config(remote_services={'enabled': False})
+        app._on_packet(hello('relay.anydesk.com'))
+        app.save_state()
+        self.assertEqual(raised, [])
+        self.assertEqual(len(watch._pairs), 0)
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_on_alerts(self):
+        app, raised = bare_app(self.watch())
+        app.config = _Config(remote_services={'enabled': True})
+        app._on_packet(hello('relay.anydesk.com'))
+        self.assertEqual([a.rule_id for a in raised], ['REMOTE-SERVICE'])
+
+
+class TestOffSwitch(_Temp):
+    """remote_services.enabled off: nothing recorded, nothing alerts, no file."""
+
+    def test_on_by_default(self):
+        from src.config import DEFAULT_CONFIG
+        self.assertIs(DEFAULT_CONFIG['remote_services']['enabled'], True)
+
+    def test_off_nothing_alerts_and_no_file(self):
+        watch = self.watch()
+        app, raised = bare_app(watch)
+        app.config = _Config(remote_services={'enabled': False})
+        app._on_packet(hello('relay.anydesk.com'))
+        app.save_state()
+        self.assertEqual(raised, [])
+        self.assertEqual(len(watch._pairs), 0)
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_on_alerts(self):
+        app, raised = bare_app(self.watch())
+        app.config = _Config(remote_services={'enabled': True})
+        app._on_packet(hello('relay.anydesk.com'))
+        self.assertEqual([a.rule_id for a in raised], ['REMOTE-SERVICE'])
+
+
 # ─── The capture-file analyzer ───────────────────────────────────────────────
 
 @unittest.skipUnless(SCAPY_REAL, 'real scapy unavailable')
@@ -580,6 +628,18 @@ class TestCaptureFile(unittest.TestCase):
                  for a in result['alerts'] if a['rule_id'] == 'REMOTE-SERVICE']
         self.assertEqual(sorted(found), [(PC, 'TeamViewer', 'DNS'), (PC, 'ngrok', 'TLS'),
                                          (LAPTOP, 'TeamViewer', 'DNS')])
+
+    def test_off_the_capture_file_reports_none(self):
+        reset_config(**{'remote_services.enabled': False})
+        self.addCleanup(reset_config, **{'remote_services.enabled': True})
+        result = self.analyse([self.query('router7.teamviewer.com')])
+        self.assertNotIn('REMOTE-SERVICE', [a['rule_id'] for a in result['alerts']])
+
+    def test_off_the_capture_file_reports_none(self):
+        reset_config(**{'remote_services.enabled': False})
+        self.addCleanup(reset_config, **{'remote_services.enabled': True})
+        result = self.analyse([self.query('router7.teamviewer.com')])
+        self.assertNotIn('REMOTE-SERVICE', [a['rule_id'] for a in result['alerts']])
 
     def test_nothing_is_kept_between_files(self):
         frames = [self.query('router7.teamviewer.com')]

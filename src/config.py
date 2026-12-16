@@ -574,6 +574,13 @@ DEFAULT_CONFIG = {
         "enabled": False,
         "max_hostnames": 300,           # Per device in the file, the busiest kept
     },
+    "remote_services": {
+        # Each device's first use of a remote-control tool, a tunnel or a
+        # paste or file-drop site: a REMOTE-SERVICE alert, remembered in
+        # data/remote_services.json (src/remote_services.py). Off: nothing is
+        # recorded, nothing alerts and the file is not written.
+        "enabled": True,
+    },
     "migrations": {
         "applied": [],                  # STALE_DEFAULTS already handled
     },

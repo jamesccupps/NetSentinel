@@ -205,7 +205,9 @@ class PcapAnalyzer:
         # Each device's first use of a remote-control tool, tunnel or drop
         # service in the capture. No file: nothing of this network's is learned.
         from src.remote_services import RemoteServiceWatch
-        remote_services = RemoteServiceWatch(sensor=analysis_ids.sensor)
+        remote_services = (RemoteServiceWatch(sensor=analysis_ids.sensor)
+                           if self.config.get('remote_services', 'enabled', default=True)
+                           else None)
 
         first_ts = last_ts = None
         try:
@@ -290,7 +292,8 @@ class PcapAnalyzer:
                         pass
 
                 try:
-                    for alert in remote_services.observe(pkt_info):
+                    for alert in (remote_services.observe(pkt_info)
+                                  if remote_services is not None else ()):
                         on_alert(alert)
                 except Exception as e:
                     logger.debug("Remote services error on packet %d: %s", i, e)

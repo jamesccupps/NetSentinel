@@ -3018,6 +3018,10 @@ class NetSentinelGUI:
         ]
         for key, label, default in ids_settings:
             self._add_setting_row(ids_card, key, label, default)
+        self._add_setting_toggle(
+            ids_card, 'remote_services.enabled',
+            "Alert when a device first uses a remote-control tool, a tunnel or a "
+            "paste or file-drop site", True)
 
         # ML Settings
         ml_card = Card(scroll_frame, title="MACHINE LEARNING")

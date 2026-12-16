@@ -827,7 +827,7 @@ class NetSentinelApp:
         except Exception as e:
             logger.debug("Beacon tracker error: %s", e)
 
-        remote_services = getattr(self, 'remote_services', None)
+        remote_services = self._remote_watch()
         if remote_services is not None:
             try:
                 for alert in remote_services.observe(pkt_info):
@@ -837,6 +837,17 @@ class NetSentinelApp:
 
         # Buffer for ML (always, even if IDS errored)
         self._packet_window.append(pkt_info)
+
+    def _remote_watch(self):
+        """The REMOTE-SERVICE watch, or None while remote_services.enabled is
+        off. Read on each use, so Settings' checkbox applies at once: off,
+        nothing is recorded, nothing alerts and the file is not written."""
+        watch = getattr(self, 'remote_services', None)
+        config = getattr(self, 'config', None)
+        if watch is None or (config is not None and
+                             not config.get('remote_services', 'enabled', default=True)):
+            return None
+        return watch
 
     def _note_check_in(self, pkt_info):
         """
@@ -1093,7 +1104,7 @@ class NetSentinelApp:
             activity = getattr(self, 'activity', None)
             if activity is not None:
                 activity.maybe_write()  # every 5 minutes
-            remote_services = getattr(self, 'remote_services', None)
+            remote_services = self._remote_watch()
             if remote_services is not None:
                 remote_services.maybe_write()   # at most every 2 minutes, when changed
             if time.time() - getattr(self, '_learned_saved', 0) >= LEARNED_SAVE_EVERY_SEC:
@@ -1540,7 +1551,7 @@ class NetSentinelApp:
                 self.activity.write()
         except Exception as e:
             logger.debug("Activity write error: %s", e)
-        if getattr(self, 'remote_services', None) is not None:
+        if self._remote_watch() is not None:
             self.remote_services.write()
         try:
             self.forensics_db.flush()
