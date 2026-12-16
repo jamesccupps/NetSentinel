@@ -611,6 +611,18 @@ def tenant_named_suffix(domain):
     return None
 
 
+def is_first_party_cloud_domain(domain):
+    """
+    Whether a name is one only a cloud or CDN provider itself can hold
+    (docs.google.com, login.windows.net), not a name its customers choose.
+    The question to ask before a cloud name lowers an alert; "is this a
+    cloud's or a CDN's name at all" is KNOWN_CLOUD_DOMAINS, through
+    NetworkEnvironment.is_known_cloud_domain.
+    """
+    return bool(NetworkEnvironment._domain_in_suffix_set(domain, KNOWN_CLOUD_DOMAINS)
+                and not tenant_named_suffix(domain))
+
+
 class NetworkEnvironment:
     """
     Detects and stores information about the local network environment.
@@ -772,8 +784,18 @@ class NetworkEnvironment:
         return False
 
     def is_known_cloud_domain(self, domain):
-        """Check if a domain belongs to a known first-party cloud/CDN service."""
+        """
+        Whether a name is a cloud's or a CDN's, the provider's own or one its
+        customers chose (d111.cloudfront.net is both). Enough to skip
+        heuristics that cloud traffic trips; not enough to lower an alert:
+        ask is_first_party_cloud_domain for that.
+        """
         return self._domain_in_suffix_set(domain, self._cloud_domain_set)
+
+    def is_first_party_cloud_domain(self, domain):
+        """A cloud's name that only its provider can hold (see the module's
+        is_first_party_cloud_domain and tenant_named_suffix)."""
+        return bool(self.is_known_cloud_domain(domain) and not tenant_named_suffix(domain))
 
     def is_cloud_hosting_domain(self, domain):
         """

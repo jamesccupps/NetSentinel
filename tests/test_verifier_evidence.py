@@ -269,6 +269,19 @@ class TestTenantNamedCloudNames(unittest.TestCase):
         self.assertEqual(tenant_named_suffix('example.servicebus.windows.net'), 'windows.net')
         self.assertEqual(tenant_named_suffix('my-bucket.s3.amazonaws.com'), 's3.amazonaws.com')
 
+    def test_the_question_to_ask_before_lowering(self):
+        """Other code asks one helper, not the two-part test spelled out."""
+        from src.net_detect import is_first_party_cloud_domain
+        env = cloud_env()
+        for name in TENANT_NAMES + ('evil.example.org', ''):
+            with self.subTest(name=name):
+                self.assertFalse(is_first_party_cloud_domain(name))
+                self.assertFalse(env.is_first_party_cloud_domain(name))
+        for name in ('docs.google.com', 'login.windows.net', 'outlook.office365.com'):
+            with self.subTest(name=name):
+                self.assertTrue(is_first_party_cloud_domain(name))
+                self.assertTrue(env.is_first_party_cloud_domain(name))
+
     def test_every_tenant_named_suffix_is_still_a_known_cloud_name(self):
         """The fast-flux check, the DNS heuristics and forensics ask only whether
         a name is a cloud's or a CDN's, and must go on seeing all of them."""
