@@ -1908,14 +1908,20 @@ class NetSentinelGUI:
 
     @staticmethod
     def _open_path(path):
+        import posixpath
+        import shutil
         import subprocess
         import sys as _sys
         if _sys.platform == 'win32':
             os.startfile(path)
-        elif _sys.platform == 'darwin':
-            subprocess.Popen(['open', path])
-        else:
-            subprocess.Popen(['xdg-open', path])
+            return
+        # By absolute path, as every program NetSentinel starts: by bare name
+        # it ran whatever of that name came first on the PATH. None: nothing.
+        opener = shutil.which('open' if _sys.platform == 'darwin' else 'xdg-open')
+        if not opener or not posixpath.isabs(opener):
+            logger.warning("No program to open %s with.", path)
+            return
+        subprocess.Popen([opener, path])
 
     def _scan_ignore_link(self, text, finding):
         """An "[ignore]" link after a finding; clicked, later scans leave it out."""
