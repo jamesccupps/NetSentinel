@@ -164,6 +164,13 @@ class TestWhatADayTeaches(unittest.TestCase):
         for n in range(1, 15):
             self.assertEqual(self.day(h, 1900 + (n % 3) * 100, n), [], f'day {n}')
 
+    def test_the_hundred_gigabyte_mark_is_reported_once(self):
+        """Each day under four times the one before, past 100 GB on day 5."""
+        h = self.history()
+        climb = (390, 1500, 5900, 23000, 90000, 105000, 104000)
+        self.assertEqual([self.levels(self.day(h, mb, n)) for n, mb in enumerate(climb)],
+                         [[100], [1024], [], [10240], [], [102400], []])
+
     def test_a_floor_above_a_mark_is_still_the_floor(self):
         h = self.history(floor_mb=2000)
         self.assertEqual(self.day(h, 1500, 0), [])
