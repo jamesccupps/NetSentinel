@@ -611,6 +611,23 @@ class LanThreatMonitor:
                 del self.state[learned_key][:-32]
                 self._dirty = True
 
+    def _learning(self, learned_key, value, now):
+        """
+        Whether an unknown DHCP server or router is taken as this network's own
+        and not reported: during the baseline, when it is learned, and in a
+        capture file, which has no history to judge by. The first one seen
+        used to be learned whenever the list was empty, baseline or not. On a
+        network with no IPv6 of its own the list is always empty, and that is
+        the network mitm6 is for: the attacker's router advertisement and
+        DHCPv6 answer were trusted in silence.
+        """
+        if self.offline:
+            return True
+        if not self.in_baseline(now):
+            return False
+        self._learn(learned_key, value)
+        return True
+
     def _observe_dhcp(self, pkt, now):
         self.stats['dhcp_server_messages'] += 1
         msg_type, server_id = _dhcp_fields(pkt._raw_payload)
@@ -628,9 +645,7 @@ class LanThreatMonitor:
         pinned = {p['mac'] for p in self.state['gateway_macs'].values()}
         if _norm_mac(pkt.src_mac) in pinned:
             return []
-        if not configured and (self.in_baseline(now) or not self.state['dhcp_servers']):
-            if not self.offline:
-                self._learn('dhcp_servers', server)
+        if not configured and self._learning('dhcp_servers', server, now):
             return []
         name = {2: 'OFFER', 5: 'ACK', 6: 'NAK'}.get(msg_type, 'server message')
         return [self._finding(
@@ -654,9 +669,7 @@ class LanThreatMonitor:
         pinned = {p['mac'] for p in self.state['gateway_macs'].values()}
         if ident in known or ident in pinned or pkt.src_ip in known:
             return []
-        if self.in_baseline(now) or not known:
-            if not self.offline:
-                self._learn('routers', ident)
+        if self._learning('routers', ident, now):
             return []
         return [self._finding(
             'ROGUE-RA', 'HIGH', 'Unknown IPv6 Router Advertisement',
@@ -678,11 +691,12 @@ class LanThreatMonitor:
             return []
         ident = _norm_mac(pkt.src_mac) or pkt.src_ip
         known = set(self.state['dhcpv6_servers'])
-        if ident in known or pkt.src_ip in known:
+        # The gateway's pinned MAC is the router itself, as for DHCP and router
+        # advertisements: it may turn IPv6 on long after the baseline.
+        pinned = {p['mac'] for p in self.state['gateway_macs'].values()}
+        if ident in known or ident in pinned or pkt.src_ip in known:
             return []
-        if self.in_baseline(now) or not known:
-            if not self.offline:
-                self._learn('dhcpv6_servers', ident)
+        if self._learning('dhcpv6_servers', ident, now):
             return []
         return [self._finding(
             'ROGUE-DHCPV6', 'HIGH', 'Unknown DHCPv6 Server',

@@ -32,6 +32,7 @@ from test_dns_tunnel import encoded, query  # noqa: E402
 import test_duplicate_frames as twice  # noqa: E402
 from test_fourth_review import confirmed, who_is  # noqa: E402
 from test_gateway_threats import EDGE, _GeoIP, cef  # noqa: E402
+import test_ipv6_lan as v6  # noqa: E402
 from test_lan_threats import arp, dhcp_payload, name_query, name_response, pkt  # noqa: E402
 from test_path_probes import tcp_traceroute, traceroute_pings  # noqa: E402
 import test_sensor_mode as mirror  # noqa: E402
@@ -227,6 +228,28 @@ class TestAttacksStillAlert(unittest.TestCase):
                                src_port=67, dst_port=68, src_mac=EVIL_MAC,
                                _raw_payload=offer, payload_size=len(offer)))
         self.assertRaised(alerts, 'ROGUE-DHCP', 'HIGH')
+
+    def test_mitm6_on_a_network_that_never_had_ipv6(self):
+        """The first IPv6 router and DHCPv6 server this network has ever seen,
+        long after the baseline: they used to be learned in silence, because
+        none was known."""
+        ids, alerts = _Lan(self).engine()
+        ids.inspect_packet(v6.advert(v6.EVIL_V6, EVIL_MAC))
+        ids.inspect_packet(v6.dhcpv6_reply(v6.EVIL_V6, EVIL_MAC))
+        self.assertRaised(alerts, 'ROGUE-RA', 'HIGH')
+        self.assertRaised(alerts, 'ROGUE-DHCPV6', 'HIGH')
+
+    @unittest.skipUnless(SCAPY_REAL, 'real scapy unavailable')
+    def test_a_router_advertisement_behind_extension_headers(self):
+        """How RA Guard on a switch is got round; the capture typed it "IPv6/Other"."""
+        from scapy.all import ICMPv6ND_RA, IPv6, IPv6ExtHdrDestOpt, IPv6ExtHdrHopByHop, Ether
+        from src.capture import CaptureEngine
+        ids, alerts = _Lan(self).engine()
+        frame = Ether(src=EVIL_MAC, dst='33:33:00:00:00:01') / \
+            IPv6(src=v6.EVIL_V6, dst='ff02::1') / IPv6ExtHdrHopByHop() / IPv6ExtHdrDestOpt() / \
+            ICMPv6ND_RA()
+        ids.inspect_packet(CaptureEngine(reset_config())._extract_packet_info(Ether(bytes(frame))))
+        self.assertRaised(alerts, 'ROGUE-RA', 'HIGH')
 
     def test_responder_answering_everyones_names(self):
         ids, alerts = _Lan(self).engine()
@@ -538,6 +561,29 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
                                src_port=67, dst_port=68, src_mac=GW_MAC,
                                _raw_payload=offer, payload_size=len(offer)))
         self.assertNotIn('ROGUE-DHCP', [a.rule_id for a in alerts])
+
+    def test_the_gateway_turning_ipv6_on_after_the_baseline(self):
+        """Its router advertisements and DHCPv6 answers come from the MAC pinned
+        for it, on a network where no IPv6 router was known."""
+        ids, alerts = _Lan(self).engine()
+        ids.inspect_packet(arp(GATEWAY, GW_MAC, target=PC))
+        ids.inspect_packet(v6.advert('fe80::1', GW_MAC))
+        ids.inspect_packet(v6.dhcpv6_reply('fe80::1', GW_MAC))
+        self.assertEqual([a.rule_id for a in alerts if a.rule_id.startswith('ROGUE')], [])
+
+    def test_a_router_of_the_baseline_advertising_ever_after(self):
+        """A second router's advertisements and DHCPv6, learned while the
+        baseline ran, and the same again weeks later."""
+        lan = _Lan(self)
+        ids, alerts = lan.engine()
+        ids.lan.state['created'] = T0
+        ids.inspect_packet(v6.advert(v6.OTHER_V6, v6.OTHER_MAC, ts=T0 + 60))
+        ids.inspect_packet(v6.dhcpv6_reply(v6.OTHER_V6, v6.OTHER_MAC, ts=T0 + 61))
+        ids.lan.save(force=True)
+        ids, alerts = lan.engine()                      # restarted, the baseline long over
+        ids.inspect_packet(v6.advert(v6.OTHER_V6, v6.OTHER_MAC, ts=T0 + 30 * DAY))
+        ids.inspect_packet(v6.dhcpv6_reply(v6.OTHER_V6, v6.OTHER_MAC, ts=T0 + 30 * DAY))
+        self.assertEqual([a.rule_id for a in alerts if a.rule_id.startswith('ROGUE')], [])
 
     def test_a_password_field_in_what_a_server_sends(self):
         """Three CRITICAL "HTTP Form" alerts on 11-02, from a server's reply to this PC."""

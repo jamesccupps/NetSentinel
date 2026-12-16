@@ -124,6 +124,30 @@ def _sheddable(info):
                 or info.dns_query or info._tls_certs)
 
 
+# IPv6 extension headers, by next-header number: hop-by-hop options, routing,
+# fragment, authentication, destination options, mobility, HIP and Shim6.
+_IPV6_EXTENSION_HEADERS = frozenset({0, 43, 44, 51, 60, 135, 139, 140})
+
+
+def _icmpv6_message(ip_layer):
+    """
+    The ICMPv6 message an IPv6 packet carries, or None: straight after the IPv6
+    header, or behind its extension headers. Only the first was looked at, so a
+    router advertisement behind a Hop-by-Hop or Destination Options header was
+    "IPv6/Other" and the rogue-router rule never saw it. Hosts accept those,
+    and it is how RA Guard on a switch is got round (RFC 7113). A fragment
+    that is not the first holds the middle of a message, not its type.
+    """
+    nh, body = ip_layer.nh, ip_layer.payload
+    for _ in range(8):                  # a real chain is one or two headers
+        if nh == 58:
+            return body
+        if nh not in _IPV6_EXTENSION_HEADERS or (nh == 44 and getattr(body, 'offset', 0)):
+            return None
+        nh, body = getattr(body, 'nh', None), getattr(body, 'payload', None)
+    return None
+
+
 # STUN's magic cookie (RFC 5389), four bytes into every message. Cloudflare's
 # TURN servers listen on UDP 53 among other ports, and Scapy reads anything on
 # port 53 as DNS: a camera recorder's TURN keepalives came out as 82-character
@@ -1200,12 +1224,11 @@ class CaptureEngine:
                         ip_layer, is_v6, udp, info.payload_size))
                 else:
                     info.server_port = self._udp_roles.server_port(info)
-            elif is_v6 and ip_layer.nh == 58:
+            elif is_v6 and (body := _icmpv6_message(ip_layer)) is not None:
                 # ICMPv6 dissects into a class per message type, none of them ICMP,
                 # so it used to fall through to "IPv6/Other" and lose the type that
                 # tells a router advertisement from an echo.
                 info.protocol = "ICMPv6"
-                body = ip_layer.payload
                 first = getattr(body, 'type', None)
                 if first is None:
                     load = getattr(body, 'load', b'')

@@ -167,29 +167,36 @@ class TestRogueServers(_Lan):
         ids.inspect_packet(self._offer('192.168.20.1', mac='00:1b:21:00:00:67'))
         self.assertIn('ROGUE-DHCP', self.rules(alerts))
 
-    def test_without_a_configured_server_the_first_is_learned(self):
+    def test_without_a_configured_server_the_baselines_is_learned(self):
+        """Only the baseline's: the first seen after it used to be learned too
+        (tests/test_ipv6_lan.py)."""
         env = SimpleNamespace(**dict(vars(self.env), dhcp_servers=[], gateways=[]))
-        ids, alerts = self.engine(env=env, created=0)     # baseline long over
+        ids, alerts = self.engine(env=env)                # the baseline has just begun
         ids.inspect_packet(self._offer('10.0.0.1'))
+        ids.lan.state['created'] = 0                      # and is long over
         ids.inspect_packet(self._offer('10.0.0.1'))
         self.assertNotIn('ROGUE-DHCP', self.rules(alerts))
         ids.inspect_packet(self._offer('10.0.0.66'))
         self.assertIn('ROGUE-DHCP', self.rules(alerts))
 
     def test_a_new_router_advertisement_after_the_baseline(self):
-        ids, alerts = self.engine(created=0)
+        ids, alerts = self.engine()
         ra = dict(protocol='ICMPv6', icmp_type=134, dst_ip='ff02::1')
         ids.inspect_packet(pkt(src_ip='fe80::1', src_mac='00:11:22:33:44:55', **ra))
+        ids.lan.state['created'] = 0
         ids.inspect_packet(pkt(src_ip='fe80::1', src_mac='00:11:22:33:44:55', **ra))
         self.assertNotIn('ROGUE-RA', self.rules(alerts))
         ids.inspect_packet(pkt(src_ip='fe80::bad', src_mac='00:1b:21:66:66:66', **ra))
         self.assertIn('ROGUE-RA', self.rules(alerts))
 
     def test_dhcpv6_answers_from_a_new_server(self):
-        ids, alerts = self.engine(created=0)
+        ids, alerts = self.engine()
         reply = dict(protocol='UDP', src_port=547, dst_port=546, dst_ip='fe80::50',
                      _raw_payload=b'\x07abc', payload_size=4)
         ids.inspect_packet(pkt(src_ip='fe80::1', src_mac='00:11:22:33:44:55', **reply))
+        ids.lan.state['created'] = 0
+        ids.inspect_packet(pkt(src_ip='fe80::1', src_mac='00:11:22:33:44:55', **reply))
+        self.assertNotIn('ROGUE-DHCPV6', self.rules(alerts))
         ids.inspect_packet(pkt(src_ip='fe80::666', src_mac='00:1b:21:66:66:67', **reply))
         self.assertIn('ROGUE-DHCPV6', self.rules(alerts))
 
