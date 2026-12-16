@@ -46,7 +46,7 @@ def _field(alert, name):
 ACTOR_IS_SOURCE = frozenset({
     'PORT-SCAN', 'BRUTE-FORCE', 'SYN-FLOOD', 'ICMP-FLOOD', 'DNS-FLOOD', 'ARP-SPOOF',
     'ROGUE-DHCP', 'ROGUE-DHCPV6', 'ROGUE-RA', 'NAME-POISONING', 'LLMNR',
-    'LATERAL-MOVEMENT', 'BL-IP-SRC', 'NEW-DEVICE',
+    'LATERAL-MOVEMENT', 'BL-IP-SRC', 'NEW-DEVICE', 'ARP-SWEEP',
 })
 # Rules about an address's reputation. A name the traffic claimed (a TLS server
 # name) is not their subject: a verdict on "gstatic.com" would hide any server

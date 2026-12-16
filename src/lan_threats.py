@@ -16,6 +16,8 @@ intruder moving across it. All passive: nothing here sends a packet.
   The tell is one host answering for many names that are not its own.
 - **Lateral movement.** One LAN host reaching many others over SMB, RDP,
   WinRM or RPC in a few minutes.
+- **Sweeps.** One host asking ARP for many addresses, most of which never
+  speak: finding out who is there.
 - **Uploads.** A host sending far more to the internet than it normally does.
 - **New devices.** A MAC address first seen after the learning period.
 
@@ -62,6 +64,25 @@ NAME_PORTS = {5355: 'LLMNR', 5353: 'mDNS', 137: 'NBT-NS'}
 # An answer counts as answering a lookup when the lookup was this recent.
 # Responder answers at once, and mDNS waits at most half a second (RFC 6762).
 NAME_ASKED_SECONDS = 5
+
+# An ARP sweep: one host broadcasting requests for this many addresses within
+# the window, this many of them addresses that have sent nothing since this
+# program started listening. nmap -sn or arp-scan asks a /24 for 254 in a
+# few seconds. A host reaches only addresses it talks to, and a host that
+# just started (Home Assistant, cache empty, polling forty devices at once)
+# reaches devices that are there, which announce themselves: a handful of
+# unplugged ones, not a dozen. Hosts refreshing an entry they have ask its MAC
+# directly, not everyone. The gateway, which does ask for every address it
+# routes, its DHCP pool's empty ones too, is not judged.
+ARP_SWEEP_HOSTS = 24
+ARP_SWEEP_SILENT = 12
+ARP_SWEEP_WINDOW = 60
+# Which addresses are silent can be said only after listening this long: at
+# first, every device is.
+SWEEP_LISTEN_SECONDS = 300
+# NetSentinel's own network audit sweeps from this PC; its last requests can
+# reach the rules a little after it ends.
+AUDIT_GRACE_SECONDS = 60
 
 # ─── MAC helpers ─────────────────────────────────────────────────────────────
 
@@ -326,6 +347,12 @@ class LanThreatMonitor:
         self._asked = OrderedDict()       # name -> when someone last looked it up
         # Lateral movement: src -> {dst: last}
         self._fanout = {}
+        # Sweeps: LAN address -> when it last sent anything, and the first
+        # packet's time (silent means not heard since listening began).
+        self._heard = {}
+        self._listening_since = None
+        self._audit_seen = None
+        self._arp_asks = {}               # mac -> {target: last asked}
         # Uploads: src -> state
         self._uploads = {}
         self.stats = {'arp_seen': 0, 'dhcp_server_messages': 0, 'router_adverts': 0,
@@ -396,6 +423,7 @@ class LanThreatMonitor:
         """All checks for one packet. Returns a list of finding dicts."""
         findings = []
         proto = pkt.protocol
+        self._hear(pkt.src_ip, now)
         if proto == 'ARP':
             findings.extend(self._observe_arp(pkt, now))
         elif proto == 'UDP':
@@ -451,6 +479,10 @@ class LanThreatMonitor:
                      'recommendation': 'Find the device with this MAC on your switch '
                                        'or router and confirm what it is.'},
                     'MITM', key=f"ARP-GRATUITOUS-BURST:{mac}", hold=600))
+
+        if pkt.arp_op == 1 and not gratuitous and \
+                _norm_mac(pkt.dst_mac) in ('', 'ff:ff:ff:ff:ff:ff'):
+            findings.extend(self._observe_arp_sweep(pkt, mac, ip, now, router))
 
         # The gateway's pinned MAC.
         if ip in self._gateways():
@@ -532,6 +564,81 @@ class LanThreatMonitor:
             for k in list(self._garp)[:512]:
                 del self._garp[k]
         return findings
+
+    def _observe_arp_sweep(self, pkt, mac, ip, now, router):
+        target = pkt.dst_ip
+        if router or not _is_lan(target) or is_failover_mac(mac) or \
+                ip in self._gateways() or \
+                any(p.get('mac') == mac for p in self.state['gateway_macs'].values()):
+            return []
+        if self._own_audit(ip, now):
+            return []
+        asked = self._arp_asks.get(mac)
+        if asked is None:
+            if len(self._arp_asks) >= 1024:
+                for k in list(self._arp_asks)[:512]:
+                    del self._arp_asks[k]
+            asked = self._arp_asks[mac] = {}
+        asked[target] = now
+        if len(asked) > 256:
+            for stale in [a for a, t in asked.items() if now - t > ARP_SWEEP_WINDOW]:
+                del asked[stale]
+            while len(asked) > 512:
+                del asked[next(iter(asked))]
+        if len(asked) < ARP_SWEEP_HOSTS or not self._sweeps_judged(now):
+            return []
+        recent = [a for a, t in asked.items() if now - t <= ARP_SWEEP_WINDOW]
+        silent = [a for a in recent if a not in self._heard]
+        if len(recent) < ARP_SWEEP_HOSTS or len(silent) < ARP_SWEEP_SILENT:
+            return []
+        return [self._finding(
+            'ARP-SWEEP', 'MEDIUM', 'ARP Sweep of the Local Network',
+            f"{ip} ({mac}) asked for {len(recent)} addresses in {ARP_SWEEP_WINDOW} seconds, "
+            f"{len(silent)} of them silent",
+            {'source_ip': ip, 'mac': mac, 'vendor': vendor_for_mac(mac),
+             'addresses_asked': len(recent), 'silent_addresses': len(silent),
+             'window_seconds': ARP_SWEEP_WINDOW, 'sample_targets': sorted(recent)[:20],
+             'description': ('One host asking who has address after address, most of '
+                             'which no device uses, is finding out what is on the '
+                             'network: the first step of a scan or an intruder looking '
+                             'around. Network inventory tools and some phone apps do it '
+                             'too.'),
+             'recommendation': 'If this host is not running a scanner you know of, '
+                               'find out what is.'},
+            'Reconnaissance', key=f"ARP-SWEEP:{mac}", hold=600)]
+
+    # ─── What every sweep rule needs ────────────────────────────────────────
+
+    def _hear(self, ip, now):
+        """Note that a LAN address sent something: it is in use."""
+        if self._listening_since is None:
+            self._listening_since = now
+        heard = self._heard
+        if ip in heard:
+            heard[ip] = now
+        elif ip and ip != '0.0.0.0' and _is_lan(ip):
+            if len(heard) >= 16384:
+                for k in list(heard)[:8192]:
+                    del heard[k]
+            heard[ip] = now
+
+    def _sweeps_judged(self, now):
+        """Whether silent addresses mean anything yet: live, only after
+        listening a while. A capture file is judged as it stands."""
+        return self.offline or now - self._listening_since >= SWEEP_LISTEN_SECONDS
+
+    def _own_audit(self, ip, now):
+        """Whether ip is this PC's and its network audit is running, or just ended."""
+        if ip not in (getattr(self.net_env, 'local_ips', None) or ()):
+            return False
+        try:
+            from src import audit
+            running = audit.is_running()
+        except Exception:
+            running = False
+        if running:
+            self._audit_seen = now
+        return self._audit_seen is not None and now - self._audit_seen <= AUDIT_GRACE_SECONDS
 
     @staticmethod
     def _claim_confirmed(entry, mac, now):

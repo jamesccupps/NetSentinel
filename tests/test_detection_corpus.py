@@ -33,6 +33,7 @@ import test_duplicate_frames as twice  # noqa: E402
 from test_fourth_review import confirmed, who_is  # noqa: E402
 from test_gateway_threats import EDGE, _GeoIP, cef  # noqa: E402
 import test_ipv6_lan as v6  # noqa: E402
+from test_lan_sweeps import who_has  # noqa: E402
 from test_lan_threats import arp, dhcp_payload, name_query, name_response, pkt  # noqa: E402
 from test_path_probes import tcp_traceroute, traceroute_pings  # noqa: E402
 import test_sensor_mode as mirror  # noqa: E402
@@ -190,6 +191,20 @@ def dns_answer(ids, name, answers, ttl, ts):
     p = pkt(ts=ts, src_ip=GATEWAY, dst_ip=PC, src_port=53, dst_port=51000, protocol='UDP',
             dns_query=name, dns_rcode=0, dns_answers=tuple(answers), dns_ttl=ttl, length=90)
     ids.inspect_packet(p)
+
+
+# The devices on the owner's network that talk: 192.168.10.100 to .139.
+TALKING = [f'192.168.10.{i}' for i in range(100, 140)]
+
+
+def listened(lan):
+    """An engine that has heard the network for ten minutes, and the time after."""
+    ids, alerts = lan.engine()
+    for i, ip in enumerate(TALKING):
+        ids.inspect_packet(arp(ip, f'00:00:5e:00:53:{i + 0x80:02x}', ts=T0 + i,
+                               target=GATEWAY, op=1))
+    ids.inspect_packet(arp(GATEWAY, GW_MAC, ts=T0 + 600, target=PC))
+    return ids, alerts, T0 + 600
 
 
 def ha_token_request():
@@ -528,6 +543,13 @@ class TestAttacksStillAlert(unittest.TestCase):
                 ids.inspect_packet(p)
             self.assertRaised(alerts, 'BAD-PORT', 'HIGH')
 
+    def test_an_arp_sweep_of_the_network(self):
+        """nmap -sn from a laptop on the LAN: who has every address in the /24."""
+        ids, alerts, t = listened(_Lan(self))
+        for i in range(2, 255):
+            ids.inspect_packet(who_has(EVIL, EVIL_MAC, f'192.168.10.{i}', t + i * 0.01))
+        self.assertRaised(alerts, 'ARP-SWEEP', 'MEDIUM')
+
     def test_an_exposure_back_after_it_was_marked_fixed(self):
         pipeline = _Pipeline()
         pipeline.feed(ha_token_request())
@@ -816,6 +838,35 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
                           udp('198.51.100.53', 53, PC, 65535, ts=T0 + 0.02)):
             ids.inspect_packet(p)
         self.assertNotIn('BAD-PORT', [a.rule_id for a in alerts])
+
+    def test_the_gateway_refreshing_its_neighbor_table(self):
+        """A router asks ARP for every address it routes to, its DHCP pool's
+        empty ones too, round after round."""
+        ids, alerts, t = listened(_Lan(self))
+        for rnd in range(3):
+            for i in range(2, 255):
+                ids.inspect_packet(who_has(GATEWAY, GW_MAC, f'192.168.10.{i}',
+                                           t + rnd * 30 + i * 0.01))
+        self.assertNotIn('ARP-SWEEP', [a.rule_id for a in alerts])
+
+    def test_home_assistant_restarting_and_polling_its_devices(self):
+        """Its ARP cache empty, it asks for forty devices at once, and for a
+        few unplugged since."""
+        ids, alerts, t = listened(_Lan(self))
+        gone = [f'192.168.10.{i}' for i in range(200, 211)]
+        for i, ip in enumerate(TALKING + gone):
+            ids.inspect_packet(who_has(HA, '00:00:5e:00:53:97', ip, t + i * 0.05))
+        self.assertNotIn('ARP-SWEEP', [a.rule_id for a in alerts])
+
+    def test_this_pcs_own_network_audit(self):
+        """The audit's ARP sweep of the /24, from this PC while it runs."""
+        from unittest import mock
+        ids, alerts, t = listened(_Lan(self))
+        with mock.patch('src.audit.is_running', return_value=True):
+            for i in range(2, 255):
+                ids.inspect_packet(who_has(PC, '00:00:5e:00:53:32', f'192.168.10.{i}',
+                                           t + i * 0.01))
+        self.assertNotIn('ARP-SWEEP', [a.rule_id for a in alerts])
 
     def test_home_assistants_token_on_four_days(self):
         """Four CRITICAL alerts for one standing condition; now one, at HIGH."""
