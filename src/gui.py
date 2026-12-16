@@ -6,8 +6,10 @@ alert feed, flow table, ML status, and settings.
 Built with tkinter + ttk for zero extra dependencies.
 """
 
+import ipaddress
 import os
 import queue
+import re
 import threading
 import time
 import logging
@@ -310,37 +312,119 @@ def wheel_scrollable(canvas):
     return canvas
 
 
-def settings_from_form(raw):
-    """
-    The Settings form's values, typed: ({key: value}, [keys that are not numbers]).
+def _is_address(text):
+    try:
+        ipaddress.ip_address(text)
+        return True
+    except ValueError:
+        return False
 
-    A setting whose default is a number must be one. The form used to keep '15x'
-    or '5,514' as a string, which then stopped NetSentinel starting (int() in a
-    constructor) or silently switched IDS rules off (a threshold compared as a
-    string). Other fields keep the old guess: a number if it parses as one.
+
+# Text settings with a shape: (check, what it must be). A blank is allowed.
+_TEXT_SHAPES = {
+    'alerts.severity_filter': (lambda v: v.upper() in ('LOW', 'MEDIUM', 'HIGH', 'CRITICAL'),
+                               'must be LOW, MEDIUM, HIGH or CRITICAL'),
+    'syslog.bind': (_is_address, "must be one of this PC's addresses, such as 192.168.1.20"),
+    'syslog.allowed_senders': (
+        lambda v: all(_is_address(a) for a in re.split(r'[,\s]+', v) if a),
+        'must be addresses, such as 192.168.1.1, separated by commas'),
+}
+
+
+def _range_words(lo, hi):
+    if hi is None:
+        return f"at least {lo:g}"
+    return f"from {lo:g} to {hi:g}"
+
+
+def settings_from_form(raw, reasons=None):
     """
-    from src.config import DEFAULT_CONFIG, as_float, as_int
+    The Settings form's values, typed: ({key: value}, [keys that are wrong]).
+    `reasons`, a dict, gets why for each wrong key, in words.
+
+    A setting whose default is a number must be one, within its limits
+    (config.SETTING_LIMITS; a fraction from 0 to 1 when it has none and its
+    default is one). The form used to keep '15x' or '5,514' as a string, which
+    then stopped NetSentinel starting (int() in a constructor) or silently
+    switched IDS rules off (a threshold compared as a string); and it saved
+    25 as the anomaly threshold, which no score reaches, so ML alerts stopped
+    without a word. A text setting stays text: one typed as digits was saved
+    as a number. A few text settings have a shape they must have.
+    """
+    from src.config import (DEFAULT_CONFIG, FRACTIONAL_SETTINGS, SETTING_LIMITS,
+                            as_float, as_int)
+    reasons = {} if reasons is None else reasons
     values, bad = {}, []
+
+    def wrong(key, why):
+        bad.append(key)
+        reasons[key] = why
+
     for key, val in raw.items():
         if isinstance(val, bool):
             values[key] = val
             continue
+        section, _, name = key.partition('.')
         default = DEFAULT_CONFIG
         for part in key.split('.'):
             default = default.get(part) if isinstance(default, dict) else None
+        text = str(val).strip()
         if isinstance(default, (int, float)) and not isinstance(default, bool):
-            parse = as_int if isinstance(default, int) else as_float
-            number = parse(val, None)
+            fractional = isinstance(default, float) or (section, name) in FRACTIONAL_SETTINGS
+            limits = SETTING_LIMITS.get((section, name))
+            if limits is None:
+                limits = (0.0, 1.0) if isinstance(default, float) and 0 < default < 1 \
+                    else (0, None)
+            lo, hi = limits
+            number = (as_float if fractional else as_int)(text, None)
             if number is None:
-                bad.append(key)
+                wrong(key, 'needs a number' if fractional else 'needs a whole number')
+            elif number < lo or (hi is not None and number > hi):
+                wrong(key, f"must be {_range_words(lo, hi)}")
             else:
                 values[key] = number
             continue
-        try:
-            values[key] = float(val) if '.' in val else int(val)
-        except (TypeError, ValueError):
-            values[key] = val
+        shape = _TEXT_SHAPES.get(key)
+        if shape is not None and text and not shape[0](text):
+            wrong(key, shape[1])
+            continue
+        if key == 'alerts.severity_filter':
+            text = text.upper()
+        values[key] = text
     return values, bad
+
+
+def list_entries(text):
+    """
+    The blacklist box's lines as (addresses and networks, domains, [lines that
+    are neither]). They were saved as typed, and a line the rules cannot use
+    was ignored with only a log line saying so.
+    """
+    addresses, domains, bad = [], [], []
+    for line in text.splitlines():
+        entry = line.strip()
+        if not entry:
+            continue
+        try:
+            if '/' in entry:
+                ipaddress.ip_network(entry, strict=False)
+            else:
+                ipaddress.ip_address(entry)
+            addresses.append(entry)
+            continue
+        except ValueError:
+            pass
+        if _DOMAIN.match(entry):
+            domains.append(entry.lower().lstrip('.'))
+        else:
+            bad.append(entry)
+    return addresses, domains, bad
+
+
+# A domain: dot-separated labels of letters, digits and hyphens, ending in a
+# name of letters (a leading dot, as in .example.com, is allowed).
+_DOMAIN = re.compile(r'^\.?(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)+'
+                     r'[a-z][a-z0-9-]{0,62}$', re.IGNORECASE)
 
 
 class StyledFrame(tk.Frame):
@@ -2690,6 +2774,7 @@ class NetSentinelGUI:
         ids_card.pack(fill='x', padx=8, pady=8)
 
         self._setting_widgets = {}
+        self._setting_labels = {}       # key -> what the form calls it, for its errors
         self._secret_widgets = {}
         ids_settings = [
             ('ids.port_scan_threshold', 'Port Scan Threshold (ports)', '15'),
@@ -2855,15 +2940,17 @@ class NetSentinelGUI:
                   ).pack(anchor='w', pady=4)
 
         # Blacklist management
-        bl_card = Card(scroll_frame, title="BLACKLISTED IPs (one per line)")
+        bl_card = Card(scroll_frame, title="BLACKLIST: ADDRESSES, NETWORKS (203.0.113.0/24) "
+                                           "OR DOMAINS, ONE PER LINE")
         bl_card.pack(fill='x', padx=8, pady=(0, 8))
 
         self._blacklist_text = tk.Text(bl_card, bg=COLORS['bg_input'],
                                         fg=COLORS['text'], font=('Consolas', 9),
                                         height=5, relief='flat')
         self._blacklist_text.pack(fill='x', pady=4)
-        current_bl = self.app.config.get('blacklists', 'ips', default=[])
-        self._blacklist_text.insert('1.0', '\n'.join(current_bl))
+        current_bl = (list(self.app.config.get('blacklists', 'ips', default=[]) or []) +
+                      list(self.app.config.get('blacklists', 'domains', default=[]) or []))
+        self._blacklist_text.insert('1.0', '\n'.join(str(e) for e in current_bl))
 
         # Save button
         save_btn = tk.Button(scroll_frame, text="💾  Save Settings",
@@ -2888,6 +2975,7 @@ class NetSentinelGUI:
         entry.insert(0, str(current))
         entry.pack(side='left', padx=8)
         self._setting_widgets[key] = entry
+        self._setting_labels[key] = label
 
     def _add_setting_secret(self, parent, key, label):
         """A key, shown as dots and saved as text: the number cast in
@@ -2951,21 +3039,30 @@ class NetSentinelGUI:
         """Save all settings from the UI to config."""
         raw = {key: (bool(entry.get()) if isinstance(entry, tk.BooleanVar) else entry.get())
                for key, entry in self._setting_widgets.items()}
-        values, bad = settings_from_form(raw)
-        if bad:
-            messagebox.showerror(
-                "Settings", "These need a number, so nothing was saved:\n\n" +
-                "\n".join(f"  {key}: {raw[key]!r}" for key in bad))
+        reasons = {}
+        values, bad = settings_from_form(raw, reasons)
+        bl_ips, bl_domains, bl_bad = list_entries(self._blacklist_text.get('1.0', 'end'))
+        if bad or bl_bad:
+            # Nothing is saved until all of it is right.
+            labels = getattr(self, '_setting_labels', {})
+            lines = [f"  {labels.get(key, key)}: {reasons.get(key, 'is not right')} "
+                     f"(it says {presentation.truncate_middle(str(raw[key]), 40)!r})"
+                     for key in bad]
+            lines += [f"  Blacklist: {presentation.truncate_middle(entry, 60)!r} is not an "
+                      "address, a network or a domain" for entry in bl_bad[:10]]
+            if len(bl_bad) > 10:
+                lines.append(f"  ... and {len(bl_bad) - 10} more blacklist lines")
+            messagebox.showerror("Settings", "Nothing was saved. Please fix:\n\n" +
+                                 "\n".join(lines))
             return
         for key, val in values.items():
             self.app.config.set(*key.split('.'), val, save=False)
         for key, entry in self._secret_widgets.items():
             self.app.config.set(*key.split('.'), entry.get().strip(), save=False)
 
-        # Save blacklist
-        bl_text = self._blacklist_text.get('1.0', 'end').strip()
-        bl_ips = [ip.strip() for ip in bl_text.split('\n') if ip.strip()]
+        # Addresses and networks are blacklists.ips; domains, blacklists.domains.
         self.app.config.set('blacklists', 'ips', bl_ips, save=False)
+        self.app.config.set('blacklists', 'domains', bl_domains, save=False)
 
         self.app.config.save()
         # Several settings (priority, review mode, GeoIP, thresholds) are read when
