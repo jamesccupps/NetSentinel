@@ -1044,6 +1044,32 @@ class TestProgressAndCancel(RunCase):
         self.assertIn('Finding hosts on 10.77.0.0/24', messages)
         self.assertIn('Scanning 7 hosts', messages)
 
+    def test_stops_when_the_interface_goes_away(self):
+        # interfaces were read once, so a long gentle audit kept probing the
+        # network after the adapter that made it local had gone
+        reads = []
+
+        def interfaces():
+            reads.append(1)
+            return list(IFACES) if len(reads) == 1 else []
+
+        prober = FakeProber(self.WORLD, delay=0.01)
+        with unittest.mock.patch.object(audit, 'INTERFACE_RECHECK_SEC', 0.02):
+            report = self.audit(prober, interfaces=interfaces, config=FakeConfig(concurrency=1))
+        self.assertTrue(report['cancelled'])
+        self.assertIn('10.77.0.0/24', report['stopped'])
+        self.assertIn('no longer', report['stopped'])
+        self.assertIn(report['stopped'], audit.format_report(report))
+        self.assertLess(len(prober.tcp_calls()), 100)
+        self.assertEqual(os.listdir(self.store), [])
+
+    def test_a_steady_interface_does_not_stop_the_audit(self):
+        with unittest.mock.patch.object(audit, 'INTERFACE_RECHECK_SEC', 0.01):
+            report = self.audit(FakeProber(self.WORLD, delay=0.001),
+                                interfaces=lambda: list(IFACES), config=FakeConfig(concurrency=4))
+        self.assertTrue(report['complete'])
+        self.assertIsNone(report['stopped'])
+
     def test_two_networks_share_the_bar(self):
         seen = []
         ifaces = IFACES + [('eth2', '10.88.0.5/24')]

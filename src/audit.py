@@ -101,6 +101,10 @@ _SEV_RANK = {s: i for i, s in enumerate(SEVERITIES)}
 MAX_ADDRESSES = 65536
 # A typo in a port list must not turn into tens of thousands of probes per host.
 MAX_PORTS = 1024
+# How often a running audit checks that its networks are still on an interface
+# of this PC: a gentle audit of a /16 can run for hours, across a VPN dropping
+# or a laptop moving to another network.
+INTERFACE_RECHECK_SEC = 30.0
 
 _ALLOWED_RANGES = (
     (ipaddress.ip_network('10.0.0.0/8'), 'rfc1918'),
@@ -1938,14 +1942,21 @@ def run_audit(networks, *, gentle=False, ports=None, progress=None, cancel=None,
               so the next diff compares against the last complete one.
 
     The rest are for the CLI and tests: config (anything with .get like Config),
-    prober (fake network), interfaces (fake psutil), store_dir and save. The
-    audit is refused while audit.enabled is off, from every caller.
+    prober (fake network), interfaces (fake psutil: a list, or a function that
+    is asked again during the run), store_dir and save. The audit is refused
+    while audit.enabled is off, from every caller.
 
     Raises ScopeError, AuditDisabled or AuditBusy before sending anything.
     """
     cfg = config if config is not None else _load_config()
     _check_enabled(cfg)
-    ifaces = _normalise_interfaces(interfaces if interfaces is not None else _interface_addresses())
+    if interfaces is None:
+        read_interfaces = _interface_addresses
+    elif callable(interfaces):
+        read_interfaces = interfaces
+    else:
+        read_interfaces = None
+    ifaces = _normalise_interfaces(read_interfaces() if read_interfaces else interfaces)
     nets = validate_networks(networks, ifaces)
     port_list = parse_ports(ports) if ports is not None else None
     gentle_nets = []
@@ -1960,6 +1971,37 @@ def run_audit(networks, *, gentle=False, ports=None, progress=None, cancel=None,
 
     if not _RUN_LOCK.acquire(blocking=False):
         raise AuditBusy('An audit is already running; wait for it or cancel it.')
+    finished = threading.Event()
+    stopped = {}
+
+    def watch_interfaces():
+        # Two reads in a row must say so, so a DHCP renewal or one failed read
+        # of the interface list does not end a long audit.
+        misses = 0
+        while not finished.wait(INTERFACE_RECHECK_SEC):
+            try:
+                now = _normalise_interfaces(read_interfaces())
+            except Exception as exc:
+                logger.warning('Could not re-read network interfaces: %s', exc)
+                now = []
+            gone = []
+            for net in nets:
+                try:
+                    validate_network(net, now)
+                except ScopeError:
+                    gone.append(str(net))
+            misses = misses + 1 if gone else 0
+            if misses >= 2:
+                stopped['reason'] = (f'Stopped: {", ".join(gone)} is no longer on a network '
+                                     'interface of this computer that is up, so the rest of '
+                                     'the audit could have gone somewhere else.')
+                logger.warning('Network audit %s', stopped['reason'])
+                cancel.set()
+                return
+
+    if read_interfaces is not None:
+        threading.Thread(target=watch_interfaces, name='netsentinel-audit-scope',
+                         daemon=True).start()
     try:
         report_progress = _Progress(progress)
         started = _now()
@@ -2008,6 +2050,7 @@ def run_audit(networks, *, gentle=False, ports=None, progress=None, cancel=None,
             'finished': _iso(_now()),
             'mode': 'gentle' if gentle else 'normal',
             'cancelled': cancelled,
+            'stopped': stopped.get('reason'),
             'complete': not cancelled and len(records) == len(nets),
             'networks': records,
             'findings': findings,
@@ -2021,13 +2064,14 @@ def run_audit(networks, *, gentle=False, ports=None, progress=None, cancel=None,
                 'closed_ports': sum(len(d['closed']) for d in diffs),
             },
         }
-        report_progress(1.0 if not cancelled else 0.0, 'Cancelled' if cancelled else 'Done',
-                        force=True)
+        report_progress(1.0 if not cancelled else 0.0,
+                        report['stopped'] or ('Cancelled' if cancelled else 'Done'), force=True)
         logger.info('Network audit %s: %d hosts, %d findings',
                     'cancelled' if cancelled else 'finished',
                     report['summary']['hosts'], len(findings))
         return report
     finally:
+        finished.set()
         _RUN_LOCK.release()
 
 
@@ -2110,6 +2154,8 @@ def start_audit(networks, **kwargs):
         cfg = kwargs['config'] = _load_config()
     _check_enabled(cfg)
     interfaces = kwargs.get('interfaces')
+    if callable(interfaces):
+        interfaces = interfaces()
     validate_networks(networks, _normalise_interfaces(interfaces) if interfaces is not None else None)
     if kwargs.get('ports') is not None:
         parse_ports(kwargs['ports'])
@@ -2191,7 +2237,9 @@ def format_report(report, verbose=False):
             lines.append('  First audit of this network: nothing to compare with yet.')
         for note in rec['notes']:
             lines.append(f'  note: {note}')
-    if report['cancelled']:
+    if report.get('stopped'):
+        lines.append(f"{report['stopped']} The partial result above was not saved.")
+    elif report['cancelled']:
         lines.append('Cancelled: the partial result above was not saved.')
     text = '\n'.join(lines)
     return text.encode('ascii', 'replace').decode('ascii')
