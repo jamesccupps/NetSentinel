@@ -175,6 +175,54 @@ class TestPerDevice(_Case):
         self.assertEqual(r.devices(), [])
 
 
+class TestTodayAfterARestart(_Case):
+    """The Device traffic page started empty after every restart, though the
+    day's file was on disk: the counts were kept in memory only."""
+
+    def test_todays_counts_come_back_from_its_file(self):
+        before = self.receiver()
+        for _ in range(3):
+            before.handle(CEF.encode(), GATEWAY)
+        before.handle(IPTABLES.encode(), GATEWAY)
+        with open(before.day_path(before.days()[0]), 'ab') as f:
+            f.write(b'not json\n[1, 2]\n{"time": "soon", "src": "192.168.1.9"}\n'
+                    b'{"time": 1, "src": ["192.168.1.9"], "dst": "x"}\n'
+                    + b'{"pad": "' + b'y' * 100_000 + b'"}\n')
+        after = self.receiver()
+        upto = os.path.getsize(after.day_path(after.days()[0]))
+        after.handle(CEF.encode(), GATEWAY)             # arrived before the rebuild ended
+        self.assertEqual(after.rebuild_today(upto=upto), 4)
+        devices = {d['ip']: d for d in after.devices()}
+        self.assertEqual(set(devices), {'192.168.1.40', '192.168.1.41'})
+        self.assertEqual(devices['192.168.1.40']['top'][0]['allowed'], 3 + 1)
+        self.assertEqual(devices['192.168.1.41']['blocked'], 1)
+        self.assertEqual(devices['192.168.1.40']['name'], 'Living Room Speaker')
+
+    def test_a_big_file_is_read_from_its_newest_part(self):
+        r = self.receiver()
+        for _ in range(50):
+            r.handle(IPTABLES.encode(), GATEWAY)
+        r.handle(CEF.encode(), GATEWAY)
+        size = os.path.getsize(r.day_path(r.days()[0]))
+        fresh = self.receiver()
+        counted = fresh.rebuild_today(max_bytes=size // 10)
+        self.assertGreater(counted, 0)
+        self.assertLess(counted, 51)
+        self.assertIn('192.168.1.40', {d['ip'] for d in fresh.devices()})
+
+    def test_start_does_it_off_the_start_up_path(self):
+        r = self.receiver()
+        r.handle(CEF.encode(), GATEWAY)
+        fresh = self.receiver()
+        fresh.start()
+        fresh.handle(CEF.encode(), GATEWAY)             # after start: counted once, live
+        fresh._rebuild_thread.join(5)
+        self.assertEqual(fresh.rebuilt, 1)
+        [device] = fresh.devices()
+        self.assertEqual((device['ip'], device['top'][0]['allowed']), ('192.168.1.40', 2))
+        self.assertEqual(self.receiver(enabled=False).rebuilt, 0)
+
+
 class TestStorage(_Case):
 
     def test_each_day_is_a_file_of_json_lines(self):

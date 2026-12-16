@@ -41,6 +41,10 @@ MAX_PER_SECOND = 5000
 MAX_CLIENTS = 1000
 MAX_DESTINATIONS = 300      # per client
 RAW_KEPT = 400
+# Rebuilding today's counts per device from today's file at start: at most
+# this long and this much of the file (the newest part), on a thread of its own.
+REBUILD_MAX_SEC = 30
+REBUILD_MAX_BYTES = 256 * 1024 * 1024
 
 _PRI = re.compile(r'^<(\d{1,3})>')
 _RFC5424 = re.compile(r'^1 (\S+) (\S+) (\S+) (\S+) (\S+) (?:-|(?:\[.*?\])+) ?')
@@ -247,6 +251,89 @@ def _drop_oldest(path, keep):
     return dropped, dst
 
 
+def _count_into(clients, record):
+    """Count one record to its device in `clients` (ip -> its destinations),
+    the most recent device last, at most MAX_CLIENTS of them."""
+    src, dst = record.get('src'), record.get('dst')
+    if not src or not dst:
+        return
+    try:
+        if not ipaddress.ip_address(src).is_private:
+            return              # an inbound connection; the device is the destination
+    except ValueError:
+        return
+    dest = record.get('domain') or dst
+    key = f"{dest}:{record['dport']}" if record.get('dport') else dest
+    client = clients.pop(src, None) or {'dests': {}, 'client': '', 'mac': ''}
+    clients[src] = client
+    if record.get('client'):
+        client['client'] = record['client']
+    if record.get('client_mac'):
+        client['mac'] = record['client_mac'].lower()
+    dests = client['dests']
+    entry = dests.get(key)
+    if entry is None:
+        if len(dests) >= MAX_DESTINATIONS:
+            return
+        entry = dests[key] = [0, 0, 0.0]
+    entry[1 if record.get('action') == 'block' else 0] += 1
+    entry[2] = max(entry[2], record['time'])
+    while len(clients) > MAX_CLIENTS:
+        clients.popitem(last=False)
+
+
+_STORED_TEXT = ('src', 'dst', 'dport', 'domain', 'action', 'client', 'client_mac')
+
+
+def _stored_record(line):
+    """A line of a day file as a record _count_into can take, or None. The
+    file is this program's, but what is in it came off the network."""
+    try:
+        record = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(record, dict):
+        return None
+    when = record.get('time')
+    if isinstance(when, bool) or not isinstance(when, (int, float)):
+        return None
+    out = {'time': float(when)}
+    for key in _STORED_TEXT:
+        value = record.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            return None
+        out[key] = value[:RAW_KEPT]
+    return out
+
+
+def _merge_older(clients, older):
+    """Add counts rebuilt from the file to what has arrived since: the
+    rebuilt devices go before the live ones, as older, so they are the
+    first to go past MAX_CLIENTS."""
+    for ip, old in reversed(older.items()):
+        live = clients.get(ip)
+        if live is None:
+            clients[ip] = old
+            clients.move_to_end(ip, last=False)
+            continue
+        live['client'] = live['client'] or old['client']
+        live['mac'] = live['mac'] or old['mac']
+        for key, (allowed, blocked, last) in old['dests'].items():
+            entry = live['dests'].get(key)
+            if entry is None:
+                if len(live['dests']) >= MAX_DESTINATIONS:
+                    continue
+                live['dests'][key] = [allowed, blocked, last]
+            else:
+                entry[0] += allowed
+                entry[1] += blocked
+                entry[2] = max(entry[2], last)
+    while len(clients) > MAX_CLIENTS:
+        clients.popitem(last=False)
+
+
 def _sender_list(value):
     if isinstance(value, str):
         value = [v for v in re.split(r'[,\s]+', value) if v]
@@ -303,12 +390,27 @@ class SyslogReceiver:
         self._thread = None
         self._stop = threading.Event()
         self._second, self._in_second = 0, 0
+        self._rebuild_thread = None
+        self.rebuilt = 0              # today's records counted again from the file
 
     # ─── Receiving ──────────────────────────────────────────────────────────
 
     def start(self):
         if not self.enabled or self._thread is not None:
             return False
+        if self._rebuild_thread is None:
+            # Off the start-up path: today's file can be hundreds of MB. Its
+            # size now, before anything is received: what comes after is
+            # counted as it arrives, and must not be counted twice.
+            now = self._clock()
+            try:
+                upto = os.path.getsize(self.day_path(_day(now)))
+            except OSError:
+                upto = 0
+            self._rebuild_thread = threading.Thread(target=self._rebuild_quietly,
+                                                    args=(now, upto), daemon=True,
+                                                    name='SyslogRebuild')
+            self._rebuild_thread.start()
         if not self.bind or not self.allowed:
             self.error = 'Needs the address to listen on and the gateway allowed to send.'
             return False
@@ -411,33 +513,66 @@ class SyslogReceiver:
     # ─── Per device ─────────────────────────────────────────────────────────
 
     def _count(self, record):
-        src, dst = record.get('src'), record.get('dst')
-        if not src or not dst:
-            return
-        try:
-            if not ipaddress.ip_address(src).is_private:
-                return              # an inbound connection; the device is the destination
-        except ValueError:
-            return
-        dest = record.get('domain') or dst
-        key = f"{dest}:{record['dport']}" if record.get('dport') else dest
         with self._lock:
-            client = self._clients.pop(src, None) or {'dests': {}, 'client': '', 'mac': ''}
-            self._clients[src] = client
-            if record.get('client'):
-                client['client'] = record['client']
-            if record.get('client_mac'):
-                client['mac'] = record['client_mac'].lower()
-            dests = client['dests']
-            entry = dests.get(key)
-            if entry is None:
-                if len(dests) >= MAX_DESTINATIONS:
-                    return
-                entry = dests[key] = [0, 0, 0.0]
-            entry[1 if record.get('action') == 'block' else 0] += 1
-            entry[2] = record['time']
-            while len(self._clients) > MAX_CLIENTS:
-                self._clients.popitem(last=False)
+            _count_into(self._clients, record)
+
+    def rebuild_today(self, now=None, upto=None, max_sec=REBUILD_MAX_SEC,
+                      max_bytes=REBUILD_MAX_BYTES):
+        """
+        Count today's stored records again, per device: the Device traffic page
+        started empty after every restart though the day's file was on disk.
+        Reads the file as a stream, up to `upto` bytes, its size before
+        receiving started (what arrives after is counted as it arrives), at
+        most max_bytes of its
+        newest part and for at most max_sec. The file holds what came off the
+        network: a line that is not a record of the expected shape is
+        skipped. Returns how many records were counted.
+        """
+        now = self._clock() if now is None else now
+        try:
+            path = self.day_path(_day(now))
+            size = os.path.getsize(path)
+        except (OSError, ValueError):
+            return 0
+        if upto is not None:
+            size = min(size, upto)
+        deadline = time.monotonic() + max_sec
+        clients, counted = OrderedDict(), 0
+        try:
+            with open(path, 'rb') as f:
+                if size > max_bytes:
+                    f.seek(size - max_bytes)
+                    f.readline()                # the rest of a record cut in two
+                while f.tell() < size and not self._stop.is_set():
+                    line = f.readline(MAX_MESSAGE * 4)
+                    if not line:
+                        break
+                    if not line.endswith(b'\n'):
+                        # Too long to be one of ours: skip to the next line.
+                        while line and not line.endswith(b'\n'):
+                            line = f.readline(_COPY)
+                        continue
+                    record = _stored_record(line)
+                    if record is not None:
+                        _count_into(clients, record)
+                        counted += 1
+                    if counted % 1000 == 0 and time.monotonic() > deadline:
+                        logger.info("Syslog: stopped counting today's file after %d s.", max_sec)
+                        break
+        except OSError as e:
+            logger.debug("Syslog: today's file could not be read: %s", e)
+        with self._lock:
+            _merge_older(self._clients, clients)
+        self.rebuilt = counted
+        if counted:
+            logger.info("Syslog: counted %d of today's records again, per device.", counted)
+        return counted
+
+    def _rebuild_quietly(self, now, upto):
+        try:
+            self.rebuild_today(now, upto)
+        except Exception as e:                      # a bad file must not end anything else
+            logger.warning("Syslog: today's counts could not be rebuilt (%s).", type(e).__name__)
 
     def devices(self, top=25):
         """Each device that reached out, with its busiest destinations."""
