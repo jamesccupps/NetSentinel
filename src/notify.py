@@ -222,7 +222,7 @@ class Notifier:
 
     def _deliver(self, message):
         """Send to every channel that is set. True if all of them took it."""
-        ok = True
+        errors = []
         for name, send in (('webhook', self._send_webhook), ('email', self._send_email)):
             if not (self.webhook_url if name == 'webhook' else self.email_to):
                 continue
@@ -230,13 +230,14 @@ class Notifier:
                 send(message)
                 self.stats['sent'] += 1
                 self.stats['last_sent'] = self._clock()
-                self.stats['last_error'] = ''
             except NotifyError as e:
-                ok = False
+                errors.append(f'{name}: {e}')
                 self.stats['failed'] += 1
-                self.stats['last_error'] = f'{name}: {e}'
                 logger.warning("A notification could not be sent by %s: %s", name, e)
-        return ok
+        # After both: the mail going through used to wipe out the webhook's
+        # failure, so the Health panel said all was well.
+        self.stats['last_error'] = '; '.join(errors)
+        return not errors
 
     def _send_webhook(self, message):
         problem = webhook_problem(self.webhook_url)

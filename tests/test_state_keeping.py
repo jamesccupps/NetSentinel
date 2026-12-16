@@ -352,7 +352,8 @@ class TestAlertsKept(_Scratch):
             manager._alerts.appendleft(a)                   # newest first, as add_alert keeps them
         manager.db_path = self.path('alerts.json')
         manager.save_alerts()
-        cfg.set('alerts', 'max_stored', 3)
+        # The lower limit is set on the object, not in the config the whole
+        # test run shares: saved there, a later module's AlertManager kept 3.
         smaller = AlertManager.__new__(AlertManager)
         smaller.__dict__.update(manager.__dict__)
         from collections import deque

@@ -340,6 +340,27 @@ class TestAFloodOfAlerts(unittest.TestCase):
             n.submit(alert())
         self.assertEqual(n.stats['held_back'], 5)
 
+    def test_one_channel_working_does_not_hide_the_other_failing(self):
+        class _Smtp:
+            def __init__(self, *a, **kw):
+                pass
+
+            def starttls(self, **kw):
+                pass
+
+            def send_message(self, mail):
+                pass
+
+            def quit(self):
+                pass
+        n = notify.Notifier(_Config(enabled=True, webhook_url=HOOK, email_to='owner@example.com',
+                                    smtp_host='mail.example.com'),
+                            opener=_Opener(error=urllib.error.URLError('down')), smtp=_Smtp)
+        with self.assertLogs('NetSentinel.Notify', level='WARNING'):
+            self.assertFalse(n._deliver(n.message(alert())))
+        self.assertEqual(n.stats['last_error'], 'webhook: could not connect')
+        self.assertEqual((n.stats['sent'], n.stats['failed']), (1, 1))
+
     def test_the_test_button_reports_what_happened(self):
         opener = _Opener()
         self.assertEqual(notifier(opener).send_test(), '')
