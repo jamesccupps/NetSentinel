@@ -181,7 +181,10 @@ class TestForensicsCredentialDetection(unittest.TestCase):
         self.assertTrue([c for c in found if 'HTTP' in c['protocol']])
 
     def test_telnet_password_is_detected(self):
-        found = self._scan(b'Password: letmein\r\n', dst_port=23)
+        # The server asks; what the client types next is the password.
+        self._scan(b'Password: ', src_ip='198.51.100.5', src_port=23,
+                   dst_ip='192.168.1.10', dst_port=40000)
+        found = self._scan(b'letmein\r\n', dst_port=23)
         self.assertTrue(found)
 
     def test_snmp_community_string_is_detected(self):

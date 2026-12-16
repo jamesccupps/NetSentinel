@@ -428,6 +428,15 @@ class TestAttacksStillAlert(unittest.TestCase):
         hits = self.assertRaised(raised, 'FORENSICS-CREDENTIAL', 'HIGH')
         self.assertTrue(all(a.evidence['exposure']['why'] == 'new' for a in hits))
 
+    def test_a_plaintext_telnet_login(self):
+        """The server's prompt, then the client's keys: the login is what is typed."""
+        packets = [tcp(NAS, 23, PC, 50000, b'nas login: ', server=23)]
+        packets += [tcp(PC, 50000, NAS, 23, bytes([key]), server=23, ts=T0 + 1 + i / 10)
+                    for i, key in enumerate(b'demo\r')]
+        packets += [tcp(NAS, 23, PC, 50000, b'\r\nPassword: ', server=23, ts=T0 + 2),
+                    tcp(PC, 50000, NAS, 23, b'example-only\r\n', server=23, ts=T0 + 3)]
+        self.assertRaised(_Pipeline().feed(*packets), 'FORENSICS-CREDENTIAL', 'HIGH')
+
     def test_a_device_that_answers_the_default_write_community(self):
         raised = _Pipeline().feed(udp(PC, 50001, METER, 161, snmp(b'private')),
                                   udp(METER, 161, PC, 50001, snmp(b'private', 0xa2),
@@ -831,6 +840,15 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
         f.analyze_packet(tcp(PC, 50000, SITE, 80, request, server=80))
         self.assertEqual([d for d in f.sensitive_data
                           if d['data_type'] == 'HTTP Attack Pattern'], [])
+
+    def test_what_telnet_and_ftp_servers_say_after_a_login(self):
+        """Found by the whole-program review, not seen on the network: "Last
+        login: Mon" was a CRITICAL Telnet username "Mon", and "230 User logged
+        in" an FTP username "logged"."""
+        raised = _Pipeline().feed(
+            tcp(NAS, 23, PC, 50000, b'Last login: Mon Dec 14 09:12:01 2026\r\n$ ', server=23),
+            tcp(NAS, 21, PC, 50001, b'230 User logged in, proceed.\r\n', server=21))
+        self.assertEqual([a.rule_id for a in raised if a.rule_id == 'FORENSICS-CREDENTIAL'], [])
 
     def test_tailscale_timing_its_relay_servers(self):
         """160 HIGH "ICMP Flood" alerts on 11-10: 29 relays, a few pings a second each."""

@@ -216,5 +216,56 @@ class TestEveryKindOfPrivateKey(unittest.TestCase):
                                    'OPENSSH PUBLIC KEY'), 0)
 
 
+
+class TestALoginNameIsWhatTheClientSends(unittest.TestCase):
+    """A server's text was read as a login: Telnet's "Last login: Mon ..." was a
+    CRITICAL username "Mon", FTP's "230 User logged in" the username "logged"."""
+
+    def creds(self, *packets):
+        f = forensics()
+        for i, (to_server, payload) in enumerate(packets):
+            ends = (PC, 50000, NAS, 23) if to_server else (NAS, 23, PC, 50000)
+            port = 21 if payload.startswith((b'USER', b'PASS', b'230', b'331')) else 23
+            ends = tuple(port if e == 23 else e for e in ends)
+            f.analyze_packet(tcp(*ends, payload, server=port, ts=T0 + i))
+        return [(c['protocol'], c['credential_type'], c['value']) for c in f.credentials_found]
+
+    def test_what_a_telnet_server_says_after_a_login(self):
+        self.assertEqual(self.creds(
+            (False, b'Last login: Mon Dec 14 09:12:01 2026 from 192.168.10.32\r\n'),
+            (False, b'Welcome. Your username: is shown above; password: change it.\r\n$ ')), [])
+
+    def test_what_an_ftp_server_says(self):
+        self.assertEqual(self.creds((False, b'230 User logged in, proceed.\r\n'),
+                                    (False, b'331 PASS required for demo\r\n')), [])
+
+    def test_an_ftp_login_is_still_found(self):
+        self.assertEqual([c[:2] for c in self.creds((True, b'USER demo\r\n'),
+                                                     (True, b'PASS example-only\r\n'))],
+                         [('FTP', 'username'), ('FTP', 'password')])
+
+    def test_a_telnet_login_typed_a_key_at_a_time(self):
+        """The server prompts; the client's keys, one packet each, are the answer.
+        The server echoes the name but not the password."""
+        packets = [(False, b'\xff\xfb\x01\xff\xfb\x03\r\nnas login: ')]
+        for key in b'demo\r':
+            packets += [(True, bytes([key])), (False, bytes([key]))]
+        packets += [(False, b'\r\nPassword: ')]
+        packets += [(True, bytes([key])) for key in b'example-x\x7fonly\r\x00']
+        packets += [(False, b'\r\nLast login: Mon Dec 14 09:12:01 2026\r\n$ '),
+                    (True, b'ls -l\r\n')]
+        found_ = self.creds(*packets)
+        self.assertEqual([c[:2] for c in found_],
+                         [('Telnet', 'username'), ('Telnet', 'password')])
+        self.assertEqual(found_[0][2], 'demo')
+        self.assertNotIn('example-only', found_[1][2])
+
+    def test_and_a_line_at_a_time(self):
+        found_ = self.creds((False, b'User Name: '), (True, b'demo\r\n'),
+                            (False, b'\r\nPassword:'), (True, b'example-only\r\n'))
+        self.assertEqual([c[:2] for c in found_],
+                         [('Telnet', 'username'), ('Telnet', 'password')])
+
+
 if __name__ == '__main__':
     unittest.main()

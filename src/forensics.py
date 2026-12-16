@@ -395,9 +395,50 @@ POP3_USER_RE = re.compile(rb'USER\s+(\S+)', re.IGNORECASE)
 POP3_PASS_RE = re.compile(rb'PASS\s+(\S+)', re.IGNORECASE)
 IMAP_LOGIN_RE = re.compile(rb'LOGIN\s+"?(\S+?)"?\s+"?(\S+?)"?', re.IGNORECASE)
 
-# Telnet (look for login prompts followed by data)
-TELNET_LOGIN_RE = re.compile(rb'(?:login|username)[\s:]+(\S+)', re.IGNORECASE)
-TELNET_PASS_RE = re.compile(rb'(?:password|passwd)[\s:]+(\S+)', re.IGNORECASE)
+# Telnet: a login is what the client types after the server's prompt. The
+# prompt's last word, before the closing colon, says which it asks for.
+TELNET_NAME_PROMPTS = (b'login', b'username', b'name', b'user')
+TELNET_PASSWORD_PROMPTS = (b'password', b'passwd', b'passcode')
+TELNET_MAX_TYPED = 128     # longer than any login: not one
+
+
+def telnet_prompt(payload):
+    """'username' or 'password' when a Telnet server's text ends asking for
+    one ("nas login: ", "User Name:", "Password: "), else None. Only the end
+    counts: "Last login: Mon Dec 14" answers nothing."""
+    tail = payload[-48:].rstrip().lower()
+    if not tail.endswith(b':'):
+        return None
+    words = tail[:-1].split()
+    word = words[-1] if words else b''
+    if word.endswith(TELNET_PASSWORD_PROMPTS):
+        return 'password'
+    if word.endswith(TELNET_NAME_PROMPTS):
+        return 'username'
+    return None
+
+
+def telnet_data(payload):
+    """A Telnet payload without its option negotiation (IAC sequences)."""
+    if b'\xff' not in payload:
+        return payload
+    out, i, n = bytearray(), 0, len(payload)
+    while i < n:
+        b = payload[i]
+        if b != 0xff:
+            out.append(b)
+            i += 1
+        elif i + 1 < n and payload[i + 1] == 0xff:      # an escaped 0xff
+            out.append(0xff)
+            i += 2
+        elif i + 1 < n and payload[i + 1] == 0xfa:      # subnegotiation, to IAC SE
+            end = payload.find(b'\xff\xf0', i + 2)
+            i = n if end < 0 else end + 2
+        elif i + 1 < n and 0xfb <= payload[i + 1] <= 0xfe:  # WILL/WONT/DO/DONT opt
+            i += 3
+        else:
+            i += 2
+    return bytes(out)
 
 # SNMP v1/v2c messages: a BER SEQUENCE of version, community and PDU. The
 # community is the only password those versions have, in every message. Only
@@ -1438,6 +1479,8 @@ class NetworkForensics:
         self._redis_needs_auth = set()   # {server}
         self._redis_opened = set()       # {(client, client port, server)}
         self._redis_pending = {}         # {(client, client port, server): ts}
+        # Telnet logins under way: what the server asked for, what was typed.
+        self._telnet_typing = {}         # {(client, client port, server): (kind, bytes)}
         # (ip, port) sent an HTTP request on a port INSECURE_PROTOCOLS lacks
         self._odd_http_servers = set()
         # What LAN servers say they run (headers, greetings), once per server,
@@ -1506,7 +1549,7 @@ class NetworkForensics:
                       self._dual_port_ips, self._http_methods, self._http_has_form_fields,
                       self._mdns_responders, self._llmnr_responders,
                       self._redis_authed, self._redis_needs_auth, self._redis_opened,
-                      self._redis_pending,
+                      self._redis_pending, self._telnet_typing,
                       # Dedup sets and per-server notes, which grew for as long as
                       # it ran (outside review, 2026-11-14, N10).
                       self._http_ua_alerted, self._http_attack_alerted, self._http_servers,
@@ -1809,8 +1852,46 @@ class NetworkForensics:
                 f"{pkt_info.src_ip} → {pkt_info.dst_ip}:{port} "
                 f"({pkt_info.payload_size} bytes)")
 
+    def _telnet_login(self, pkt_info, payload, port, sport):
+        """Follow a Telnet login: the server's prompt says what is asked, and
+        the client's keys up to Enter are the answer. Read from the server's
+        text, "Last login: Mon" was the username "Mon". Keys come one packet
+        each in character mode, so this runs before the 4-byte floor."""
+        if sport == 23:
+            conn = (pkt_info.dst_ip, pkt_info.dst_port, pkt_info.src_ip)
+            kind = telnet_prompt(telnet_data(payload))
+            if kind:
+                self._telnet_typing[conn] = (kind, bytearray())
+            return
+        conn = (pkt_info.src_ip, pkt_info.src_port, pkt_info.dst_ip)
+        typing = self._telnet_typing.get(conn)
+        if typing is None:
+            return
+        kind, typed = typing
+        for b in telnet_data(payload):
+            if b in (0x0d, 0x0a):
+                del self._telnet_typing[conn]
+                value = typed.decode('utf-8', errors='replace').strip()
+                if value:
+                    shown = value if kind == 'username' else self._mask(value)
+                    self._add_credential('Telnet', kind, shown, pkt_info.src_ip,
+                                         pkt_info.dst_ip, port, pkt_info.timestamp,
+                                         raw_value=value)
+                return
+            if b in (0x08, 0x7f):
+                if typed:
+                    typed.pop()
+            elif b >= 0x20:
+                typed.append(b)
+        if len(typed) > TELNET_MAX_TYPED:
+            del self._telnet_typing[conn]
+
     def _scan_payload_bytes(self, pkt_info, payload):
         """Deep scan of raw payload bytes for credentials and sensitive data."""
+        if payload and pkt_info.protocol == 'TCP':
+            telnet_port, telnet_sport = service_ports(pkt_info)
+            if 23 in (telnet_port, telnet_sport):
+                self._telnet_login(pkt_info, payload, telnet_port, telnet_sport)
         if not payload or len(payload) < 4:
             return
 
@@ -1831,7 +1912,9 @@ class NetworkForensics:
             self.software_seen.append({'ip': src, 'port': sport, 'timestamp': ts, 'text': line})
 
         # ─── FTP Credentials ─────────────────────────────────
-        if port == 21 or sport == 21:
+        # The client's commands only: the server's replies ("230 User logged
+        # in", "331 PASS required") are not a login.
+        if port == 21:
             match = FTP_USER_RE.search(payload)
             if match:
                 username = match.group(1).decode('utf-8', errors='replace')
@@ -2007,19 +2090,6 @@ class NetworkForensics:
                             self._add_sensitive_data(
                                 'Session Cookie', cookie_names_value(names), src, dst, port,
                                 ts, evidence={'cookie_names': ', '.join(names)})
-
-        # ─── Telnet ──────────────────────────────────────────
-        if port == 23 or sport == 23:
-            match = TELNET_LOGIN_RE.search(payload)
-            if match:
-                username = match.group(1).decode('utf-8', errors='replace')
-                self._add_credential('Telnet', 'username',
-                    username, src, dst, port, ts, raw_value=username)
-            match = TELNET_PASS_RE.search(payload)
-            if match:
-                password = match.group(1).decode('utf-8', errors='replace')
-                self._add_credential('Telnet', 'password',
-                    self._mask(password), src, dst, port, ts, raw_value=password)
 
         # ─── Email (SMTP/POP3/IMAP) ─────────────────────────
         if port in (25, 587):
