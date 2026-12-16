@@ -655,14 +655,21 @@ class QuicHelloReassembler:
     Gathers the CRYPTO stream of a QUIC client's Initial packets, keyed by
     Destination Connection ID, until it holds a whole ClientHello.
 
-    Bounded like ClientHelloReassembler: a connection cap, a byte cap, a timeout.
+    Bounded like ClientHelloReassembler: a connection cap, a byte cap per
+    connection and over all of them, and a timeout applied on every datagram.
+    A chunk is kept per distinct offset, and chunks may overlap, so the cap is
+    on the bytes held, not on how far the stream reaches: overlapping chunks
+    at every offset of one connection ID once held hundreds of megabytes.
     """
 
     MAX_CONNECTIONS = 512
+    MAX_BYTES = 2 * (MAX_HELLO_BYTES + 4)     # one connection's chunks
+    MAX_TOTAL_BYTES = 4 * 1024 * 1024        # everyone's
     TIMEOUT_SEC = 10.0
 
     def __init__(self):
-        self._pending = OrderedDict()   # dcid -> [started, {offset: bytes}]
+        self._pending = OrderedDict()   # dcid -> [started, {offset: bytes}, bytes held]
+        self._held = 0
         self.decrypted = 0
 
     def __len__(self):
@@ -671,6 +678,9 @@ class QuicHelloReassembler:
     def feed(self, datagram, now=0.0):
         """One UDP payload from a client. Returns the parsed hello (JA4 'q...')
         once the CRYPTO stream holds a complete ClientHello, else None."""
+        # Every datagram, not only a new connection's: one that never
+        # completes is let go on time either way.
+        self._expire(now)
         result = decrypt_quic_initial(datagram)
         if result is None:
             return None
@@ -680,17 +690,27 @@ class QuicHelloReassembler:
             return None
         entry = self._pending.get(dcid)
         if entry is None:
-            self._expire(now)
             while len(self._pending) >= self.MAX_CONNECTIONS:
-                self._pending.popitem(last=False)
-            entry = self._pending[dcid] = [now, {}]
+                self._drop(next(iter(self._pending)))
+            entry = self._pending[dcid] = [now, {}, 0]
         chunks = entry[1]
         for offset, data in frames:
             if offset + len(data) > MAX_HELLO_BYTES + 4:
-                self._pending.pop(dcid, None)
+                self._drop(dcid)
                 return None
-            if len(data) > len(chunks.get(offset, b'')):
+            old = len(chunks.get(offset, b''))
+            if len(data) > old:
                 chunks[offset] = data
+                entry[2] += len(data) - old
+                self._held += len(data) - old
+        if entry[2] > self.MAX_BYTES:
+            self._drop(dcid)
+            return None
+        while self._held > self.MAX_TOTAL_BYTES:
+            oldest = next(iter(self._pending))
+            self._drop(oldest)
+            if oldest == dcid:
+                return None
 
         stream = bytearray()
         for offset in sorted(chunks):
@@ -700,17 +720,22 @@ class QuicHelloReassembler:
         if len(stream) < 4:
             return None
         if stream[0] != HANDSHAKE_CLIENT_HELLO:
-            self._pending.pop(dcid, None)
+            self._drop(dcid)
             return None
         needed = 4 + ((stream[1] << 16) | (stream[2] << 8) | stream[3])
         if len(stream) < needed:
             return None
-        self._pending.pop(dcid, None)
+        self._drop(dcid)
         return parse_client_hello_message(bytes(stream[:needed]), transport='q')
+
+    def _drop(self, dcid):
+        entry = self._pending.pop(dcid, None)
+        if entry is not None:
+            self._held -= entry[2]
 
     def _expire(self, now):
         while self._pending:
             dcid, entry = next(iter(self._pending.items()))
             if now - entry[0] <= self.TIMEOUT_SEC:
                 break
-            del self._pending[dcid]
+            self._drop(dcid)
