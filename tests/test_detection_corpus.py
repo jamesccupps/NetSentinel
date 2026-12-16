@@ -476,6 +476,13 @@ class TestAttacksStillAlert(unittest.TestCase):
         hits = self.assertRaised(raised, 'FORENSICS-CREDENTIAL', 'HIGH')
         self.assertTrue(all(a.evidence['exposure']['why'] == 'new' for a in hits))
 
+    def test_a_login_form_posted_over_plain_http(self):
+        body = b'user=demo&password=example-only-pw'
+        post = http_get('printer.example:8090', '/login', method='POST', body=body)
+        hits = self.assertRaised(_Pipeline().feed(tcp(PC, 50100, NAS, 8090, post, server=8090)),
+                                 'FORENSICS-CREDENTIAL', 'HIGH')
+        self.assertEqual(hits[0].evidence['protocol'], 'HTTP Form')
+
     def test_a_plaintext_telnet_login(self):
         """The server's prompt, then the client's keys: the login is what is typed."""
         packets = [tcp(NAS, 23, PC, 50000, b'nas login: ', server=23)]
@@ -858,6 +865,16 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
         ids.inspect_packet(v6.advert(v6.OTHER_V6, v6.OTHER_MAC, ts=T0 + 30 * DAY))
         ids.inspect_packet(v6.dhcpv6_reply(v6.OTHER_V6, v6.OTHER_MAC, ts=T0 + 30 * DAY))
         self.assertEqual([a.rule_id for a in alerts if a.rule_id.startswith('ROGUE')], [])
+
+    def test_a_token_header_taken_for_a_form_password(self):
+        """CRITICAL "Plaintext Credential (HTTP Form)" (replay, 2026-12-16): a
+        script polling a LAN service with an X-Helper-Token header. The header
+        is still a finding, under its own name; it is not a form's password."""
+        poll = (b'GET /api/helper/next?kinds=a&name=b HTTP/1.1\r\nHost: helper.example:8765\r\n'
+                b'X-Helper-Token: not-a-real-helper-value\r\n\r\n')
+        raised = _Pipeline().feed(tcp(PC, 50000, NAS, 8765, poll, server=8765))
+        self.assertEqual([a.evidence['protocol'] for a in raised
+                          if a.rule_id == 'FORENSICS-CREDENTIAL'], ['HTTP Token Header'])
 
     def test_a_password_field_in_what_a_server_sends(self):
         """Three CRITICAL "HTTP Form" alerts on 11-02, from a server's reply to this PC."""

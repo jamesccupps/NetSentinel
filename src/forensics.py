@@ -326,7 +326,9 @@ FTP_PASS_RE = re.compile(rb'PASS\s+(\S+)', re.IGNORECASE)
 # HTTP Basic Auth (Authorization: Basic base64encoded)
 HTTP_BASIC_AUTH_RE = re.compile(rb'Authorization:\s*Basic\s+([A-Za-z0-9+/=]+)', re.IGNORECASE)
 
-# HTTP form POST data with password-like fields
+# HTTP form POST data with password-like fields. Read only in a form's
+# fields, the query string and the body (form_fields): in the headers it took
+# "token:" in a header's name, "X-Helper-Token: ...", for a form's password.
 HTTP_POST_CRED_RE = re.compile(
     rb'(?:password|passwd|pass|pwd|secret|token|api_key|apikey|auth)'
     rb'\s*[=:]\s*([^\s&\r\n]{1,200})', re.IGNORECASE
@@ -354,10 +356,14 @@ HTTP_SET_COOKIE_RE = re.compile(rb'^Set-Cookie:' + _HEADER_VALUE, _HEADER_FLAGS)
 # line: "\s" ran across the line break, so a bare key with no scheme (AMD's
 # telemetry upload) came out as the key plus the next header's name.
 HTTP_AUTH_RE = re.compile(rb'Authorization:[ \t]*([^\r\n]+)', re.IGNORECASE)
-HTTP_API_KEY_RE = re.compile(
-    rb'(?:x-api-key|api-key|apikey|x-auth-token|x-access-token):[ \t]*([^\s]+)',
-    re.IGNORECASE
-)
+# A request header's name and value, for secret_header below.
+HTTP_HEADER_LINE_RE = re.compile(rb'^([A-Za-z0-9-]{1,64}):[ \t]*(\S+)', re.MULTILINE)
+# Headers that carry a key by name, and the last word of a custom header's
+# name that says it carries a secret (X-Api-Key, X-Auth-Token, X-Helper-Token).
+_KEY_HEADERS = frozenset({'api-key', 'apikey', 'x-api-key', 'x-apikey'})
+_SECRET_HEADER_ENDINGS = ('-token', '-key', '-apikey', '-secret')
+# A CSRF token is the page's own, handed to every visitor: not a secret.
+_NOT_SECRET_HEADER_WORDS = ('csrf', 'xsrf')
 
 # Vendor services that put their own key in the Authorization header over
 # plain HTTP, by design: the key is the vendor's, not the owner's, so there is
@@ -918,6 +924,35 @@ _PLAIN_HOST_RE = re.compile(r'(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5
 _PARAM_BREAK_RE = re.compile(r'([&;])')
 # As much of a request's target as is masked and kept.
 MAX_TARGET = 400
+
+
+def secret_header(name):
+    """
+    'API Key' or 'HTTP Token Header' for a request header that carries a
+    secret by its name, else ''. A standard header is not one: Authorization
+    and Cookie have their own checks.
+    """
+    name = name.lower()
+    if name in _KEY_HEADERS:
+        return 'API Key'
+    if not name.startswith('x-') or any(w in name for w in _NOT_SECRET_HEADER_WORDS):
+        return ''
+    if not name.endswith(_SECRET_HEADER_ENDINGS):
+        return ''
+    return 'API Key' if name.endswith(('-key', '-apikey')) else 'HTTP Token Header'
+
+
+def form_fields(payload):
+    """
+    Where a form's fields are in a request: the query string and the body,
+    never the headers. A payload with no request line is the rest of a body.
+    """
+    request = HTTP_REQUEST_RE.match(payload)
+    if not request:
+        return payload
+    query = request.group(2).partition(b'?')[2]
+    end = payload.find(b'\r\n\r\n')
+    return query + b'\n' + (payload[end + 4:] if end >= 0 else b'')
 
 
 def _hide_credential_params(params):
@@ -2053,15 +2088,26 @@ class NetworkForensics:
                         extra={'host': host_for_token} if host_for_token else None,
                         raw_value=token)
 
-            # API key headers
-            match = HTTP_API_KEY_RE.search(payload) if to_server else None
-            if match:
-                key = match.group(1).decode('utf-8', errors='replace')
-                self._add_credential('API Key', 'key',
-                    self._mask(key), src, dst, port, ts, raw_value=key)
+            # Headers that carry a key or token by their name: once per
+            # request, under a label that says which.
+            if to_server and req_match:
+                end = payload.find(b'\r\n\r\n')
+                end = end if end >= 0 else len(payload)
+                for line in HTTP_HEADER_LINE_RE.finditer(payload, 0, end):
+                    name = line.group(1).decode('ascii', errors='replace')
+                    label = secret_header(name)
+                    if label:
+                        key = line.group(2).decode('utf-8', errors='replace')
+                        hm = HTTP_HOST_RE.search(payload)
+                        extra = {'header': name}
+                        if hm:
+                            extra['host'] = hm.group(1).decode('utf-8', errors='replace')
+                        self._add_credential(label, 'key',
+                            self._mask(key), src, dst, port, ts, extra=extra, raw_value=key)
+                        break
 
-            # POST form data with passwords
-            match = (HTTP_POST_CRED_RE.search(payload)
+            # Form fields with passwords, in the query string or the body
+            match = (HTTP_POST_CRED_RE.search(form_fields(payload))
                      if to_server and looks_like_text(payload) else None)
             if match:
                 value = match.group(1).decode('utf-8', errors='replace')

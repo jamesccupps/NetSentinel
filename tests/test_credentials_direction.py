@@ -101,5 +101,55 @@ class TestTextOrNot(unittest.TestCase):
         self.assertFalse(looks_like_text(b''))
 
 
+LAN_SERVICE = '192.168.10.60'
+HELPER = request('helper.example:8765', '/api/helper/next?kinds=a&name=b',
+                 ['X-Helper-Token: not-a-real-helper-value'], method='GET', body=b'')
+
+
+class TestAHeaderIsNotAFormField(unittest.TestCase):
+    """Replay, 2026-12-16: a script polling a LAN service sent its token in
+    a custom header, and "token:" in the header's name made it a CRITICAL
+    "Plaintext Credential (HTTP Form)". A form's fields are in the query
+    string or the body; a secret-looking header is its own finding."""
+
+    def test_a_token_header_is_one_finding_under_its_own_label(self):
+        f = forensics()
+        f.analyze_packet(tcp(PC, 50000, LAN_SERVICE, 8765, HELPER, server=8765))
+        self.assertEqual(credentials(f), [('HTTP Token Header', 'key')])
+        [cred] = f.credentials_found
+        self.assertEqual(cred['risk'], 'CRITICAL')
+        self.assertEqual(cred['extra']['header'], 'X-Helper-Token')
+        self.assertNotIn('not-a-real-helper-value', repr(f.credentials_found))
+
+    def test_an_api_key_header_is_still_an_api_key(self):
+        for header in ('X-Api-Key', 'X-Goog-Api-Key', 'api-key'):
+            with self.subTest(header=header):
+                f = forensics()
+                f.analyze_packet(tcp(PC, 50000, LAN_SERVICE, 80, request(
+                    'api.example', '/v1', [f'{header}: not-a-real-key-value'],
+                    method='GET', body=b''), server=80))
+                self.assertEqual(credentials(f), [('API Key', 'key')])
+
+    def test_other_headers_naming_a_credential_word_are_nothing(self):
+        """A CSRF token is the page's, not a secret; Cookie has its own check."""
+        f = forensics()
+        f.analyze_packet(tcp(PC, 50000, LAN_SERVICE, 80, request(
+            'nas.example', '/save', ['X-CSRF-Token: abcdefabcdef', 'X-Auth: yes',
+                                     'X-Pass: through', 'Cookie: token=abcdef'],
+            method='GET', body=b''), server=80))
+        self.assertEqual(credentials(f), [])
+
+    def test_a_password_in_the_query_or_the_body_is_still_a_form_field(self):
+        for path, body in (('/login?user=demo&password=example-only', b''),
+                           ('/login', b'user=demo&password=example-only')):
+            with self.subTest(path=path):
+                f = forensics()
+                f.analyze_packet(tcp(PC, 50000, LAN_SERVICE, 8090, request(
+                    'printer.example', path,
+                    ['Content-Type: application/x-www-form-urlencoded'],
+                    method='POST', body=body), server=8090))
+                self.assertEqual(credentials(f), [('HTTP Form', 'password_field')])
+
+
 if __name__ == '__main__':
     unittest.main()
