@@ -37,6 +37,7 @@ from test_lan_sweeps import syn, who_has  # noqa: E402
 from test_lan_threats import arp, dhcp_payload, name_query, name_response, pkt  # noqa: E402
 from test_ndp_spoof import neighbor_advert  # noqa: E402
 from test_path_probes import tcp_traceroute, traceroute_pings  # noqa: E402
+import test_rule_defects as defects  # noqa: E402
 import test_sensor_mode as mirror  # noqa: E402
 from test_snmp_community import snmp, sweep  # noqa: E402
 from test_third_review import T0, DAY, http_get, tcp, udp  # noqa: E402
@@ -568,6 +569,38 @@ class TestAttacksStillAlert(unittest.TestCase):
             ids.inspect_packet(syn(EVIL, f'192.168.10.{i}', 8080, t + i * 0.01))
         self.assertRaised(alerts, 'PORT-SWEEP', 'MEDIUM')
 
+    def test_a_port_scan_between_link_local_addresses(self):
+        """Through the real noise skip, which used to end inspection for any
+        fe80:: address."""
+        ids, alerts = defects.engine(defects.environment())
+        for i in range(20):
+            ids.inspect_packet(tcp('fe80::66', 40000 + i, 'fe80::21', 20 + i * 7, flags='S',
+                                   ts=T0 + i))
+        self.assertRaised(alerts, 'PORT-SCAN', 'MEDIUM')
+
+    def test_a_ping_flood_over_ipv6(self):
+        ids, alerts = defects.engine(defects.environment())
+        for i in range(1500):
+            ids.inspect_packet(defects.echo('fe80::66', 'fe80::32', T0 + i * 0.005))
+        self.assertRaised(alerts, 'ICMP-FLOOD', 'HIGH')
+
+    def test_a_ping_sweep_over_ipv6(self):
+        ids, alerts = defects.engine(defects.environment())
+        for i in range(2, 100):
+            ids.inspect_packet(defects.echo('fe80::66', f'fe80::{i:x}', T0 + i * 0.02))
+        self.assertRaised(alerts, 'PING-SWEEP', 'MEDIUM')
+
+    def test_an_upload_to_the_internet_on_a_port_discovery_uses(self):
+        """8443 is the UniFi console's port on this network, and was skipped
+        as noise wherever the packet was going."""
+        ids, alerts = defects.engine(defects.environment(), **{'ids.large_upload_mb': 1})
+        for i in range(900):
+            p = tcp(PC, 50000, '45.60.10.114', 8443, b'\x00' * 1460, server=8443,
+                    ts=T0 + i * 0.01)
+            p.process_name = 'svch0st.exe'
+            ids.inspect_packet(p)
+        self.assertRaised(alerts, 'DATA-EXFIL', 'HIGH')
+
     def test_an_exposure_back_after_it_was_marked_fixed(self):
         pipeline = _Pipeline()
         pipeline.feed(ha_token_request())
@@ -911,6 +944,44 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
                 for i in range(2, 255):
                     ids.inspect_packet(syn(PC, f'192.168.10.{i}', port, t + 5 + i * 0.01))
         self.assertEqual([a.rule_id for a in alerts if a.rule_id.endswith('-SWEEP')], [])
+
+    def test_discovery_and_its_ports_on_the_local_network(self):
+        """What the noise skip is for, through the real one: ten minutes of
+        name, service and address discovery, neighbor discovery, and the UniFi
+        console and a Chromecast on their own ports."""
+        ids, alerts = defects.engine(defects.environment())
+        pc6, router6, cast, console = 'fe80::32', 'fe80::1', '192.168.10.54', '192.168.10.7'
+        for i in range(600):
+            ts, port = T0 + i, 50000 + i
+            for p in (
+                    udp(pc6, 5353, 'ff02::fb', 5353, ts=ts),
+                    udp(PC, 5353, '224.0.0.251', 5353, ts=ts),
+                    udp(f'fe80::{2 + i % 30:x}', 5353, pc6, 5353, ts=ts),
+                    udp(PC, port, '239.255.255.250', 1900, ts=ts),
+                    udp(pc6, port, 'ff02::1:3', 5355, ts=ts),
+                    udp(PC, 137, '192.168.10.255', 137, ts=ts),
+                    udp(PC, 138, '192.168.10.255', 138, ts=ts),
+                    udp('0.0.0.0', 68, '255.255.255.255', 67, ts=ts),
+                    udp(pc6, 546, 'ff02::1:2', 547, ts=ts),
+                    udp(router6, 547, pc6, 546, ts=ts),
+                    udp(console, 40000 + i, '255.255.255.255', 10001, ts=ts),
+                    tcp(PC, port, console, 8443, flags='S', server=8443, ts=ts),
+                    tcp(PC, port, cast, 8008, flags='S', server=8008, ts=ts),
+                    tcp(PC, port, NAS, 139, flags='S', server=139, ts=ts),
+                    defects.echo(pc6, f'fe80::{2 + i % 30:x}', ts, icmp_type=135),
+                    defects.echo(f'fe80::{2 + i % 30:x}', pc6, ts, icmp_type=136),
+                    defects.echo(router6, 'ff02::1', ts, icmp_type=134)):
+                ids.inspect_packet(p)
+        self.assertEqual([a.rule_id for a in alerts], [])
+
+    def test_a_page_load_through_the_routers_link_local_address(self):
+        """A router that hands out its fe80:: address as the resolver. Its
+        lookups are inspected now, and 80 in eight seconds are a web page."""
+        ids, alerts = defects.engine(defects.environment())
+        for i in range(80):
+            ids.inspect_packet(udp('fe80::32', 50000 + i, 'fe80::1', 53, ts=T0 + i * 0.1,
+                                   dns_query=f'cdn{i}.example.com'))
+        self.assertEqual([a.rule_id for a in alerts], [])
 
     def test_home_assistants_token_on_four_days(self):
         """Four CRITICAL alerts for one standing condition; now one, at HIGH."""

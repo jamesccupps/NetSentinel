@@ -23,7 +23,10 @@ from _test_support import reset_config  # noqa: E402
 from test_lan_threats import pkt  # noqa: E402
 from test_third_review import T0, tcp, udp  # noqa: E402
 
-PC = '192.168.10.32'
+PC, PC6 = '192.168.10.32', 'fe80::32'
+GATEWAY, GATEWAY6 = '192.168.10.1', 'fe80::1'
+NAS, NAS6 = '192.168.10.21', 'fe80::21'
+EVIL, EVIL6 = '192.168.10.66', 'fe80::66'
 PEER = '203.0.113.9'
 # Python counts the documentation ranges as private, so a rule about the
 # internet needs an address outside them: these are ones the tests already use.
@@ -54,12 +57,26 @@ class Settings:
         pass
 
 
-def engine(**settings):
-    """An IDS engine with no network environment, and the alerts it raises."""
+def environment():
+    """The real NetworkEnvironment on a made-up network, nothing detected."""
+    from src.net_detect import NetworkEnvironment
+    env = NetworkEnvironment()
+    env.gateways = [GATEWAY]
+    env.configured_dns_servers = [GATEWAY]
+    env.local_ips = [PC, PC6]
+    env.local_subnet = '192.168.10.0/24'
+    return env
+
+
+def engine(net_env=None, **settings):
+    """An IDS engine and the alerts it raises. Its LAN monitor keeps what it
+    learns to itself: the default state file is shared by every test."""
     from src.ids_engine import IDSEngine
     alerts = []
     config = Settings(**settings) if settings else reset_config()
-    return IDSEngine(config, alert_callback=alerts.append), alerts
+    ids = IDSEngine(config, alert_callback=alerts.append, net_env=net_env)
+    ids.lan.state_path = None
+    return ids, alerts
 
 
 def rules(alerts):
@@ -301,6 +318,126 @@ class TestBlacklistedNetworks(unittest.TestCase):
         [line] = [m for m in logged.output if 'whitelists.ips' in m]
         self.assertIn('192.168.10.0/24', line)
         self.assertIn('192.168.10.9', ids.whitelist_ips)
+
+
+# ─── What the noise skip skips ───────────────────────────────────────────────
+
+def echo(src, dst, ts, icmp_type=128):
+    return pkt(ts=ts, src_ip=src, dst_ip=dst, protocol='ICMPv6', icmp_type=icmp_type,
+               payload_size=56)
+
+
+class TestTheNoiseSkip(unittest.TestCase):
+    """should_skip_ids ends a packet's inspection before the heuristic rules.
+    It did so for any link-local address and for fourteen destination ports
+    wherever the packet was going."""
+
+    def test_discovery_chatter_is_still_skipped(self):
+        skip = environment().should_skip_ids
+        for src, dst, port in (
+                (PC6, 'ff02::fb', 5353), (PC, '224.0.0.251', 5353),
+                (PC, '239.255.255.250', 1900), (PC6, 'ff02::c', 3702),
+                (PC, '224.0.0.252', 5355), ('0.0.0.0', '255.255.255.255', 67),
+                (PC, '192.168.10.255', 137), (PC, '192.168.10.255', 138),
+                (PC, GATEWAY, 67), (GATEWAY, PC, 68), (PC6, 'ff02::1:2', 547),
+                (GATEWAY6, PC6, 546), (NAS, PC, 5353), (NAS6, PC6, 5353),
+                (NAS, PC, 139), ('192.168.10.54', PC, 8008), (PC, '192.168.10.54', 8008),
+                ('192.168.10.7', PC, 8443), (PC, GATEWAY, 8443), ('192.168.10.7', PC, 10001)):
+            with self.subTest(src=src, dst=dst, port=port):
+                self.assertTrue(skip(src, dst, port, 'UDP'))
+
+    def test_link_local_addresses_are_inspected(self):
+        skip = environment().should_skip_ids
+        self.assertFalse(skip(EVIL6, NAS6, 22, 'TCP'))
+        self.assertFalse(skip(EVIL6, PC6, 445, 'TCP'))
+        self.assertFalse(skip('169.254.3.4', PC, 445, 'TCP'))
+
+    def test_a_discovery_port_on_the_internet_is_inspected(self):
+        skip = environment().should_skip_ids
+        for port in (8443, 8008, 10001, 139, 137, 5353, 1900):
+            with self.subTest(port=port):
+                self.assertFalse(skip(PC, INTERNET, port, 'TCP'))
+                self.assertFalse(skip(INTERNET, PC, port, 'TCP'))
+        self.assertFalse(skip(PC, '100.64.0.5', 8443, 'TCP'), 'carrier NAT is not this network')
+
+    def test_a_port_scan_between_link_local_addresses(self):
+        ids, alerts = engine(environment())
+        for i in range(20):
+            ids.inspect_packet(tcp(EVIL6, 40000 + i, NAS6, 20 + i * 7, flags='S', ts=T0 + i))
+        self.assertIn('PORT-SCAN', rules(alerts))
+
+    def test_a_syn_flood_between_link_local_addresses(self):
+        ids, alerts = engine(environment())
+        for i in range(600):
+            ids.inspect_packet(tcp(EVIL6, 20000 + i, NAS6, 445, flags='S', ts=T0 + i * 0.01))
+        self.assertIn('SYN-FLOOD', rules(alerts))
+
+    def test_an_upload_to_the_internet_on_a_discovery_port(self):
+        """150 MB to a public address on 8443 raised no DATA-EXFIL."""
+        ids, alerts = engine(environment(), **{'ids.large_upload_mb': 1})
+        for i in range(900):
+            p = tcp(PC, 50000, INTERNET, 8443, b'\x00' * 1460, server=8443, ts=T0 + i * 0.01)
+            p.process_name = 'unknown_tool.exe'
+            ids.inspect_packet(p)
+        self.assertIn('DATA-EXFIL', rules(alerts))
+
+    def test_a_page_load_through_the_routers_link_local_address(self):
+        """A router that hands out its fe80:: address as the resolver: every
+        lookup went unseen, and seen, 51 in ten seconds must not be a flood.
+        The resolver's address is not among the configured ones, which are
+        read as IPv4 only."""
+        ids, alerts = engine(environment())
+        for i in range(80):
+            ids.inspect_packet(udp(PC6, 50000 + i, GATEWAY6, 53, ts=T0 + i * 0.1,
+                                   dns_query=f'cdn{i}.example.com'))
+        self.assertNotIn('DNS-FLOOD', rules(alerts))
+
+    def test_lookups_through_a_link_local_resolver_are_judged(self):
+        from test_dns_tunnel import encoded
+        ids, alerts = engine(environment())
+        ids.inspect_packet(udp(PC6, 50000, GATEWAY6, 53, ts=T0,
+                               dns_query=f'{encoded(40)}.t.tunnel-domain.example'))
+        self.assertIn('DNS-TUNNEL', rules(alerts))
+
+
+class TestIcmpv6IsCounted(unittest.TestCase):
+    """The flood and sweep rules tested for "ICMP"; a ping over IPv6 is "ICMPv6"."""
+
+    def test_a_ping_flood_over_ipv6(self):
+        ids, alerts = engine(environment())
+        for i in range(1500):
+            ids.inspect_packet(echo(EVIL6, PC6, T0 + i * 0.005))
+        self.assertIn('ICMP-FLOOD', rules(alerts))
+
+    def test_a_ping_sweep_over_ipv6(self):
+        ids, alerts = engine(environment())
+        for i in range(2, 60):
+            ids.inspect_packet(echo(EVIL6, f'fe80::{i:x}', T0 + i * 0.02))
+        self.assertIn('PING-SWEEP', rules(alerts))
+
+    def test_an_error_flood_over_ipv6(self):
+        ids, alerts = engine(environment())
+        for i in range(4000):
+            ids.inspect_packet(echo('2001:db8::66', '2001:db8::32', T0 + i * 0.0005,
+                                    icmp_type=1))
+        self.assertIn('ICMP-FLOOD', rules(alerts))
+
+    def test_neighbor_discovery_is_neither(self):
+        """Solicitations, advertisements and multicast listener reports are how
+        IPv6 finds its neighbors: every host sends them to many others."""
+        ids, alerts = engine(environment())
+        for i in range(600):
+            ids.inspect_packet(echo(PC6, f'fe80::{2 + i % 40:x}', T0 + i * 0.01, icmp_type=135))
+            ids.inspect_packet(echo(f'fe80::{2 + i % 40:x}', PC6, T0 + i * 0.01, icmp_type=136))
+            ids.inspect_packet(echo(GATEWAY6, PC6, T0 + i * 0.01, icmp_type=134))
+        self.assertEqual([r for r in rules(alerts) if r in ('ICMP-FLOOD', 'PING-SWEEP')], [])
+
+    def test_a_few_pings_a_second_over_ipv6_are_not_a_flood(self):
+        ids, alerts = engine(environment())
+        for i in range(600):
+            ids.inspect_packet(echo(PC6, GATEWAY6, T0 + i * 0.25))
+            ids.inspect_packet(echo(GATEWAY6, PC6, T0 + i * 0.25 + 0.01, icmp_type=129))
+        self.assertEqual([r for r in rules(alerts) if r in ('ICMP-FLOOD', 'PING-SWEEP')], [])
 
 
 if __name__ == '__main__':

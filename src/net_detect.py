@@ -22,7 +22,7 @@ import logging
 import subprocess
 import ipaddress
 
-from src.ipcache import is_multicast_addr, is_link_local_addr
+from src.ipcache import is_multicast_addr, is_link_local_addr, is_private
 from src.winpaths import system_tool
 
 logger = logging.getLogger("NetSentinel.NetDetect")
@@ -722,13 +722,16 @@ class NetworkEnvironment:
 
         Note: This does NOT skip threat intel checks — if your gateway IP
         shows up in a botnet feed, you still want to know about that.
+
+        A link-local address at either end used to be skipped as well, which is
+        every fe80:: conversation on the LAN: a port scan or a SYN flood between
+        two such addresses raised nothing. Discovery from those addresses goes
+        to multicast or to the ports below, and is still skipped as that.
         """
         # Always skip multicast and broadcast
         if is_multicast(src_ip) or is_multicast(dst_ip):
             return True
         if src_ip in SPECIAL_ADDRESSES or dst_ip in SPECIAL_ADDRESSES:
-            return True
-        if is_link_local(src_ip) or is_link_local(dst_ip):
             return True
 
         # Devices the user named in known_devices: their expected behaviour is a
@@ -740,8 +743,10 @@ class NetworkEnvironment:
                 return False
             return True
 
-        # Skip noisy benign discovery protocols
-        if dst_port in NOISY_BENIGN_PORTS:
+        # Skip noisy benign discovery protocols, where they are that: between
+        # addresses of this network. By port alone, 150 MB to an address on the
+        # internet was never judged as an upload because it went to port 8443.
+        if dst_port in NOISY_BENIGN_PORTS and is_private(src_ip) and is_private(dst_ip):
             return True
 
         return False

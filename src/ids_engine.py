@@ -19,7 +19,7 @@ from datetime import datetime
 from src.cloud_ranges import get_cloud_ranges
 from src.config import as_float, as_int, as_list
 from src.dns_analysis import DnsResponseMonitor, DnsTunnelMonitor
-from src.ipcache import is_private
+from src.ipcache import is_link_local_addr, is_private
 from src.lan_threats import LanThreatMonitor
 from src.net_detect import tenant_named_suffix
 from src.sensor import SensorContext, sensor_mode
@@ -40,6 +40,14 @@ ICMP_FLOOD_PER_10S = 50
 # thousands a second, and are held to that.
 ICMP_ERROR_TYPES = frozenset({3, 4, 5, 11, 12})
 ICMP_ERROR_FLOOD_PER_10S = 1000
+# The same over IPv6: echo request and reply, and the errors (unreachable,
+# packet too big, time exceeded, parameter problem). The other ICMPv6 types
+# are how IPv6 itself works (neighbor and router discovery, multicast
+# listeners): every host sends those to many others all day, and they are
+# neither a ping flood nor a sweep.
+ICMP6_ECHO_REQUEST = 128
+ICMP6_ECHO_TYPES = frozenset({128, 129})
+ICMP6_ERROR_TYPES = frozenset({1, 2, 3, 4})
 # A packet from this network with a TTL this low was sent as a path probe:
 # traceroute, mtr and path monitors like PingerPlot step the TTL up from 1 so
 # that each router on the way answers "time exceeded". No system starts its
@@ -1554,10 +1562,14 @@ class IDSEngine:
         # a second each was 160 HIGH "ICMP Flood" alerts in four minutes, six per
         # server. One host pinging many on the LAN is a sweep: reconnaissance, its
         # own alert, which the per-source count used to catch as a "flood".
-        if pkt_info.protocol == "ICMP" and not (
-                self.net_env and self.net_env.is_gateway(pkt_info.src_ip)):
+        # Over IPv6 too: the rule tested for "ICMP", and a ping over IPv6 is
+        # "ICMPv6", so neither a flood nor a sweep of one was ever counted.
+        icmp6 = pkt_info.protocol == "ICMPv6"
+        if (pkt_info.protocol == "ICMP" or (
+                icmp6 and pkt_info.icmp_type in ICMP6_ECHO_TYPES | ICMP6_ERROR_TYPES)) \
+                and not (self.net_env and self.net_env.is_gateway(pkt_info.src_ip)):
             pair = (pkt_info.src_ip, pkt_info.dst_ip)
-            errors = pkt_info.icmp_type in ICMP_ERROR_TYPES
+            errors = pkt_info.icmp_type in (ICMP6_ERROR_TYPES if icmp6 else ICMP_ERROR_TYPES)
             if errors:
                 # A Tailscale exit node that lost its uplink answered each HTTPS
                 # connection this PC tried with "host unreachable": 492 in 4.5
@@ -1602,7 +1614,9 @@ class IDSEngine:
                     cooldown_key=f"ICMP-FLOOD:{pkt_info.src_ip}:{pkt_info.dst_ip}",
                     hold_sec=300,
                 ))
-            if pkt_info.icmp_type in (8, -1) and is_private(pkt_info.dst_ip):
+            echo_request = (pkt_info.icmp_type == ICMP6_ECHO_REQUEST if icmp6
+                            else pkt_info.icmp_type in (8, -1))
+            if echo_request and is_private(pkt_info.dst_ip):
                 swept = self._ping_targets.setdefault(pkt_info.src_ip, {})
                 swept[pkt_info.dst_ip] = now
                 if len(swept) > 512:
@@ -1698,6 +1712,12 @@ class IDSEngine:
                 self.net_env.is_configured_resolver(pkt_info.dst_ip)
             if self.sensor is not None and self.sensor.is_dns_forwarder(pkt_info.dst_ip):
                 to_own_resolver = True      # the network's resolver, for every client
+            # A resolver at a link-local address is on this link: the router,
+            # handing out its fe80:: address. The configured resolvers are read
+            # as IPv4 only, and these lookups were never seen here while every
+            # link-local packet was skipped as noise.
+            if is_link_local_addr(pkt_info.dst_ip):
+                to_own_resolver = True
             recent_dns = [t for t, _ in self._dns_queries_by_ip[pkt_info.src_ip]
                           if now - t < 10] if is_dns_query else ()
             if len(recent_dns) > 50 and not to_own_resolver:  # 50+ DNS queries in 10 seconds
