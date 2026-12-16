@@ -145,6 +145,12 @@ ALERT_BATCH_MS = 500
 # How often the window runs what other threads handed it (MainThreadCalls).
 UI_CALLS_MS = 100
 
+# The Health card asks app.health() at most this often (s): it walks folders.
+HEALTH_EVERY_SEC = 30
+# Problems the Health card shows, each cut to HEALTH_PROBLEM_CHARS.
+HEALTH_PROBLEMS_SHOWN = 10
+HEALTH_PROBLEM_CHARS = 600
+
 # The Forensics Vault's services list shows at most this many.
 SERVICES_SHOWN = 300
 
@@ -1451,6 +1457,14 @@ class NetSentinelGUI:
         )
         self._statusbar_text.pack(side='left', padx=12)
 
+        # "N problems" while the Health card has any; a click shows it.
+        self._statusbar_problems = tk.Label(
+            status_bar, text="", font=('Consolas', 8, 'bold'), fg=COLORS['orange'],
+            bg=COLORS['bg_panel'], anchor='w', cursor='hand2')
+        self._statusbar_problems.pack(side='left', padx=12)
+        self._statusbar_problems.bind(
+            '<Button-1>', lambda e: self.notebook.select(self._tab_dashboard))
+
         self._statusbar_right = tk.Label(
             status_bar, text="",
             font=('Consolas', 8), fg=COLORS['text_dim'],
@@ -1529,6 +1543,93 @@ class NetSentinelGUI:
                                          lookup=self._current_alert, limit=5, height=5,
                                          columns=('time', 'severity', 'title'))
         self._recent_alerts.pack(fill='both', expand=True)
+
+        health_card = Card(parent, title="HEALTH")
+        health_card.pack(fill='x', padx=8, pady=(0, 8))
+        self._build_health(health_card)
+
+    # ─── Health (app.health(), presentation.health_rows) ─────────────────
+
+    def _build_health(self, parent):
+        self._health_at = None
+        self._health_busy = False
+        self._health_shown = None
+        self._health_problems = tk.Frame(parent, bg=COLORS['bg_card'])
+        self._health_problems.pack(fill='x')
+        self._health_rows = tk.Frame(parent, bg=COLORS['bg_card'])
+        self._health_rows.pack(fill='x', pady=(4, 0))
+        # A row's hint, shown while the pointer is on it: thirteen of them
+        # under the rows would not leave the charts room.
+        self._health_hint = tk.Label(parent, text='', font=('Segoe UI', 8),
+                                     fg=COLORS['text_dim'], bg=COLORS['bg_card'], anchor='w',
+                                     justify='left', wraplength=px(1100))
+        self._health_hint.pack(fill='x')
+
+    def _health_refresh(self, now=None):
+        """
+        Ask app.health() off the Tk thread, while the Dashboard tab is on
+        screen, at most every HEALTH_EVERY_SEC.
+        """
+        if getattr(self, '_health_rows', None) is None or self._health_busy:
+            return
+        if not self._tab_shown(self._tab_dashboard):
+            return
+        now = time.monotonic() if now is None else now
+        if self._health_at is not None and now - self._health_at < HEALTH_EVERY_SEC:
+            return
+        self._health_at = now
+        self._health_busy = True
+        app = self.app
+
+        def work():
+            try:
+                health = app.health()
+            except Exception as e:
+                logger.debug("Health not available: %s", e)
+                health = None
+            self._ui.latest('health', self._health_show, health)
+
+        threading.Thread(target=work, name='health', daemon=True).start()
+
+    def _health_show(self, health):
+        self._health_busy = False
+        if not isinstance(health, dict):
+            return
+        problems = [presentation.truncate_middle(p, HEALTH_PROBLEM_CHARS)
+                    for p in (health.get('problems') or [])][:HEALTH_PROBLEMS_SHOWN]
+        rows = [tuple(str(v) for v in row[:3]) for row in (health.get('rows') or [])]
+        count = len(health.get('problems') or [])
+        try:
+            self._statusbar_problems.config(
+                text=f"{count} problem{'' if count == 1 else 's'}" if count else '')
+            if (problems, rows) == self._health_shown:
+                return
+            self._health_shown = (problems, rows)
+            for frame in (self._health_problems, self._health_rows):
+                for widget in frame.winfo_children():
+                    widget.destroy()
+            for text in problems or ["Nothing needs attention."]:
+                tk.Label(self._health_problems, text=text, font=('Segoe UI', 9),
+                         fg=COLORS['orange'] if problems else COLORS['green'],
+                         bg=COLORS['bg_card'], anchor='w', justify='left',
+                         wraplength=px(1100)).pack(fill='x')
+            # Two pairs of columns, label and value: one tall list would
+            # push the charts off a laptop's screen.
+            for i, (label, value, hint) in enumerate(rows):
+                line, pair = divmod(i, 2)
+                cells = (
+                    tk.Label(self._health_rows, text=label, font=('Segoe UI', 9),
+                             fg=COLORS['text_dim'], bg=COLORS['bg_card'], anchor='w'),
+                    tk.Label(self._health_rows, text=presentation.truncate_middle(value, 120),
+                             font=('Consolas', 9), fg=COLORS['text'], bg=COLORS['bg_card'],
+                             anchor='w'))
+                for column, cell in enumerate(cells):
+                    cell.grid(row=line, column=pair * 2 + column, sticky='w',
+                              padx=(4, 12 if column == 0 else 32), pady=1)
+                    cell.bind('<Enter>', lambda e, h=hint: self._health_hint.config(text=h))
+                    cell.bind('<Leave>', lambda e: self._health_hint.config(text=''))
+        except tk.TclError:
+            pass                    # the window is closing
 
     def _refresh_network(self):
         """Fill THIS NETWORK, and again every 30 seconds, monitoring or not: the
@@ -3912,6 +4013,7 @@ class NetSentinelGUI:
         self._sync_monitoring()
         self._sync_update_notice()
         self._update_dashboard()
+        self._health_refresh()
         refresh = self.app.config.get('gui', 'refresh_rate_ms', default=1000)
         self.root.after(refresh, self._schedule_update)
 
@@ -4781,6 +4883,8 @@ class NetSentinelGUI:
         elif shown in (str(self._tab_dashboard), str(self._tab_packets),
                        str(self._tab_flows), str(self._tab_ml)):
             self._update_dashboard(tab_opened=True)
+            if shown == str(self._tab_dashboard):
+                self._health_refresh()
 
     _format_bytes = staticmethod(presentation.format_bytes)
 
