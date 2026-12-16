@@ -10,6 +10,7 @@ import threading
 from collections import deque
 
 from src.ids_engine import Severity
+from src.ipcache import is_global
 
 logger = logging.getLogger("NetSentinel.App")
 
@@ -18,6 +19,15 @@ CAPTURE_EXIT_WAIT = 6
 # What was learned (devices, incidents, the baselines) is written this often
 # while monitoring, not only at a clean stop.
 LEARNED_SAVE_EVERY_SEC = 300
+# How often the check-in times the beacon tracker keeps are scored, and how
+# long one device's schedule to one destination stays reported once.
+BEACON_CHECK_EVERY_SEC = 60
+BEACON_REPEAT_SEC = 7 * 86400
+# What it takes to report one by itself: this many check-ins, kept up for this
+# long. A page left open in a browser polls on a timer too, for as long as it
+# is open; an implant keeps it up for hours.
+BEACON_MIN_CHECK_INS = 20
+BEACON_MIN_SPAN_SEC = 3600
 
 # How often to look for a change of network (NetSentinelApp._check_network_change).
 NETWORK_CHECK_SEC = 60
@@ -267,6 +277,13 @@ class NetSentinelApp:
         self.ids_engine.baseline_whitelist = self.baseline_whitelist
         # Pass baseline whitelist to ML engine for learned-beacon suppression
         self.ml_engine.baseline_whitelist = self.baseline_whitelist
+        # Check-in times per destination, for the anomaly model's beacon term
+        # and the BEACON rule (src/beacon_tracker.py).
+        from src.beacon_tracker import BeaconTracker
+        self.beacons = BeaconTracker()
+        self.ml_engine.beacon_tracker = self.beacons
+        self._beacons_checked = 0.0
+        self._beacon_alerted = {}
 
         self.review = None
         self.review_problem = ''
@@ -739,8 +756,32 @@ class NetSentinelApp:
         except Exception as e:
             logger.debug("Baseline whitelist error: %s", e)
 
+        try:
+            self._note_check_in(pkt_info)
+        except Exception as e:
+            logger.debug("Beacon tracker error: %s", e)
+
         # Buffer for ML (always, even if IDS errored)
         self._packet_window.append(pkt_info)
+
+    def _note_check_in(self, pkt_info):
+        """
+        Check-in times, for beacon scoring: what a device here sends to a
+        public address, on the port it connected to. Only a packet that opens
+        a connection or carries data: an idle connection's keep-alive probes,
+        empty or one byte, come on a timer and are not check-ins.
+        """
+        dst = pkt_info.dst_ip
+        if not (dst and pkt_info.dst_port and is_global(dst)
+                and getattr(pkt_info, 'server_port', 0) in (0, pkt_info.dst_port)):
+            return
+        flags = pkt_info.flags or ''
+        if not (pkt_info.payload_size > 1 or ('S' in flags and 'A' not in flags)):
+            return
+        src = pkt_info.src_ip
+        if not is_global(src) or src in getattr(self.net_env, 'local_ips', ()):
+            self.beacons.note(src, dst, pkt_info.dst_port, pkt_info.timestamp,
+                              pkt_info.payload_size or 0)
 
     def _insecure_service_named_today(self, svc, now=None):
         """
@@ -976,6 +1017,12 @@ class NetSentinelApp:
             if time.time() - getattr(self, '_learned_saved', 0) >= LEARNED_SAVE_EVERY_SEC:
                 self.save_learned()
             try:
+                if time.time() - self._beacons_checked >= BEACON_CHECK_EVERY_SEC:
+                    self._check_beacons()
+            except Exception as e:
+                # Nothing here may end the loop: it also saves the alerts.
+                logger.debug("Beacon check error: %s", e)
+            try:
                 # Only packets from the interval just elapsed. _packet_window is a
                 # rolling buffer that is never cleared, so passing all of it while
                 # claiming a 5-second window pinned packets_per_sec at maxlen/5.
@@ -1026,6 +1073,96 @@ class NetSentinelApp:
                             self._alert_gateway(alert)
             except Exception as e:
                 logger.debug("Analysis error: %s", e)
+
+    def _check_beacons(self, now=None):
+        """
+        Score the schedules the beacon tracker has seen and report a device
+        that keeps checking in with one destination. About once a minute.
+
+        Not reported: a service whose job is to poll (NTP, DNS and the like);
+        a destination whose name, as this network's own DNS gave it, is a
+        known provider's or a software updater's, is whitelisted, or was
+        learned as normal; and every schedule found in the first day of
+        watching, which is learned as this network's own (most programs poll
+        their maker's servers on a timer). What is left is rated LOW when the
+        destination has a name and MEDIUM when it is a bare address, once a
+        week per device and destination.
+        """
+        from src.beaconing import is_expected_periodic, score_beacon
+        from src.ids_engine import Alert
+        from src.public_suffix import registrable_domain
+        now = time.time() if now is None else now
+        whitelist = self.baseline_whitelist
+        if self._beacons_checked:
+            # Counted only while it is being watched, like the baseline.
+            whitelist.watched_beacons_for(min(now - self._beacons_checked,
+                                              2 * BEACON_CHECK_EVERY_SEC))
+        self._beacons_checked = now
+        learning = whitelist.learning_beacons
+        threshold = self.config.get('ids', 'beaconing_score_threshold', default=0.75)
+        for src, dst, port, times, sizes in self.beacons.due(
+                now, BEACON_MIN_CHECK_INS, BEACON_MIN_SPAN_SEC):
+            if is_expected_periodic(dst_port=port):
+                continue
+            names = sorted(self.ids_engine._vouched_domains_for_ip(dst))
+            # A service's addresses change and its name does not: learned and
+            # reported under the name when there is one.
+            subject = (registrable_domain(names[0]) or names[0]) if names else dst
+            if whitelist.is_learned_beacon(src, subject) or whitelist.is_learned_beacon(src, dst):
+                continue
+            result = score_beacon(times, sizes)
+            if not result['qualified'] or result['score'] < threshold:
+                continue
+            if learning:
+                whitelist.observe_beacon(src, subject, result['interval'])
+                continue
+            if self._beacon_explained(dst, names):
+                continue
+            if now - self._beacon_alerted.get((src, subject), 0) < BEACON_REPEAT_SEC:
+                continue
+            self._beacon_alerted[(src, subject)] = now
+            if len(self._beacon_alerted) > 2000:
+                self._beacon_alerted = {k: t for k, t in self._beacon_alerted.items()
+                                        if now - t < BEACON_REPEAT_SEC}
+            where = f"{names[0]} ({dst})" if names else dst
+            span_min = int((times[-1] - times[0]) // 60)
+            self._alert_gateway(Alert(
+                rule_id='BEACON',
+                severity=Severity.LOW if names else Severity.MEDIUM,
+                title='Regular Check-ins to One Destination',
+                description=(f"{src} contacts {where} on port {port} {result['reason']}, "
+                             f"for the last {span_min} minutes. Malware calling home looks "
+                             f"like this; so does a program polling its own service."),
+                src_ip=src, dst_ip=dst, dst_port=port, category='Command and Control',
+                evidence={
+                    'destination': dst,
+                    'destination_names': names[:5],
+                    'interval_seconds': round(result['interval'], 1),
+                    'median_deviation_pct': round(result['deviation_pct'], 1),
+                    'check_ins': result['observations'],
+                    'seen_for_minutes': span_min,
+                    'beacon_score': result['score'],
+                    'payload_sizes_alike': result['volume'] >= 0.8,
+                    'what_to_check': ('Which program on that device makes these connections, '
+                                      'and whether you know it. If you do, mark this a false '
+                                      'positive and it will not be raised again.'),
+                }))
+
+    def _beacon_explained(self, dst, names):
+        """Is a schedule to this destination one that ordinary software keeps?"""
+        from src.forensics import is_software_update_host
+        whitelist = self.baseline_whitelist
+        engine = self.ids_engine
+        if dst in engine.whitelist_ips or whitelist.is_learned_ip(dst):
+            return True
+        for name in names:
+            if whitelist.is_learned_domain(name) or is_software_update_host(name):
+                return True
+            if any(name == d or name.endswith('.' + d) for d in engine.whitelist_domains):
+                return True
+            if self.net_env is not None and self.net_env.is_known_cloud_domain(name):
+                return True
+        return False
 
     def _build_ml_evidence(self, result, features):
         """

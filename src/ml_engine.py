@@ -561,13 +561,27 @@ class AnomalyDetector:
         dst_sources = defaultdict(set)
         dst_sizes = defaultdict(list)
         dst_ports = {}
-        for p in packets_window:
-            if p.dst_ip:
-                dst_times[p.dst_ip].append(p.timestamp)
-                dst_sources[p.dst_ip].add(p.src_ip)
-                dst_sizes[p.dst_ip].append(p.payload_size or p.length)
-                if p.dst_port:
-                    dst_ports.setdefault(p.dst_ip, p.dst_port)
+        tracker = getattr(self, 'beacon_tracker', None)
+        if tracker is not None:
+            # A day of check-in times per destination (src/beacon_tracker.py).
+            # The window is the last five seconds of packets: never the twelve
+            # arrivals a second apart that scoring needs, so run live this
+            # term was always zero.
+            for dst_ip, (times, sizes, sources, port) in \
+                    tracker.by_destination(time.time()).items():
+                dst_times[dst_ip] = times
+                dst_sizes[dst_ip] = sizes
+                dst_sources[dst_ip] = sources
+                if port:
+                    dst_ports[dst_ip] = port
+        else:
+            for p in packets_window:
+                if p.dst_ip:
+                    dst_times[p.dst_ip].append(p.timestamp)
+                    dst_sources[p.dst_ip].add(p.src_ip)
+                    dst_sizes[p.dst_ip].append(p.payload_size or p.length)
+                    if p.dst_port:
+                        dst_ports.setdefault(p.dst_ip, p.dst_port)
 
         max_score = 0.0
         self.last_beacon = None

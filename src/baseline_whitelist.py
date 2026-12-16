@@ -250,6 +250,11 @@ LEARNING_GAP_SEC = 60
 # A file from before learning was counted in monitored time, holding fewer
 # learned domains than this, is one the old pruning emptied: learn again.
 RELEARN_BELOW_DOMAINS = 20
+# Monitored time during which the schedules that are found are taken as this
+# network's normal ones and learned, not reported: every program that polls
+# its maker's servers is a "beacon", and the first day would be all of them.
+BEACON_LEARNING_SEC = 24 * 3600
+MAX_LEARNED_BEACONS = 2000
 
 
 class BaselineWhitelist:
@@ -277,6 +282,7 @@ class BaselineWhitelist:
         self.learning_start = time.time()
         self.is_learning = True
         self.learned_for = 0.0          # seconds of monitoring learned from
+        self.beacons_learned_for = 0.0  # seconds the beacon tracker has watched
         self._last_observed = 0.0
         self._counted_learning = True   # False for a file from before learned_for
 
@@ -366,9 +372,23 @@ class BaselineWhitelist:
                 self._port_patterns[dst_port] += 1
 
     def observe_beacon(self, src_ip, dst_ip, avg_interval):
-        """Record a learned periodic pattern (not necessarily malicious)."""
+        """Record a learned periodic pattern (not necessarily malicious). The
+        destination is an address, or the registrable domain it was looked up
+        under: a service's addresses change, its name does not."""
         with self._lock:
             self._periodic_ips[(src_ip, dst_ip)] = avg_interval
+            while len(self._periodic_ips) > MAX_LEARNED_BEACONS:
+                self._periodic_ips.pop(next(iter(self._periodic_ips)))
+
+    @property
+    def learning_beacons(self):
+        """Still taking the schedules it finds as normal (see BEACON_LEARNING_SEC)."""
+        return self.is_learning or self.beacons_learned_for < BEACON_LEARNING_SEC
+
+    def watched_beacons_for(self, seconds):
+        """The beacon tracker has watched for this much longer."""
+        if 0 < seconds and self.beacons_learned_for < BEACON_LEARNING_SEC:
+            self.beacons_learned_for += seconds
 
     def check_learning_complete(self, now=None):
         """Count the monitoring since the last packet, and end learning once
@@ -508,6 +528,7 @@ class BaselineWhitelist:
             data = {
                 'learning_start': self.learning_start,
                 'learned_for': self.learned_for,
+                'beacons_learned_for': self.beacons_learned_for,
                 'is_learning': self.is_learning,
                 'domains': {
                     k: {
@@ -556,6 +577,10 @@ class BaselineWhitelist:
                 self.learned_for = max(0.0, float(data.get('learned_for', 0)))
             except (TypeError, ValueError):
                 self.learned_for = 0.0
+            try:
+                self.beacons_learned_for = max(0.0, float(data.get('beacons_learned_for', 0)))
+            except (TypeError, ValueError):
+                self.beacons_learned_for = 0.0
 
             # Restore domains
             for k, v in data.get('domains', {}).items():

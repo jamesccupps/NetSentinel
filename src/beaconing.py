@@ -95,6 +95,9 @@ BENIGN_PERIODIC_PORTS = frozenset({
     1900,       # SSDP
     323,        # PTP
     319, 320,   # PTP event/general
+    3478, 5349,  # STUN/TURN: every call and VPN client keeps its mapping alive
+    41641,      # Tailscale peers
+    51820,      # WireGuard (persistent keepalive, every 25 s by its own manual)
 })
 
 
