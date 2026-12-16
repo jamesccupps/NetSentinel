@@ -1,5 +1,255 @@
 # NetSentinel Changelog
 
+## Unreleased — A whole-program review, worked through
+
+**3858 unit tests** plus 14 integration checks. The fixes from a review of the
+whole program, detection that was described but could not fire made to work,
+new detections for the LAN, notifications, start at sign-in, and a Health
+panel that says what needs attention.
+
+### What to know before updating
+
+- **Open the dashboard again from NetSentinel after updating** (Open in
+  Browser, or Open dashboard on the tray icon). The page the link opens runs a short script to keep the dashboard's
+  token, so the browser must allow scripts on `127.0.0.1`.
+- **An update from 1.19.2 or older that fails to install no longer restarts the
+  old copy by itself.** The old copy did that without checking the file first.
+  If an update stops partway, start NetSentinel again yourself.
+- **`python -m src.audit` now needs `audit.enabled`**, as the dashboard and the
+  window always did. With it off, the command says where to turn it on and
+  exits. `--list` still works.
+- **Script findings already on the scan ignore list come back once.** Ignoring
+  one now hides that command in that file only, so the old entries no longer
+  match. Ignore them again where they are harmless.
+- **The learned baseline may learn again** for two hours of monitoring, if a
+  fault (below) had emptied it. And **the new BEACON rule only learns for its
+  first day** of monitoring: schedules seen then are taken as this network's
+  own and not reported.
+- **Some ratings go up.** A threat-list address reached under a name a cloud's
+  customer chose (a `compute.amazonaws.com` machine, a CloudFront endpoint);
+  a large upload from a program that is unsigned or could not be checked; a
+  connection to a listed address from a signed program; BAD-PORT from a program
+  whose signature does not verify; DNS-TUNNEL with a short first label such as
+  `v1.` in front. Each of these used to be lowered by something the other side
+  could choose.
+- **New alerts you may see once for ordinary things.** REMOTE-SERVICE for each
+  remote-control tool, tunnel or drop service already in use, on a device first
+  seen after the baseline was learned. A token or key sent over plain HTTP on
+  any port (Home Assistant on 8123, say). A Telnet login. A private key of the
+  kinds not looked for before (OpenSSH, EC, DSA, encrypted, PGP) sent in the
+  clear. A card number posted after an order number. A LOW "Unencrypted HTTP
+  Service" for a device here serving plain HTTP on a port with no name.
+- **For scripts that read alerts:** the IOC-DGA evidence key `domain_entropy`
+  is now `name_score_bits`, and a SYN flood at one host from many sources has
+  its own rule ID, `SYN-FLOOD-TARGET`.
+
+### Security fixes
+
+- **The dashboard's cookie alone is no longer a session.** A browser sends a
+  cookie to every port on `127.0.0.1`, so any other local server your browser
+  visited could read the dashboard and use its controls. Every route now needs
+  the cookie and a token as well; only the link NetSentinel opens hands out the
+  token, and the browser keeps it for this address and port. `/api/session` no
+  longer gives it. The day export and capture downloads use a ticket that
+  works once.
+- **The updater installs only the file it checked.** The new exe read itself by
+  name again after the old copy had checked it, and a program could have put
+  another file there in between. Now it installs only a file with the checked
+  SHA-256, and the old copy keeps hold of the exe until the new one holds it.
+- **A password in a URL is masked wherever it is kept.** A login sent in a plain
+  HTTP request's address was masked in the finding but stored whole beside it,
+  in alerts.json, on the dashboard and in the vault. Alerts and vault entries
+  saved by older versions are masked again when they load. Session IDs after a
+  `;` in a path, and passwords holding `@` or `/`, are masked too.
+- **One packet could freeze NetSentinel**, through a few slow text patterns in
+  forensics and the file scan (a run of spaces after a header name, a file of
+  `<`). Each now reads its input once.
+- **A small compressed tar could take gigabytes of memory** before the scan's
+  own limits counted a byte. Tars are now read a piece at a time, and a header
+  that asks for too much is reported as a decompression bomb.
+- **A folder scan no longer walks through junctions or mounted folders**, which
+  could scan your profile, as Administrator, under a USB stick's report.
+- **The network audit stays on your own networks.** A VPN's single address
+  (`/32`) no longer makes the network around it count as local; an audit stops
+  if its network goes away partway (a VPN dropping); a network written with an
+  IPv6 scope can no longer write its record outside the audit folder.
+- **Folders are opened by the opener's full path** off Windows, as every other
+  program is.
+
+### Detections that now work, or work better
+
+- **Beacon detection works on live traffic.** It was given five seconds of
+  packets at a time and never had enough to score: since 1.8 it could not fire
+  live. NetSentinel now keeps each device's check-ins to each destination for a
+  day and reports a schedule as **BEACON** when it has held for an hour (20
+  check-ins, 10 seconds apart or slower) and nothing ordinary explains it: LOW
+  with a name, MEDIUM to a bare address, once a week per device and
+  destination. Time servers, DNS, STUN, WireGuard and Tailscale keep-alives,
+  big providers' own services, updaters and what the baseline learned are left
+  out.
+- **Brute force** counts logins that look refused (FTP's 530, SMB's and the
+  databases' "access denied", or a short connection to SSH or RDP from a client
+  with no session there in the last hour), not connection resets. 300 SSH
+  guesses raised nothing before; a client retrying a stopped file server was a
+  HIGH.
+- **SYN floods from many sources** at one host on your network are a CRITICAL
+  `SYN-FLOOD-TARGET`, and the tables that flood filled are bounded.
+- **Port scans** sent from port 53 or 443 (`nmap -g`), and scans of ports from
+  1024 up (MySQL, RDP, VNC), are counted.
+- **IOC-DGA** judges a name by how English its letter pairs look, not by its
+  entropy, which could not flag a random name under 14 letters. Commission
+  Junction's, Lotame's and EZVIZ's oddly named domains are let go.
+- **Pings over IPv6** count toward ICMP-FLOOD and PING-SWEEP, and traffic
+  between `fe80::` addresses is no longer skipped.
+- **Rogue IPv6 routers and DHCP servers** are learned only during the baseline,
+  so mitm6 on a network with no IPv6 of its own is reported, and a router
+  advertisement behind extension headers is seen.
+- **Above the analysis cap**, uploads too fast to inspect still count toward
+  DATA-EXFIL and the other byte-counting rules, a large download no longer
+  pushes lookups and ARP out of inspection, and the capture driver's own drops
+  are counted.
+- **Frames an adapter delivers twice** (a docked laptop, a mirror port) are
+  dropped before anything counts them: floods and brute force saw two or three
+  times what happened, and one stale ARP announcement was an ARP-SPOOF.
+- **Plain HTTP on any port** is read for logins and tokens, as was always
+  intended; capture kept the request only on known ports.
+- **Upload history** learns only from days over the large-upload size, and
+  reports the first day a program passes 1 GB, 10 GB, 100 GB or 1 TB to one
+  place. A steady climb of a little under four times a day was never reported.
+- **A blacklist network** such as `203.0.113.0/24` matches; it matched nothing.
+  List settings typed as one string or with numbers in quotes are read
+  properly, and an entry that cannot be used is named in the log.
+- **One bad byte in a server certificate's name** no longer skips the rest of
+  that packet's rules.
+- **Every card-shaped number** in a packet is checked, not only the first.
+- **JA3 list hits and bad certificates** are let go only for a provider's own
+  names, not for any name under a cloud's domain.
+
+### False alarms removed
+
+- A DNS answer to a high local UDP port was "Connection to known bad port
+  65535"; UDP exchanges now know which end is the server.
+- IOC-TOR by port is TCP only: a UDP peer on 9050 is not Tor.
+- An attack tool's name must stand alone in a user agent: "AgeOfEmpires",
+  "SatoriReader" and "unmapped" were CRITICAL.
+- A command injection is looked for in the request's address and posted form,
+  not in cookies and other headers (`lang=en;id=42`).
+- A pooled Redis connection already open when NetSentinel started is not "Redis
+  No Auth".
+- A Telnet server's "Last login: Mon" banner and an FTP server's "230 User
+  logged in" are not usernames.
+- A request header named like `X-Helper-Token` is reported once as a token
+  header, not as a password typed into a form.
+- Windows fetching UPnP and Web Services for Devices descriptions over HTTP is
+  not an unencrypted service.
+- Mesh-VPN relay and push-service keep-alives, and an agent polling every few
+  seconds, are not beacons; Tailscale's relays are known by its relay map.
+- A print job is one finding a day, not one per packet.
+- A false-positive verdict on PING-SWEEP now matches the host sweeping, not
+  one of the hosts it pinged.
+
+### New alerts
+
+- **REMOTE-SERVICE**: a device's first use of a remote-control tool (AnyDesk,
+  TeamViewer, ScreenConnect and 45 more), a tunnel (ngrok and the like), a bot
+  address or an attack-test callback (MEDIUM), or a chat, paste or file-drop
+  site (LOW). Once per device and service, remembered in
+  `data/remote_services.json`; tools in use while the baseline learns are taken
+  as normal. Turn it off with `remote_services.enabled`.
+- **ARP-SWEEP** (MEDIUM): one host asking for 24 addresses in a minute, mostly
+  ones nobody uses, as `nmap -sn` and arp-scan do.
+- **PORT-SWEEP** (MEDIUM): one host trying one port on 24 hosts here in five
+  minutes, mostly empty addresses.
+- **NDP-SPOOF** (HIGH) and **NDP-GATEWAY-CHANGED** (MEDIUM): another device
+  claiming the IPv6 router's address, as ARP-SPOOF is for IPv4.
+- **SYN-FLOOD-TARGET** (CRITICAL): over 1,000 SYNs in ten seconds at one host
+  here from two or more sources.
+- **BEACON**: above.
+
+### New features
+
+- **Notifications** (Settings → Notifications), off until you turn them on:
+  HIGH and CRITICAL alerts to a webhook (plain JSON for Home Assistant and the
+  like, ntfy, Discord or Slack) or by email, with **Send test**. A message holds
+  the severity, rule, title and time; addresses and the description only with
+  "include details". At most 20 an hour. See the README's "Notifications".
+- **Start with Windows** (Settings → Starting): a scheduled task starts
+  NetSentinel at sign-in, monitoring, in the tray. Only for an exe in Program
+  Files; from anywhere else it offers to copy itself there. "Start monitoring
+  when NetSentinel opens" does what `--monitor` does.
+- **Health**: the dashboard's Overview and the desktop Dashboard tab say what
+  needs attention (saves failing, a capture that stopped, packets lost before
+  inspection, a nearly full disk, a vault it cannot write, notifications
+  failing) and how the capture, the disk and the sign-in task stand. The
+  status shows how many problems there are.
+- **Device names**: what devices call themselves in DHCP, mDNS, LLMNR and
+  NetBIOS is shown on both dashboards' device lists.
+- **Tailscale's relay map** is downloaded once Tailscale is seen here
+  (`threat_intel.tailscale_relays`), so its relays stop looking new, odd-hours
+  or like beacons.
+- **What was learned is kept** every five minutes while monitoring, and when
+  Windows shuts down or signs out, not only at a clean stop.
+
+### Reliability
+
+- The learned baseline emptied itself a month after install and never learned
+  again. Learning now counts monitored time, and what keeps being seen stays.
+- A state file that cannot be read (a stray comma in a hand-edited
+  config.json) is set aside as `<name>.broken-<date>` and shown under Health,
+  not replaced by the defaults at the next save. That covers settings, alerts,
+  verdicts and upload history.
+- A review folder on a missing drive no longer stops NetSentinel starting.
+- Log files older than 30 days are removed at start.
+- The Device traffic page counts today's syslog file again after a restart.
+- The credential vault is bounded and pruned hourly, and Clear really clears.
+- A file in a folder scan stops after `file_scan.max_seconds_per_file` (120)
+  and is reported as partly scanned; Cancel works inside a long file.
+- A zip with thousands of members scans many times faster.
+- QUIC handshakes being pieced together are held to a fixed size and time.
+- A folder scan that raises thousands of alerts no longer slows the window.
+- More ways of writing a password are found in files (PHP's `define`, `.netrc`,
+  `--password`, `IDENTIFIED BY`, Cisco configs), and password hashes are a
+  MEDIUM finding.
+
+### The desktop window
+
+- **Alerts tab**: a search over each alert and its evidence, a rule filter,
+  "Open only", sorting by column, and Export writes what the filter shows. The
+  alert window's text can be selected, and **Copy details** copies it.
+- **Silenced by your verdicts** on the Alerts tab lists each false-positive
+  verdict, what it silences, and **Remove**. A verdict's question says what it
+  will silence (a domain and every name under it) before you answer.
+- **Devices tab**: search, sorting, a scrollbar, **Show all** past the 100 seen
+  last, and Name and Own name columns.
+- **Settings**: every number is held to its limits, and a wrong field is named
+  with why. Blacklist and whitelist boxes take addresses and domains (the
+  blacklist networks too). New cards for notifications, starting, and file
+  scans.
+- Only the tab on screen is refreshed, and nothing while the window is in the
+  tray. The packet log adds new rows instead of redrawing.
+- About says what NetSentinel really does and uses.
+
+### The browser dashboard
+
+- **Alerts**: search every stored alert (not only the newest 1,000), a time
+  range, "Open only", "Show more", **Export** to CSV, and **Download capture**
+  for an alert with saved traffic.
+- **Silenced by your verdicts**: the verdicts in force, and Remove.
+- **Charts keep a week**, across restarts, with a 7-day range.
+- **Incidents** open to their alerts.
+- **Health** on the Overview, and the status pill turns yellow with how many
+  problems.
+- **Threat data** has rows for notifications and Tailscale's relay map, and
+  says "Downloads are off" when they are, not "Not downloaded yet".
+
+### File scanning and the audit
+
+- Ignoring a finding says where it is ignored: a script or macro finding in that
+  file only, a card number on its line, any other secret wherever it appears.
+- The audit refuses to start from the command line while `audit.enabled` is
+  off, stops when its network leaves this PC, and treats a VPN's `/32` address
+  as that address only.
+
 ## v1.19.2 — Fewer fast-flux false alarms
 
 **3006 unit tests** plus 14 integration checks. The NTP Pool and
