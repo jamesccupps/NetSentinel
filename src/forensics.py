@@ -1008,14 +1008,29 @@ def http_request_details(payload):
 # stops at the next "select+" (or WordPress path), which is where the next try
 # starts, so a request is read once and the same requests match.
 _WORDPRESS_PATH = rb'/wp-(?:admin|login|content/uploads)/'
+COMMAND_INJECTION = 'Command injection attempt'
+_FORM_CONTENT_TYPE_RE = re.compile(
+    rb'^content-type:[ \t]*application/x-www-form-urlencoded', re.IGNORECASE | re.MULTILINE)
+
+
+def _injection_region(target, payload, header_end):
+    """What a command injection is sent in: the request target, and the
+    fields of a posted form. Not the other headers: "Cookie: lang=en;id=42",
+    "Accept: text/x;ls" and "Referer: .../list;cat=3" are ordinary, and a
+    request's headers are not run by a shell. Not a body that is not a form
+    either: escaped markup and JSON are full of ";" before short words."""
+    if header_end > 0 and _FORM_CONTENT_TYPE_RE.search(payload, 0, header_end):
+        return target + b'\n' + payload[header_end + 4:header_end + 4 + 2048]
+    return target
 SUSPICIOUS_URL_PATTERNS = [(re.compile(_pattern, re.IGNORECASE), _name) for _pattern, _name in (
     # SQL injection — require URI context (query string indicators)
     (rb"(?:union\+select|union%20select|select\+(?:(?!select\+).)*\+from|insert\+into"
      rb"|drop\+table|'%20or%20'1'='1|%27%20or)", 'SQL Injection attempt'),
     # Path traversal
     (rb'(?:\.\./\.\./|\.\.\\\.\.\\|%2e%2e%2f|%252e%252e)', 'Path traversal attempt'),
-    # Command injection — require shell metachar + command
-    (rb'(?:;(?:ls|cat|id|whoami|uname|wget|curl|nc|bash|sh)\b|\|(?:ls|cat|id|whoami)\b)', 'Command injection attempt'),
+    # Command injection — require shell metachar + command. Read only where an
+    # injection rides (see _injection_region), not in the headers.
+    (rb'(?:;(?:ls|cat|id|whoami|uname|wget|curl|nc|bash|sh)\b|\|(?:ls|cat|id|whoami)\b)', COMMAND_INJECTION),
     # Log4Shell
     (rb'\$\{jndi:', 'Log4Shell (CVE-2021-44228) exploit attempt'),
     # Shellshock — specifically in headers, not URL
@@ -2688,7 +2703,9 @@ class NetworkForensics:
             scan_region = payload[:min(header_end if header_end > 0 else 2048, 2048)]
 
             for pattern, attack_name in SUSPICIOUS_URL_PATTERNS:
-                if pattern.search(scan_region):
+                region = (_injection_region(url_bytes, payload, header_end)
+                          if attack_name == COMMAND_INJECTION else scan_region)
+                if pattern.search(region):
                     dedup_key = (src, dst, attack_name)
                     if dedup_key not in self._http_attack_alerted:
                         self._http_attack_alerted.add(dedup_key)
