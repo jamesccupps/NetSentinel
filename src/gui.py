@@ -454,6 +454,25 @@ def list_entries(text):
     return addresses, domains, bad
 
 
+def whitelist_entries(text):
+    """
+    The whitelist box's lines, as list_entries, except that a network is
+    refused: the rules match whitelists.ips by address only
+    (ids_engine._address_entries, networks=False), so one there would be
+    saved and never used.
+    """
+    addresses, domains, bad = [], [], []
+    for line in text.splitlines():
+        a, d, b = list_entries(line)
+        if a and '/' in a[0] and ipaddress.ip_network(a[0], strict=False).num_addresses > 1:
+            bad.append(a[0])
+        else:
+            addresses += a
+            domains += d
+            bad += b
+    return addresses, domains, bad
+
+
 # A domain: dot-separated labels of letters, digits and hyphens, ending in a
 # name of letters (a leading dot, as in .example.com, is allowed).
 _DOMAIN = re.compile(r'^\.?(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)+'
@@ -3214,6 +3233,22 @@ class NetSentinelGUI:
                       list(self.app.config.get('blacklists', 'domains', default=[]) or []))
         self._blacklist_text.insert('1.0', '\n'.join(str(e) for e in current_bl))
 
+        wl_card = Card(scroll_frame, title="WHITELIST: ADDRESSES OR DOMAINS, ONE PER LINE")
+        wl_card.pack(fill='x', padx=8, pady=(0, 8))
+        self._whitelist_text = tk.Text(wl_card, bg=COLORS['bg_input'],
+                                       fg=COLORS['text'], font=('Consolas', 9),
+                                       height=5, relief='flat')
+        self._whitelist_text.pack(fill='x', pady=4)
+        current_wl = (list(self.app.config.get('whitelists', 'ips', default=[]) or []) +
+                      list(self.app.config.get('whitelists', 'domains', default=[]) or []))
+        self._whitelist_text.insert('1.0', '\n'.join(str(e) for e in current_wl))
+        # What ids_engine skips for them, and no more: other checks (threat
+        # lists, files, credentials) still look at this traffic.
+        self._setting_hint(wl_card, (
+            "The intrusion rules skip all traffic to or from a whitelisted address, and "
+            "lookups of a whitelisted domain or a name under it, with traffic to the "
+            "addresses it was looked up as. Single addresses only, not networks."))
+
         # Save button
         save_btn = tk.Button(scroll_frame, text="💾  Save Settings",
                             font=('Segoe UI', 10, 'bold'),
@@ -3560,7 +3595,10 @@ class NetSentinelGUI:
         reasons = {}
         values, bad = settings_from_form(raw, reasons)
         bl_ips, bl_domains, bl_bad = list_entries(self._blacklist_text.get('1.0', 'end'))
-        if bad or bl_bad:
+        wl_box = getattr(self, '_whitelist_text', None)
+        wl_ips, wl_domains, wl_bad = (whitelist_entries(wl_box.get('1.0', 'end'))
+                                      if wl_box is not None else ([], [], []))
+        if bad or bl_bad or wl_bad:
             # Nothing is saved until all of it is right.
             labels = getattr(self, '_setting_labels', {})
             # What a field says is repeated, except a secret's (a webhook
@@ -3573,6 +3611,10 @@ class NetSentinelGUI:
                       "address, a network or a domain" for entry in bl_bad[:10]]
             if len(bl_bad) > 10:
                 lines.append(f"  ... and {len(bl_bad) - 10} more blacklist lines")
+            lines += [f"  Whitelist: {presentation.truncate_middle(entry, 60)!r} is not an "
+                      "address or a domain (networks are not used there)" for entry in wl_bad[:10]]
+            if len(wl_bad) > 10:
+                lines.append(f"  ... and {len(wl_bad) - 10} more whitelist lines")
             messagebox.showerror("Settings", "Nothing was saved. Please fix:\n\n" +
                                  "\n".join(lines))
             return
@@ -3582,6 +3624,9 @@ class NetSentinelGUI:
         # Addresses and networks are blacklists.ips; domains, blacklists.domains.
         self.app.config.set('blacklists', 'ips', bl_ips, save=False)
         self.app.config.set('blacklists', 'domains', bl_domains, save=False)
+        if wl_box is not None:
+            self.app.config.set('whitelists', 'ips', wl_ips, save=False)
+            self.app.config.set('whitelists', 'domains', wl_domains, save=False)
 
         self.app.config.save()
         # Notifications apply now: an alert in the next minute should go where
