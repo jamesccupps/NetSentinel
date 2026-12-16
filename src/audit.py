@@ -512,6 +512,18 @@ def _range_kind(net):
     return None
 
 
+def _makes_local(iface, net):
+    """Whether this interface makes `net` local. A wider network than the
+    interface's own is allowed (auditing it through the router is intended),
+    but not around a host-only address (/31, /32, /127, /128): that is a VPN's
+    or a modem's point-to-point link, and the rest of the network lies down
+    the tunnel on someone else's side."""
+    inet = iface.network
+    if inet.prefixlen >= inet.max_prefixlen - 1:
+        return net.subnet_of(inet)
+    return inet.overlaps(net)
+
+
 def validate_network(text, interfaces=None):
     """
     Return the ipaddress network for `text`, or raise ScopeError saying why not.
@@ -556,7 +568,7 @@ def validate_network(text, interfaces=None):
         interfaces = _interface_addresses()
     local = [iface for _, iface in _normalise_interfaces(interfaces)
              if iface.version == net.version and not iface.ip.is_loopback
-             and iface.network.overlaps(net)]
+             and _makes_local(iface, net)]
     if not local:
         raise ScopeError(f'{net} is not on any network interface of this computer that is '
                          'up; the audit only scans local networks.', 'not-local')

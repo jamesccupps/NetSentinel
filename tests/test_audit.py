@@ -291,6 +291,24 @@ class TestScope(RunCase):
                 self.refuse(text, ula, 'invalid')
         self.assertEqual(str(audit.validate_network('fd00::/112', ula)), 'fd00::/112')
 
+    def test_a_point_to_point_address_admits_only_itself(self):
+        # a VPN's /32 overlaps any network around it, so 10.8.0.0/22 went down
+        # the tunnel to whoever is on the far side
+        vpn = [('vpn', '10.8.0.2/32')]
+        for net in ('10.8.0.0/22', '10.8.0.0/24', '10.8.0.2/31'):
+            with self.subTest(net=net):
+                self.refuse(net, vpn, 'not-local')
+        self.assertEqual(str(audit.validate_network('10.8.0.2', vpn)), '10.8.0.2/32')
+        link = [('ptp', '10.8.0.2/31')]
+        self.refuse('10.8.0.0/30', link, 'not-local')
+        self.assertEqual(str(audit.validate_network('10.8.0.2/31', link)), '10.8.0.2/31')
+        self.assertEqual(str(audit.validate_network('10.8.0.3', link)), '10.8.0.3/32')
+        self.refuse('fd00::/120', [('vpn6', 'fd00::2/128')], 'not-local')
+        self.refuse('fd00::/120', [('vpn6', 'fd00::2/127')], 'not-local')
+        # a wider network is still fine through an ordinary interface
+        both = vpn + [('eth', '10.8.0.9/24')]
+        self.assertEqual(str(audit.validate_network('10.8.0.0/22', both)), '10.8.0.0/22')
+
     def test_saved_choices_are_revalidated(self):
         cfg = FakeConfig(networks=['10.77.0.0/24', '8.8.8.0/24', 'junk', '10.99.0.0/24'])
         self.assertEqual(audit.saved_networks(cfg), ['10.77.0.0/24'])
