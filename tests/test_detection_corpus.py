@@ -379,6 +379,20 @@ class TestAttacksStillAlert(unittest.TestCase):
         self.assertEqual(item['risk'], 'CRITICAL')
         self.assertEqual(item['evidence']['matched'], 'sqlmap')
 
+    def test_an_attack_tool_named_in_brackets_or_before_a_dash(self):
+        """Names are matched as whole words now: these are how Nikto and DirBuster
+        send theirs."""
+        from src.forensics import NetworkForensics
+        f = NetworkForensics()
+        for i, agent in enumerate(('Mozilla/5.00 (Nikto/2.1.6) (Evasions:None) (Test:Port Check)',
+                                   'DirBuster-1.0-RC1 (http://www.owasp.org/index.php/'
+                                   'Category:OWASP_DirBuster_Project)')):
+            f.analyze_packet(tcp(f'192.168.10.{66 + i}', 50000, NAS, 80,
+                                 http_get(NAS, '/', agent), server=80, ts=T0 + i))
+        self.assertEqual([(d['risk'], d['evidence']['matched']) for d in f.sensitive_data
+                          if d['data_type'] == 'Suspicious User Agent'],
+                         [('CRITICAL', 'nikto'), ('CRITICAL', 'dirbuster')])
+
     def test_automation_after_the_browsers_own_job(self):
         from src.forensics import NetworkForensics
         f = NetworkForensics()
@@ -757,6 +771,19 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
         for i, ip in enumerate(('198.51.100.11', '198.51.100.12', '198.51.100.13')):
             f.analyze_packet(tcp(PC, 50000 + i, ip, 80, http_get('edge.microsoft.com', '/', edge),
                                  server=80, ts=T0 + i))
+        self.assertEqual([d for d in f.sensitive_data
+                          if d['data_type'] == 'Suspicious User Agent'], [])
+
+    def test_a_program_whose_name_contains_an_attack_tools(self):
+        """Found by the whole-program review, not seen on the network: "empire"
+        inside "AgeOfEmpiresLauncher" was the Empire attack framework, and two apps
+        were botnets, each a CRITICAL "Suspicious User Agent"."""
+        from src.forensics import NetworkForensics
+        f = NetworkForensics()
+        for i, agent in enumerate(('AgeOfEmpiresLauncher/2.1', 'SatoriReader/4.0 (iPhone)',
+                                   'TsunamiAlertWidget/1.3')):
+            f.analyze_packet(tcp(PC, 50000 + i, SITE, 80,
+                                 http_get('cdn.example.com', '/', agent), server=80, ts=T0 + i))
         self.assertEqual([d for d in f.sensitive_data
                           if d['data_type'] == 'Suspicious User Agent'], [])
 

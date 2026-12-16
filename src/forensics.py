@@ -807,6 +807,18 @@ MALICIOUS_USER_AGENTS = [
     # Shell / command injection markers
     b'${jndi', b'() { :',  # Log4Shell, Shellshock
 ]
+# Each name with the test for it standing on its own. Looked for anywhere,
+# "AgeOfEmpiresLauncher/2.1" was the Empire attack framework, "SatoriReader"
+# and "TsunamiAlertWidget" botnets and "unmapped" Nmap, CRITICAL each. A
+# letter or digit next to a name makes it part of another word; "-", "_", "/"
+# and brackets do not ("DirBuster-1.0", "(Nikto/2.1.6)", "acunetix_wvs"). The
+# two markers at the end are not names and count wherever they are.
+MALICIOUS_USER_AGENT_RES = tuple(
+    (_name, re.compile((rb'(?<![a-z0-9])' if _name[:1].isalnum() else b'')
+                       + re.escape(_name)
+                       + (rb'(?![a-z0-9])' if _name[:1].isalnum() and _name[-1:].isalnum()
+                          else b'')))
+    for _name in MALICIOUS_USER_AGENTS)
 
 # Programming-library and command-line clients. They used to be in the CRITICAL
 # list above, which called Windows' own curl.exe and every Android app (okhttp is
@@ -2568,9 +2580,10 @@ class NetworkForensics:
             ua_lower = user_agent.lower()
             ua_str = user_agent.decode('utf-8', errors='replace').strip()
 
-            # Check for MALICIOUS user agents (CRITICAL)
-            for bad_ua in MALICIOUS_USER_AGENTS:
-                if bad_ua in ua_lower:
+            # Check for MALICIOUS user agents (CRITICAL): the name is in it,
+            # and as a word of its own
+            for bad_ua, on_its_own in MALICIOUS_USER_AGENT_RES:
+                if bad_ua in ua_lower and on_its_own.search(ua_lower):
                     dedup_key = (src, bad_ua.decode('utf-8', errors='replace'))
                     if dedup_key not in self._http_ua_alerted:
                         self._http_ua_alerted.add(dedup_key)
