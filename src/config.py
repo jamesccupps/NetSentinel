@@ -171,6 +171,62 @@ def as_float(value, default, lo=None, hi=None, name=''):
     return _setting(value, default, lo, hi, name, float)
 
 
+_LIST_KINDS = {str: 'text', int: 'a whole number', dict: 'an entry with fields'}
+
+
+def as_list(value, kind=str, lo=None, hi=None, name=''):
+    """
+    A list setting as a clean list of `kind`: str, int (within [lo, hi]) or dict.
+
+    Lists are typed by hand as well, and their readers took them as they came.
+    A list written as one string became, through set(), a set of its
+    characters: a blacklist of '2', '0', '3' and '.', which matches nothing.
+    Port numbers in quotes never equalled a packet's. A null, as the list or in
+    it, raised in the constructor reading it, and NetSentinel did not start.
+
+    Here one string is its comma-separated entries, a single value of the right
+    kind is a list of one, text is stripped, a number in quotes is a number,
+    and null is an empty list. Anything else is dropped, and what was dropped
+    is logged once, under `name`.
+    """
+    if value is None:
+        items = []
+    elif isinstance(value, str) and kind is not dict:
+        items = value.split(',')
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        items = list(value)
+    elif isinstance(value, kind) and not isinstance(value, bool):
+        items = [value]
+    else:
+        items = [value]                 # not a list nor one entry of one: dropped below
+    clean, dropped = [], []
+    for item in items:
+        if isinstance(item, str) and not item.strip():
+            continue                    # a trailing comma, an empty line
+        if kind is int:
+            entry = _setting(item, None, None, None, '', int)
+            if entry is not None and ((lo is not None and entry < lo)
+                                      or (hi is not None and entry > hi)):
+                entry = None
+        elif kind is str:
+            entry = item.strip() if isinstance(item, str) else None
+        else:
+            entry = item if isinstance(item, kind) and not isinstance(item, bool) else None
+        if entry is None:
+            dropped.append(item)
+        else:
+            clean.append(entry)
+    if dropped and name and (name, repr(value)) not in _warned_settings:
+        _warned_settings.add((name, repr(value)))
+        shown = ', '.join(repr(item)[:40] for item in dropped[:5])
+        logger.warning("Setting %s: ignored %d entr%s that %s not %s%s (%s%s).",
+                       name, len(dropped), 'y' if len(dropped) == 1 else 'ies',
+                       'is' if len(dropped) == 1 else 'are', _LIST_KINDS.get(kind, 'usable'),
+                       f' from {lo} to {hi}' if kind is int and None not in (lo, hi) else '',
+                       shown, ', ...' if len(dropped) > 5 else '')
+    return clean
+
+
 DEFAULT_CONFIG = {
     "capture": {
         "interface": "auto",            # "auto" picks the default interface

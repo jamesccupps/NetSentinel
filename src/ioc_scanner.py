@@ -28,6 +28,7 @@ import logging
 import re
 from collections import Counter, defaultdict
 
+from src.config import as_list
 from src.public_suffix import registrable_domain
 
 logger = logging.getLogger("NetSentinel.IOC")
@@ -298,23 +299,30 @@ class IOCScanner:
         self._high_entropy_domains = {}                 # {domain: last seen}
         self._dga_by_source = defaultdict(dict)         # {src_ip: {domain: ts}}
 
-        # Merge config-driven DGA whitelist with built-in defaults
-        extra_suffixes = config.get('whitelists', 'dga_whitelist_suffixes', default=[])
-        self._dga_whitelist_suffixes = DGA_WHITELIST_SUFFIXES | set(extra_suffixes)
-        extra_exact = config.get('whitelists', 'dga_whitelist_exact', default=[])
-        self._dga_whitelist_exact = DGA_WHITELIST_EXACT | set(extra_exact)
+        # Merge config-driven DGA whitelist with built-in defaults. Through
+        # as_list: a suffix list typed as one string was a set of its characters
+        # here, and every name ending in one of them (the m of .com) went unscored.
+        extra_suffixes = as_list(
+            config.get('whitelists', 'dga_whitelist_suffixes', default=[]),
+            name='whitelists.dga_whitelist_suffixes')
+        self._dga_whitelist_suffixes = DGA_WHITELIST_SUFFIXES | {s.lower() for s in extra_suffixes}
+        extra_exact = as_list(config.get('whitelists', 'dga_whitelist_exact', default=[]),
+                              name='whitelists.dga_whitelist_exact')
+        self._dga_whitelist_exact = DGA_WHITELIST_EXACT | {d.lower() for d in extra_exact}
 
         # Build known device IP/MAC sets for fast lookup
         self._known_device_ips = set()
         self._known_device_macs = set()
         self._known_devices = {}
-        devices = config.get('known_devices', 'devices', default=[])
+        devices = as_list(config.get('known_devices', 'devices', default=[]), dict,
+                          name='known_devices.devices')
         for dev in devices:
-            if dev.get('ip'):
-                self._known_device_ips.add(dev['ip'])
-                self._known_devices[dev['ip']] = dev
-            if dev.get('mac'):
-                self._known_device_macs.add(dev['mac'].lower())
+            ip, mac = dev.get('ip'), dev.get('mac')
+            if ip and isinstance(ip, str):
+                self._known_device_ips.add(ip)
+                self._known_devices[ip] = dev
+            if mac and isinstance(mac, str):
+                self._known_device_macs.add(mac.lower())
 
         logger.info("IOC Scanner initialized. DGA whitelist: %d suffixes, %d exact, %d known devices.",
                      len(self._dga_whitelist_suffixes), len(self._dga_whitelist_exact),

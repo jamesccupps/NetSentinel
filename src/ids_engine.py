@@ -16,7 +16,7 @@ from collections import Counter, OrderedDict, defaultdict, deque
 from datetime import datetime
 
 from src.cloud_ranges import get_cloud_ranges
-from src.config import as_float, as_int
+from src.config import as_float, as_int, as_list
 from src.dns_analysis import DnsResponseMonitor, DnsTunnelMonitor
 from src.ipcache import is_private
 from src.lan_threats import LanThreatMonitor
@@ -419,21 +419,37 @@ class IDSEngine:
         self._odd_hours_bytes = {}      # (source, hour slot) -> payload bytes, ODD-HOURS
 
         # Whitelists/Blacklists
-        self.whitelist_ips = set(config.get('whitelists', 'ips', default=[]))
-        self.whitelist_ports = set(config.get('whitelists', 'ports', default=[]))
-        self.blacklist_ips = set(config.get('blacklists', 'ips', default=[]))
-        self.blacklist_ports = set(config.get('blacklists', 'ports', default=[]))
+        # Every list through as_list: one typed as a single string was a set of
+        # its characters here, ports in quotes never matched, and a null (the
+        # list, or an entry) raised, so the engine did not start.
+        def names(value, name):
+            return as_list(value, name=name)
+
+        def ports(value, name):
+            return as_list(value, int, lo=0, hi=65535, name=name)
+
+        self.whitelist_ips = set(names(
+            config.get('whitelists', 'ips', default=[]), 'whitelists.ips'))
+        self.whitelist_ports = set(ports(
+            config.get('whitelists', 'ports', default=[]), 'whitelists.ports'))
+        self.blacklist_ips = set(names(
+            config.get('blacklists', 'ips', default=[]), 'blacklists.ips'))
+        self.blacklist_ports = set(ports(
+            config.get('blacklists', 'ports', default=[]), 'blacklists.ports'))
         # Domain and process lists existed in DEFAULT_CONFIG but were never consulted,
         # so entering one appeared to work and silently did nothing.
-        self.whitelist_domains = {d.lower().lstrip('.')
-                                  for d in config.get('whitelists', 'domains', default=[])}
-        self.whitelist_processes = {p.lower()
-                                    for p in config.get('whitelists', 'processes', default=[])}
-        self.blacklist_domains = {d.lower().lstrip('.')
-                                  for d in config.get('blacklists', 'domains', default=[])}
-        self.known_bad_ports = set(config.get('ids', 'known_bad_ports', default=[]))
-        self.blocked_ja3 = {f.lower() for f in config.get('ids', 'blocked_ja3', default=[])}
-        self.blocked_ja4 = {f.lower() for f in config.get('ids', 'blocked_ja4', default=[])}
+        self.whitelist_domains = {d.lower().lstrip('.') for d in names(
+            config.get('whitelists', 'domains', default=[]), 'whitelists.domains')}
+        self.whitelist_processes = {p.lower() for p in names(
+            config.get('whitelists', 'processes', default=[]), 'whitelists.processes')}
+        self.blacklist_domains = {d.lower().lstrip('.') for d in names(
+            config.get('blacklists', 'domains', default=[]), 'blacklists.domains')}
+        self.known_bad_ports = set(ports(
+            config.get('ids', 'known_bad_ports', default=[]), 'ids.known_bad_ports'))
+        self.blocked_ja3 = {f.lower() for f in names(
+            config.get('ids', 'blocked_ja3', default=[]), 'ids.blocked_ja3')}
+        self.blocked_ja4 = {f.lower() for f in names(
+            config.get('ids', 'blocked_ja4', default=[]), 'ids.blocked_ja4')}
 
         # Thresholds
         # As numbers: a threshold typed as '15x' was compared as a string, which

@@ -8,6 +8,7 @@ Addresses are documentation ones or made up, MACs are from 00:00:5e:00:53:xx,
 and names are example.* ones.
 """
 
+import copy
 import os
 import sys
 import unittest
@@ -29,11 +30,36 @@ PEER = '203.0.113.9'
 INTERNET = '45.155.205.80'
 
 
+class Settings:
+    """Today's defaults with some settings replaced, kept off the disk: the
+    shared Config is one object for the whole run, and saves what is set."""
+
+    def __init__(self, **changed):
+        from src.config import DEFAULT_CONFIG
+        self._data = copy.deepcopy(DEFAULT_CONFIG)
+        self._data['threat_intel']['auto_update'] = False
+        for name, value in changed.items():
+            section, key = name.split('.', 1)
+            self._data[section][key] = value
+
+    def get(self, *keys, default=None):
+        node = self._data
+        for key in keys:
+            if not isinstance(node, dict) or key not in node:
+                return default
+            node = node[key]
+        return node
+
+    def set(self, *args, **kwargs):
+        pass
+
+
 def engine(**settings):
     """An IDS engine with no network environment, and the alerts it raises."""
     from src.ids_engine import IDSEngine
     alerts = []
-    return IDSEngine(reset_config(**settings), alert_callback=alerts.append), alerts
+    config = Settings(**settings) if settings else reset_config()
+    return IDSEngine(config, alert_callback=alerts.append), alerts
 
 
 def rules(alerts):
@@ -121,6 +147,93 @@ class TestCertificateNamesThatDoNotParse(unittest.TestCase):
                                    dst_port=50000, protocol='TCP', flags='PA',
                                    _tls_certs=(b'\x30\x00',)))
         self.assertEqual(rules(alerts), ['BL-IP-SRC'])
+
+
+# ─── List settings typed by hand ─────────────────────────────────────────────
+
+class TestListSettings(unittest.TestCase):
+
+    def test_a_clean_list_of_text(self):
+        from src.config import as_list
+        self.assertEqual(as_list(['a.example', ' b.example ', '', None, 5, ['c']]),
+                         ['a.example', 'b.example'])
+        self.assertEqual(as_list(('a.example',)), ['a.example'])
+        self.assertEqual(as_list(None), [])
+        self.assertEqual(as_list({'a.example': 1}), [])
+        self.assertEqual(as_list(True), [])
+
+    def test_one_string_is_its_entries_not_its_characters(self):
+        from src.config import as_list
+        self.assertEqual(as_list('203.0.113.5'), ['203.0.113.5'])
+        self.assertEqual(as_list(' 203.0.113.5, 203.0.113.6 ,'), ['203.0.113.5', '203.0.113.6'])
+        self.assertEqual(as_list('4444, 5555', int), [4444, 5555])
+        self.assertEqual(as_list(4444, int), [4444])
+
+    def test_a_clean_list_of_numbers(self):
+        from src.config import as_list
+        self.assertEqual(
+            as_list(['4444', 5555, ' 6666 ', '80x', None, True, 70000, -1, 3.0, 2.5],
+                    int, lo=0, hi=65535),
+            [4444, 5555, 6666, 3])
+
+    def test_a_clean_list_of_entries_with_fields(self):
+        from src.config import as_list
+        device = {'name': 'Printer', 'ip': '192.168.10.9'}
+        self.assertEqual(as_list([device, None, 'printer', 7], dict), [device])
+        self.assertEqual(as_list(device, dict), [device])
+
+    def test_what_is_dropped_is_logged_once(self):
+        from src.config import as_list
+        with self.assertLogs('NetSentinel.Config', 'WARNING') as logged:
+            as_list(['a.example', None, 5], name='test.dropped_once')
+        self.assertEqual(len(logged.output), 1)
+        self.assertIn('test.dropped_once', logged.output[0])
+        with self.assertNoLogs('NetSentinel.Config', 'WARNING'):
+            as_list(['a.example', None, 5], name='test.dropped_once')
+            as_list(['a.example'], name='test.clean')
+
+    def test_a_blacklist_written_as_one_string(self):
+        """set('45.155.205.80') is the characters '4', '5', '.', '1'... : the
+        address was never matched, and nothing said so."""
+        ids, alerts = engine(**{'blacklists.ips': INTERNET})
+        self.assertIn(INTERNET, ids.blacklist_ips)
+        ids.inspect_packet(tcp(INTERNET, 443, PC, 50000))
+        self.assertIn('BL-IP-SRC', rules(alerts))
+
+    def test_bad_ports_in_quotes(self):
+        ids, alerts = engine(**{'ids.known_bad_ports': ['4444', ' 31337 ']})
+        self.assertEqual(ids.known_bad_ports, {4444, 31337})
+        ids.inspect_packet(tcp(PC, 50000, INTERNET, 4444, flags='S', server=4444))
+        self.assertIn('BAD-PORT', rules(alerts))
+
+    def test_nulls_do_not_stop_the_start(self):
+        """blocked_ja3: [null] and whitelists.ips: null raised in the constructor."""
+        ids, alerts = engine(**{
+            'ids.blocked_ja3': [None, 'ABCDEF0123456789abcdef0123456789'],
+            'ids.blocked_ja4': None, 'ids.known_bad_ports': None,
+            'whitelists.ips': None, 'whitelists.domains': [None, 7, 'Example.ORG'],
+            'whitelists.processes': None, 'blacklists.ips': None,
+            'blacklists.domains': 'bad.example.net'})
+        self.assertEqual(ids.blocked_ja3, {'abcdef0123456789abcdef0123456789'})
+        self.assertEqual(ids.whitelist_domains, {'example.org'})
+        self.assertEqual(ids.blacklist_domains, {'bad.example.net'})
+        ids.inspect_packet(tcp(PC, 50000, INTERNET, 443, flags='S', server=443))
+
+    def test_the_ioc_scanners_lists(self):
+        """A suffix list written as one string was a set of its characters, and
+        every name ending in one of them (the m of .com) was never scored."""
+        from src.ioc_scanner import IOCScanner
+        scanner = IOCScanner(Settings(**{
+            'whitelists.dga_whitelist_suffixes': '.example.com',
+            'whitelists.dga_whitelist_exact': None,
+            'known_devices.devices': [None, 'printer', {'ip': 7, 'mac': None},
+                                      {'ip': '192.168.10.9', 'mac': '00:00:5E:00:53:09'}]}))
+        self.assertIn('.example.com', scanner._dga_whitelist_suffixes)
+        self.assertNotIn('m', scanner._dga_whitelist_suffixes)
+        self.assertEqual(scanner._known_device_ips, {'192.168.10.9'})
+        self.assertEqual(scanner._known_device_macs, {'00:00:5e:00:53:09'})
+        IOCScanner(Settings(**{'known_devices.devices': None,
+                               'whitelists.dga_whitelist_suffixes': [None, 3]}))
 
 
 if __name__ == '__main__':
