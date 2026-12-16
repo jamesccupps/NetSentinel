@@ -17,6 +17,9 @@ logger = logging.getLogger("NetSentinel.Alerts")
 # How long a change to stored alerts (an acknowledgement, a verdict) waits to
 # be written, so that a hundred of them are one write.
 SAVE_SOON_SEC = 5
+# Rules whose saved evidence can hold a request's URL (forensics.mask_kept_urls).
+_KEPT_URL_RULES = frozenset({'FORENSICS-CREDENTIAL', 'FORENSICS-HTTP-ATTACK',
+                             'FORENSICS-USER-AGENT', 'FORENSICS-SENSITIVE-DATA'})
 
 
 class AlertManager:
@@ -50,6 +53,7 @@ class AlertManager:
 
         from src.config import ALERTS_DB
         self.db_path = ALERTS_DB
+        self._masked_on_load = False
         self._load_alerts()
 
         # Notification batching: collect HIGH/CRITICAL alerts and send
@@ -66,6 +70,8 @@ class AlertManager:
         self._autosave_interval = 60  # Flush alert history at most once a minute
         self._save_timer = None
         self._save_soon_lock = threading.Lock()
+        if self._masked_on_load:
+            self.save_soon()            # the file still holds what was masked
 
     def add_alert(self, alert):
         """Add a new alert to the store. Returns whether it was kept."""
@@ -242,12 +248,18 @@ class AlertManager:
             self.save_alerts()
 
     def _load_alerts(self):
-        """Load alerts from disk and reconstruct Alert objects."""
+        """
+        Load alerts from disk and reconstruct Alert objects. What older versions
+        saved unmasked is masked as it loads, and the file written back once
+        (save_soon) so it does not stay on disk.
+        """
+        self._masked_on_load = False
         if os.path.exists(self.db_path):
             try:
                 with open(self.db_path, encoding='utf-8') as f:
                     data = json.load(f)
                 from src.file_scan import remask
+                from src.forensics import mask_kept_urls
                 from src.ids_engine import Alert
                 if not isinstance(data, list):
                     raise ValueError('the file does not hold a list of alerts')
@@ -258,7 +270,13 @@ class AlertManager:
                     evidence = item.get('evidence') or {}
                     if item.get('rule_id') == 'FORENSICS-CREDENTIAL' and 'value' in evidence:
                         # Masked before 1.17.0: the first characters and the length.
-                        evidence['value'] = remask(evidence['value'])
+                        before = evidence['value']
+                        evidence['value'] = remask(before)
+                        self._masked_on_load |= evidence['value'] != before
+                    if item.get('rule_id') in _KEPT_URL_RULES and isinstance(evidence, dict):
+                        # A request's URL, with whatever password its query
+                        # string held, was kept as it was before forensics masked it.
+                        self._masked_on_load |= mask_kept_urls(evidence)
                     alert = Alert(
                         rule_id=item.get('rule_id', ''),
                         severity=item.get('severity', 'LOW'),
@@ -283,6 +301,8 @@ class AlertManager:
                     self.stats['by_category'][alert.category] = \
                         self.stats['by_category'].get(alert.category, 0) + 1
                 logger.info("Loaded %d historical alerts", len(self._alerts))
+                if self._masked_on_load and hasattr(self, '_save_soon_lock'):
+                    self.save_soon()
             except Exception as e:
                 # Not left for the next autosave to write an empty list over.
                 from src.config import set_aside
