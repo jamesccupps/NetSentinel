@@ -14,7 +14,6 @@ import logging
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from collections import deque
-from datetime import datetime
 
 from src import presentation, ui_scale, __version__
 
@@ -225,6 +224,25 @@ class MainThreadCalls:
         return len(entries)
 
 
+def sync_tree(tree, rows):
+    """
+    Make a table show `rows`, [(row id, values)] in order, by changing what
+    differs: deleting every row and inserting them again lost the selection and
+    the scroll position at each refresh.
+    """
+    keep = {iid for iid, _values in rows}
+    gone = [iid for iid in tree.get_children() if iid not in keep]
+    if gone:
+        tree.delete(*gone)
+    for index, (iid, values) in enumerate(rows):
+        if tree.exists(iid):
+            tree.item(iid, values=values)
+            if tree.index(iid) != index:
+                tree.move(iid, '', index)
+        else:
+            tree.insert('', index, iid=iid, values=values)
+
+
 # ─── Mouse wheel ───────────────────────────────────────────────────────────────
 # A canvas has no wheel binding of its own, so the scrolling pages built on one
 # each bound the wheel for the whole application. One turn scrolled all three of
@@ -385,9 +403,12 @@ class MiniChart(tk.Canvas):
             self.chart_width, self.chart_height = event.width, event.height
             self._redraw()
 
-    def add_point(self, value):
+    def add_point(self, value, draw=True):
+        """Record a value; draw=False when the chart is not on screen (its
+        history carries on, and it is drawn when its tab is opened)."""
         self.data.append(value)
-        self._redraw()
+        if draw:
+            self._redraw()
 
     def _redraw(self):
         self.delete('all')
@@ -929,7 +950,6 @@ class NetSentinelGUI:
         # gui.max_log_lines was declared in config but never read.
         self._max_log_lines = max(20, int(
             self.app.config.get('gui', 'max_log_lines', default=500)))
-        self._packet_log_lines = deque(maxlen=self._max_log_lines)
 
         # Build UI
         self._build_ui()
@@ -3186,9 +3206,16 @@ class NetSentinelGUI:
         refresh = self.app.config.get('gui', 'refresh_rate_ms', default=1000)
         self.root.after(refresh, self._schedule_update)
 
-    def _update_dashboard(self):
-        """Refresh all dashboard data."""
-        if not self._monitoring:
+    def _update_dashboard(self, tab_opened=False):
+        """
+        Refresh what is on screen: the status bar, and the tab showing. Every
+        tab used to be redrawn every second, on screen or not and with the
+        window in the tray (the default on closing it), for days, on the
+        thread the capture shares: the whole packet log, both charts, and every
+        flow copied under the capture's lock and sorted. tab_opened: the tab
+        was just opened, so draw it now and add no chart points.
+        """
+        if not self._monitoring or not self._window_shown():
             return
 
         try:
@@ -3197,39 +3224,36 @@ class NetSentinelGUI:
             alerts = data.get('alerts', {})
             ml = data.get('ml', {})
             ml_result = data.get('ml_result', {})
-
-            # Metrics
-            self._m_packets.set_value(self._format_number(cap.get('packets_captured', 0)))
             bw = cap.get('bytes_per_sec', 0)
-            self._m_bandwidth.set_value(self._format_bytes(bw) + "/s")
-            self._m_flows.set_value(str(cap.get('flows_active', 0)))
-            self._m_alerts.set_value(str(alerts.get('total', 0)),
-                                     color=COLORS['red'] if alerts.get('total', 0) > 0
-                                     else COLORS['yellow'])
 
-            # Threat level
-            threat, colour_key = presentation.threat_level(
-                ml_result.get('anomaly_score', 0))
-            self._m_threat.set_value(threat, color=COLORS[colour_key])
+            # The charts keep their history while another tab is showing.
+            on_dashboard = self._tab_shown(self._tab_dashboard)
+            if not tab_opened:
+                self._chart_traffic.add_point(cap.get('packets_per_sec', 0), draw=on_dashboard)
+                self._chart_bandwidth.add_point(bw / 1024, draw=on_dashboard)  # KB/s
+            elif on_dashboard:
+                self._chart_traffic._redraw()
+                self._chart_bandwidth._redraw()
 
-            # Charts
-            self._chart_traffic.add_point(cap.get('packets_per_sec', 0))
-            self._chart_bandwidth.add_point(bw / 1024)  # KB/s
+            if on_dashboard:
+                self._m_packets.set_value(self._format_number(cap.get('packets_captured', 0)))
+                self._m_bandwidth.set_value(self._format_bytes(bw) + "/s")
+                self._m_flows.set_value(str(cap.get('flows_active', 0)))
+                self._m_alerts.set_value(str(alerts.get('total', 0)),
+                                         color=COLORS['red'] if alerts.get('total', 0) > 0
+                                         else COLORS['yellow'])
+                threat, colour_key = presentation.threat_level(
+                    ml_result.get('anomaly_score', 0))
+                self._m_threat.set_value(threat, color=COLORS[colour_key])
+                self._draw_protocols(cap.get('protocols', {}))
+                self._update_recent_alerts()
 
-            # Protocol breakdown
-            self._draw_protocols(cap.get('protocols', {}))
-
-            # Recent alerts on dashboard
-            self._update_recent_alerts()
-
-            # Update packet log
-            self._update_packet_log()
-
-            # Update flows table
-            self._update_flows()
-
-            # Update ML tab
-            self._update_ml_tab(ml, ml_result)
+            if self._tab_shown(self._tab_packets):
+                self._update_packet_log(force=tab_opened)
+            if self._tab_shown(self._tab_flows):
+                self._update_flows(force=tab_opened)
+            if self._tab_shown(self._tab_ml):
+                self._update_ml_tab(ml, ml_result, data.get('score_history', []))
 
             # Status bar
             uptime = time.time() - cap.get('start_time', time.time())
@@ -3296,71 +3320,62 @@ class NetSentinelGUI:
 
         self._recent_alerts.show(alert.to_dict() for alert in alerts[:5])
 
-    def _update_packet_log(self):
-        """Update the packet log text widget."""
-        if not hasattr(self, '_last_pkt_update'):
-            self._last_pkt_update = 0
-
-        # Rate limit updates
+    def _update_packet_log(self, force=False):
+        """
+        Add the packets captured since the last update to the packet log, and
+        drop the oldest past gui.max_log_lines. It used to delete and re-insert
+        every line, so the log could not be scrolled or selected from.
+        """
         now = time.time()
-        if now - self._last_pkt_update < 0.5:
+        if not force and now - getattr(self, '_last_pkt_update', 0) < 0.5:
             return
         self._last_pkt_update = now
 
-        # Get recent packets from the capture buffer
         try:
-            packets = list(self.app._packet_window)[-self._max_log_lines:]
-            self._packet_text.delete('1.0', 'end')
-            for p in packets:
-                ts = datetime.fromtimestamp(p.timestamp).strftime('%H:%M:%S.%f')[:-3]
-                proto_tag = p.protocol.lower() if p.protocol.lower() in \
-                    ('tcp', 'udp', 'icmp', 'dns', 'arp') else 'other'
-                line = (f"{ts}  {p.protocol:<6} {p.src_ip}:{p.src_port} → "
-                        f"{p.dst_ip}:{p.dst_port}  len={p.length}")
-                if p.dns_query:
-                    line += f"  DNS:{p.dns_query}"
-                if p.process_name:
-                    line += f"  [{p.process_name}]"
-                line += "\n"
-                self._packet_text.insert('end', line, proto_tag)
-        except Exception:
-            pass
+            packets = list(self.app._packet_window)
+        except RuntimeError:            # the capture added one as it was copied
+            return
+        new = presentation.packets_since(packets, getattr(self, '_packet_log_last', None),
+                                         self._max_log_lines)
+        if not new:
+            return
+        self._packet_log_last = new[-1]
+        text = self._packet_text
+        following = text.yview()[1] >= 0.999       # at the bottom: keep up with it
+        for p in new:
+            try:
+                line, tag = presentation.packet_log_line(p)
+            except Exception:
+                continue
+            text.insert('end', line + '\n', tag)
+        lines = int(text.index('end-1c').split('.')[0]) - 1
+        excess = lines - self._max_log_lines
+        if excess > 0:
+            top = int(text.index('@0,0').split('.')[0])
+            text.delete('1.0', f'{excess + 1}.0')
+            if not following:
+                # What was being read stays where it was.
+                text.yview(f'{max(1, top - excess)}.0')
+        if following:
+            text.see('end')
 
-    def _update_flows(self):
-        """Update the flows treeview."""
-        if not hasattr(self, '_last_flow_update'):
-            self._last_flow_update = 0
+    def _update_flows(self, force=False):
+        """The 100 busiest flows, every two seconds, updated in place so the
+        selection and the scroll position hold."""
         now = time.time()
-        if now - self._last_flow_update < 2:
+        if not force and now - getattr(self, '_last_flow_update', 0) < 2:
             return
         self._last_flow_update = now
 
         try:
-            self._flows_tree.delete(*self._flows_tree.get_children())
             flows = self.app.capture_engine.get_flows_snapshot()
-            sorted_flows = sorted(flows.values(), key=lambda f: -f.byte_count)[:100]
+            rows = [(presentation.flow_key_id(f), presentation.flow_row(f))
+                    for f in presentation.top_flows(flows.values(), 100)]
+            sync_tree(self._flows_tree, rows)
+        except Exception as e:
+            logger.debug("Flows update error: %s", e)
 
-            for flow in sorted_flows:
-                state = "EST" if flow.is_established else "NEW"
-                if flow.fin_count > 0:
-                    state = "FIN"
-                if flow.rst_count > 0:
-                    state = "RST"
-
-                self._flows_tree.insert('', 'end', values=(
-                    flow.flow_key[0],
-                    flow.flow_key[1],
-                    flow.flow_key[4],
-                    flow.packet_count,
-                    self._format_bytes(flow.byte_count),
-                    f"{flow.duration:.1f}s",
-                    self._format_bytes(flow.bytes_per_sec),
-                    state,
-                ))
-        except Exception:
-            pass
-
-    def _update_ml_tab(self, ml_status, ml_result):
+    def _update_ml_tab(self, ml_status, ml_result, score_history=()):
         """Update ML engine tab."""
         for key, label in self._ml_status_labels.items():
             val = ml_status.get(key, '—')
@@ -3407,18 +3422,14 @@ class NetSentinelGUI:
                 self._ml_features_text.insert('end', f"{name:<25} {val:.4f}\n")
 
         # Draw score history chart
-        self._draw_score_history()
+        self._draw_score_history(score_history)
 
-    def _draw_score_history(self):
-        """Draw the anomaly score timeline chart."""
+    def _draw_score_history(self, score_history):
+        """Draw the anomaly score timeline chart. The scores come with the
+        refresh's dashboard data: this fetched all of it a second time."""
         canvas = self._score_history_canvas
         canvas.delete('all')
-
-        try:
-            data = self.app.get_dashboard_data()
-            score_history = data.get('score_history', [])
-        except Exception:
-            score_history = []
+        score_history = list(score_history or [])
 
         if len(score_history) < 2:
             canvas.create_text(
@@ -3970,8 +3981,14 @@ class NetSentinelGUI:
         stalled every few seconds even with monitoring stopped.
         """
         try:
-            return (self.root.state() not in ('withdrawn', 'iconic')
-                    and self.notebook.select() == str(tab))
+            return self._window_shown() and self.notebook.select() == str(tab)
+        except tk.TclError:
+            return False
+
+    def _window_shown(self):
+        """Is the window on screen: not in the tray, not minimized?"""
+        try:
+            return self.root.state() not in ('withdrawn', 'iconic')
         except tk.TclError:
             return False
 
@@ -3991,6 +4008,9 @@ class NetSentinelGUI:
             refresh(once=True)
         elif shown == str(self._tab_forensics):
             self._forensics_refresh()
+        elif shown in (str(self._tab_dashboard), str(self._tab_packets),
+                       str(self._tab_flows), str(self._tab_ml)):
+            self._update_dashboard(tab_opened=True)
 
     _format_bytes = staticmethod(presentation.format_bytes)
 
@@ -4050,6 +4070,8 @@ class NetSentinelGUI:
         self.root.deiconify()
         self.root.lift()
         self.root.focus_force()
+        # Nothing was drawn while it was in the tray.
+        self._on_tab_changed()
 
     def _shutdown(self):
         # Unconditionally: monitoring may have been started from the browser, and

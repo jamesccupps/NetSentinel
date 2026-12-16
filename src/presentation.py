@@ -15,6 +15,7 @@ Everything here is a pure function of its arguments. No I/O, no globals, no
 widgets.
 """
 
+import heapq
 from datetime import datetime
 
 __all__ = [
@@ -25,6 +26,7 @@ __all__ = [
     'summarise_alert_counts', 'truncate_middle',
     'endpoint', 'vault_rows', 'find_vault_entry', 'VAULT_ROWS_SHOWN',
     'network_rows', 'packet_loss', 'packet_loss_problem', 'health_rows',
+    'packets_since', 'packet_log_line', 'top_flows', 'flow_key_id', 'flow_row',
 ]
 
 SEVERITY_ORDER = {'LOW': 0, 'MEDIUM': 1, 'HIGH': 2, 'CRITICAL': 3}
@@ -151,6 +153,66 @@ def top_talkers(talkers, limit=10):
     if not talkers:
         return []
     return sorted(talkers.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+
+
+# ─── Packet log and flows ────────────────────────────────────────────────────
+
+# A packet's DNS name and program name came off the network or the PC: each is
+# cut to this many characters in its log line.
+PACKET_TEXT_SHOWN = 120
+
+
+def packets_since(packets, last, limit):
+    """
+    The packets after `last` (by identity: the capture's window holds the same
+    objects), at most the newest `limit`. With `last` gone from the window, or
+    None, the newest `limit`. The packet log adds these to what it shows instead
+    of rebuilding itself, so its scroll position and selection hold.
+    """
+    if limit <= 0:
+        return []
+    if last is not None:
+        for i in range(len(packets) - 1, -1, -1):
+            if packets[i] is last:
+                return packets[i + 1:][-limit:]
+    return packets[-limit:]
+
+
+def packet_log_line(p):
+    """One packet as (line, colour tag) for the packet log."""
+    protocol = str(p.protocol)
+    tag = protocol.lower() if protocol.lower() in ('tcp', 'udp', 'icmp', 'dns', 'arp') else 'other'
+    ts = datetime.fromtimestamp(p.timestamp).strftime('%H:%M:%S.%f')[:-3]
+    line = (f"{ts}  {protocol:<6} {p.src_ip}:{p.src_port} → "
+            f"{p.dst_ip}:{p.dst_port}  len={p.length}")
+    if p.dns_query:
+        line += f"  DNS:{truncate_middle(str(p.dns_query), PACKET_TEXT_SHOWN)}"
+    if p.process_name:
+        line += f"  [{truncate_middle(str(p.process_name), PACKET_TEXT_SHOWN)}]"
+    return line, tag
+
+
+def top_flows(flows, limit=100):
+    """The `limit` flows that moved the most bytes, most first. Of up to
+    50,000, without sorting them all."""
+    return heapq.nlargest(limit, flows, key=lambda f: f.byte_count)
+
+
+def flow_key_id(flow):
+    """A flow's row id in the flows table, the same from one refresh to the next."""
+    return '|'.join(str(part) for part in flow.flow_key)
+
+
+def flow_row(flow):
+    """The flows table's columns for one flow."""
+    state = "EST" if flow.is_established else "NEW"
+    if flow.fin_count > 0:
+        state = "FIN"
+    if flow.rst_count > 0:
+        state = "RST"
+    return (flow.flow_key[0], flow.flow_key[1], flow.flow_key[4], flow.packet_count,
+            format_bytes(flow.byte_count), f"{flow.duration:.1f}s",
+            format_bytes(flow.bytes_per_sec), state)
 
 
 def filter_alerts(alerts, severity=None, category=None, since=None,

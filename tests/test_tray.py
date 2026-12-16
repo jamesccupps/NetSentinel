@@ -159,6 +159,7 @@ class TestTheWindow(unittest.TestCase):
         gui._tray = mock.Mock()
         gui._told_about_tray = False
         gui._statusbar_text = mock.Mock()
+        gui._on_tab_changed = mock.Mock()
 
     def test_closing_hides_to_the_tray_and_keeps_monitoring(self):
         """Closing used to stop monitoring and exit."""
@@ -187,6 +188,7 @@ class TestTheWindow(unittest.TestCase):
         self.gui._tray_actions.put('show')
         self.gui._poll_tray()
         self.assertEqual(self.gui.root.calls[:3], ['deiconify', 'lift', 'focus_force'])
+        self.gui._on_tab_changed.assert_called_once()     # nothing was drawn in the tray
 
     def test_restart_starts_the_new_copy_before_this_one_stops(self):
         order = []
