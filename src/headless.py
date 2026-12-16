@@ -899,8 +899,9 @@ class HeadlessServer:
         except LookupError as e:
             raise RequestRefused(str(e), 409) from None
         return {'id': alert_id, 'verdict': verdict,
-                'suppressing': entry and {'rule_id': entry['rule_id'], 'kind': entry['kind'],
-                                          'value': entry['value']}}, 200
+                'suppressing': entry and {
+                    'rule_id': entry['rule_id'], 'kind': entry['kind'], 'value': entry['value'],
+                    'subject': presentation.verdict_subject(entry['kind'], entry['value'])}}, 200
 
     def _verdict_store(self):
         whitelist = getattr(self.app, 'baseline_whitelist', None)
@@ -918,7 +919,9 @@ class HeadlessServer:
             {'key': store.key(e.get('rule_id', ''), e.get('kind', ''), e.get('value', '')),
              'rule_id': e.get('rule_id', ''), 'kind': e.get('kind', ''),
              'value': e.get('value', ''), 'note': e.get('note', ''),
-             'added': e.get('added') or 0, 'names_this_pc': bool(e.get('names_this_pc'))}
+             'added': e.get('added') or 0, 'names_this_pc': bool(e.get('names_this_pc')),
+             # In words, as the desktop window says it (src/presentation.py).
+             'subject': presentation.verdict_subject(e.get('kind', ''), e.get('value', ''))}
             for e in reversed(entries)]}, 'application/json'
 
     def _post_verdict_remove(self, params, body, length):

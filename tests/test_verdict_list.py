@@ -53,6 +53,20 @@ class TestTheVerdictList(_ApiTestCase):
         self.assertEqual(v['note'], 'the ad network')
         self.assertGreater(v['added'], 0)
 
+    def test_each_says_what_it_silences_in_words(self):
+        """The page showed a REMOTE-SERVICE verdict as its raw "device|service"."""
+        alert = Alert('REMOTE-SERVICE', Severity.MEDIUM, 'First use of AnyDesk', 'demo',
+                      src_ip='192.168.10.5', dst_ip='203.0.113.9', category='Remote access',
+                      evidence={'device': '192.168.10.5', 'service_id': 'anydesk.com'})
+        self.store.add(alert)
+        said = {v['rule_id']: v['subject'] for v in self.verdicts()['verdicts']}
+        self.assertEqual(said, {'REMOTE-SERVICE': 'AnyDesk on 192.168.10.5',
+                                'DNS-BAD-TLD': 'example.xyz and every name under it'})
+        with open(os.path.join(headless.WEBUI_DIR, 'app.js'), encoding='utf-8') as f:
+            page = f.read()
+        self.assertIn('v.subject', page)
+        self.assertIn('s.subject', page)      # the toast after a new verdict
+
     def test_one_can_be_removed_and_the_rule_alerts_there_again(self):
         key = self.verdicts()['verdicts'][0]['key']
         status, body = self.post('/api/verdicts/remove?key=' + urllib_quote(key))

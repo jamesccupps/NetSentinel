@@ -42,6 +42,31 @@ class TestTheWords(unittest.TestCase):
                          'the address 203.0.113.9')
         self.assertLess(len(presentation.verdict_subject('domain', 'a' * 5000)), 200)
 
+    def test_a_remote_service_verdict_names_the_service_and_the_device(self):
+        """device_service's value is "<device>|<service id>": shown raw it read
+        "device_service 192.168.10.5|anydesk.com"."""
+        self.assertEqual(presentation.verdict_subject('device_service', '192.168.10.5|anydesk.com'),
+                         'AnyDesk on 192.168.10.5')
+        self.assertEqual(
+            presentation.verdict_subject('device_service', '00:00:5e:00:53:20|ngrok-agent.com'),
+            'ngrok on 00:00:5e:00:53:20')
+        # A service no longer in the table: its id, not nothing.
+        self.assertEqual(presentation.verdict_subject('device_service', '192.168.10.5|gone.example'),
+                         'gone.example on 192.168.10.5')
+        self.assertLess(len(presentation.verdict_subject('device_service', 'a' * 5000 + '|x')), 200)
+
+    def test_every_kind_reads_as_words(self):
+        for kind, value, said in (
+                ('domain', 'example.com', 'example.com and every name under it'),
+                ('src_ip', '192.168.10.5', 'the address 192.168.10.5'),
+                ('dst_ip', '203.0.113.9', 'the address 203.0.113.9')):
+            self.assertEqual(presentation.verdict_subject(kind, value), said)
+        # SYN-FLOOD-TARGET's subject is the address flooded (TARGET_IS_SUBJECT).
+        from src.baseline_whitelist import alert_subjects
+        [(kind, value)] = alert_subjects({'rule_id': 'SYN-FLOOD-TARGET', 'src_ip': '198.51.100.7',
+                                          'dst_ip': '192.168.10.5', 'evidence': {}})
+        self.assertEqual(presentation.verdict_subject(kind, value), 'the address 192.168.10.5')
+
     def test_the_rows_newest_first(self):
         entries = [
             {'rule_id': 'IOC-DGA', 'kind': 'domain', 'value': 'example.com', 'note': '',

@@ -835,6 +835,14 @@ def verdict_subject(kind, value):
     registrable domain: a verdict on cdn7.assets.example.com covers every
     name under example.com, which the person should know before saying yes.
     """
+    if kind == 'device_service':
+        # REMOTE-SERVICE's: "<device>|<service id>", the device a MAC or an
+        # address. The service by its name in the table, else its id.
+        from src.remote_services import BY_ID
+        device, _, service_id = str(value or '').rpartition('|')
+        service = BY_ID.get(service_id)
+        name = service.name if service is not None else (service_id or '?')
+        return f"{truncate_middle(name, 60)} on {truncate_middle(device or '?', 60)}"
     value = truncate_middle(value or '?', 120)
     if kind == 'domain':
         return f"{value} and every name under it"

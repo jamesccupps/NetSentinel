@@ -398,7 +398,7 @@ function verdictButtons(a) {
     control(`/api/alerts/verdict?id=${encodeURIComponent(a.id)}&verdict=${verdict}`, async (reply) => {
       // Say what was silenced: a verdict on one name covers its whole domain.
       const s = reply && reply.suppressing;
-      if (s) toast(`${s.rule_id} is now silent for ${s.value}.`);
+      if (s) toast(`${s.rule_id} is now silent for ${s.subject || s.value}.`);
       await refreshCurrent();
     });
   };
@@ -654,13 +654,13 @@ const VERDICT_KINDS = { domain: 'domain', src_ip: 'source address', dst_ip: 'des
 async function refreshVerdicts() {
   const d = await api('/api/verdicts');
   const remove = (v) => () => {
-    if (!confirm(`Let ${v.rule_id} alert for ${v.value} again?`)) return;
+    if (!confirm(`Let ${v.rule_id} alert for ${v.subject || v.value} again?`)) return;
     control(`/api/verdicts/remove?key=${encodeURIComponent(v.key)}`, refreshVerdicts);
   };
   const built = table(['Rule', 'Silenced for', 'Since', 'Note', ''],
     d.verdicts.map((v) => h('tr', null,
       h('td', null, v.rule_id),
-      h('td', null, `${VERDICT_KINDS[v.kind] || v.kind} ${v.value}`,
+      h('td', null, v.subject || `${VERDICT_KINDS[v.kind] || v.kind} ${v.value}`,
         v.names_this_pc ? h('div', { class: 'hint' }, 'Names this PC, so it no longer applies.') : null),
       h('td', null, v.added ? new Date(v.added * 1000).toLocaleDateString() : ''),
       h('td', null, v.note || ''),

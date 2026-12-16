@@ -597,6 +597,7 @@ class TestControls(_ApiTestCase):
         status, reply = self.post(f'/api/alerts/verdict?id={alert.id}&verdict=false_positive')
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(reply)['suppressing']['value'], '203.0.113.9')
+        self.assertEqual(json.loads(reply)['suppressing']['subject'], 'the address 203.0.113.9')
         self.assertEqual(self.app.verdicts, [(alert.id, 'false_positive')])
         self.assertEqual(self.post('/api/alerts/verdict?id=999999&verdict=real')[0], 404)
         self.assertEqual(self.post(f'/api/alerts/verdict?id={alert.id}&verdict=maybe')[0], 400)
