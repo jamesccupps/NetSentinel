@@ -15,7 +15,8 @@ from ctypes import byref
 
 from src.activity import HEAD_BYTES
 from src.sensor import (
-    ConnectionTracker, PublishedServices, sensor_mode, transport_payload_length,
+    UDP_IDLE_SEC, ConnectionTracker, PublishedServices, sensor_mode,
+    transport_payload_length,
 )
 from src.tls_inspect import (
     ClientHelloReassembler, QuicHelloReassembler, looks_like_quic,
@@ -250,9 +251,10 @@ class PacketInfo:
         # N reaches the rules, so byte-counting rules scale by this. With
         # account_only, how many of its own flow's shed packets, itself included.
         self.sample_weight = 1
-        # TCP only: the port of the end that accepted the connection, 0 if unknown
-        # (see TcpRoles). Rules that name a service by its port go by this one.
-        # In network sensor mode, UDP's too (src/sensor.py: ConnectionTracker).
+        # The port of the end that accepted the connection, 0 if unknown (see
+        # TcpRoles), or for UDP of the end the first packet went to (UdpRoles).
+        # Rules that name a service by its port go by this one. In network
+        # sensor mode both come from src/sensor.py: ConnectionTracker.
         self.server_port = 0
         # Bulk data past the analysis cap: counted to its flow, not inspected.
         # The rules see one such packet a flow each second, whose sample_weight
@@ -404,6 +406,51 @@ class TcpRoles:
         while len(self._servers) > self._max:
             self._servers.popitem(last=False)
         return server[1]
+
+
+class UdpRoles:
+    """
+    Which end of each UDP exchange is the server: the one the first packet
+    went to.
+
+    UDP has no handshake to say it, and server_port stayed 0 for it, which the
+    rules read as "either port may be the service". A DNS answer from a public
+    resolver's port 53 to this computer's own port 65535 was a HIGH "Connection
+    to known bad port 65535": on the default list, and inside the range Windows
+    picks its own ports from.
+
+    Whoever sends first is asking, which is also how a sensor's
+    ConnectionTracker settles a UDP exchange between two ports of a kind. One
+    quiet for UDP_IDLE_SEC is over, and the next packet between the two ends
+    decides again. An exchange joined mid-way (capture started late) can be
+    read backwards until then, which leaves its packets judged as they all
+    were before. Bounded like TcpRoles, and it lets go of what went quiet.
+    """
+
+    def __init__(self, max_flows=20000):
+        self._flows = OrderedDict()       # (end, end) -> [server's port, last packet]
+        self._max = max_flows
+
+    def server_port(self, info):
+        a, b = (info.src_ip, info.src_port), (info.dst_ip, info.dst_port)
+        key = (a, b) if a <= b else (b, a)
+        now = info.timestamp
+        flows = self._flows
+        flow = flows.get(key)
+        if flow is not None and now - flow[1] <= UDP_IDLE_SEC:
+            flow[1] = now
+            flows.move_to_end(key)
+            return flow[0]
+        flows[key] = [b[1], now]
+        flows.move_to_end(key)
+        # Each new exchange lets go of up to two that have ended, so the table
+        # holds about what the last two minutes did, not the most it may.
+        for _ in range(2):
+            oldest = next(iter(flows.values()))
+            if now - oldest[1] <= UDP_IDLE_SEC and len(flows) <= self._max:
+                break
+            flows.popitem(last=False)
+        return b[1]
 
 
 # Map port numbers to process (Windows)
@@ -709,6 +756,7 @@ class CaptureEngine:
         self._quic_reassembler = QuicHelloReassembler()
         self._cert_reassembler = ServerHandshakeReassembler()
         self._tcp_roles = TcpRoles()
+        self._udp_roles = UdpRoles()
         self._stats_lock = threading.Lock()  # Lightweight lock for rate calculations
 
         # Queue-based processing: capture thread enqueues, worker dequeues
@@ -1090,6 +1138,8 @@ class CaptureEngine:
                 if connections is not None:
                     info.server_port = connections.observe(info, transport_payload_length(
                         ip_layer, is_v6, udp, info.payload_size))
+                else:
+                    info.server_port = self._udp_roles.server_port(info)
             elif is_v6 and ip_layer.nh == 58:
                 # ICMPv6 dissects into a class per message type, none of them ICMP,
                 # so it used to fall through to "IPv6/Other" and lose the type that

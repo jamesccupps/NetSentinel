@@ -386,7 +386,8 @@ class TestCaptureInNetworkMode(unittest.TestCase):
         frame = (Ether(src='00:00:5e:00:53:57', dst=ROUTER_MAC) /
                  IP(src=AP1, dst=ROUTER_B) / UDP(sport=10001, dport=45570) / Raw(b'u' * 40))
         info = capture._extract_packet_info(Ether(bytes(frame)))
-        self.assertEqual((info.server_port, info._initiator, info._conn), (0, 0, None))
+        # No tracker; the port is the one the first packet went to (capture.UdpRoles).
+        self.assertEqual((info.server_port, info._initiator, info._conn), (45570, 0, None))
 
 
 # ═══════════════════════════════════════════════════════════════════════════

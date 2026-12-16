@@ -36,6 +36,7 @@ from test_path_probes import tcp_traceroute, traceroute_pings  # noqa: E402
 import test_sensor_mode as mirror  # noqa: E402
 from test_snmp_community import snmp, sweep  # noqa: E402
 from test_third_review import T0, DAY, http_get, tcp, udp  # noqa: E402
+from test_udp_roles import roles as udp_roles, seen as captured  # noqa: E402
 from test_upload_history import engine as upload_engine, exfil, upload  # noqa: E402
 from test_verifier_evidence import (GOOGLE, MICROSOFT, NOT_SIGNED, PROGRAM_FILES,  # noqa: E402
                                     SIGNED_GOOGLE, SIGNED_MICROSOFT, SYSTEM32, UNSIGNED,
@@ -474,6 +475,15 @@ class TestAttacksStillAlert(unittest.TestCase):
                 alert = checked_connection(self, process, signature, folder)
                 self.assertRaised([alert], 'IOC-ACTIVE-THREAT', 'CRITICAL')
 
+    def test_a_backdoor_port_over_udp(self):
+        """Sent to from here, or reached here from outside: the first packet says
+        whose port it is (capture.UdpRoles)."""
+        for first in (udp(PC, 50000, SITE, 4444), udp(SITE, 40000, PC, 31337)):
+            ids, alerts = ping_engine()
+            for p in captured(udp_roles(), first):
+                ids.inspect_packet(p)
+            self.assertRaised(alerts, 'BAD-PORT', 'HIGH')
+
     def test_an_exposure_back_after_it_was_marked_fixed(self):
         pipeline = _Pipeline()
         pipeline.feed(ha_token_request())
@@ -720,6 +730,15 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
                             ts=T0 + i + 0.01)]
         raised = _Pipeline().feed(*packets)
         self.assertNotIn('Redis No Auth', ' '.join(a.title for a in raised))
+
+    def test_a_dns_answer_to_this_pcs_own_port_65535(self):
+        """A HIGH "Connection to known bad port 65535": a resolver answering the
+        port this PC asked from, which Windows picks from 49152 to 65535."""
+        ids, alerts = ping_engine()
+        for p in captured(udp_roles(), udp(PC, 65535, '198.51.100.53', 53),
+                          udp('198.51.100.53', 53, PC, 65535, ts=T0 + 0.02)):
+            ids.inspect_packet(p)
+        self.assertNotIn('BAD-PORT', [a.rule_id for a in alerts])
 
     def test_home_assistants_token_on_four_days(self):
         """Four CRITICAL alerts for one standing condition; now one, at HIGH."""
