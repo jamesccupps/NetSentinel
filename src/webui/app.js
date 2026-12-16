@@ -2,7 +2,7 @@
 // NetSentinel dashboard. Everything that came off the network or out of a
 // scanned file is put on the page as text (textContent), never as HTML.
 
-let token = '';                                    // from /api/session, for POSTs
+let token = storedToken();                         // sent with every request to the API
 const TOKEN_REFUSED = 'missing or wrong token';   // the server's words, in headless.py
 const SESSION_REFUSED = 'no dashboard session';   // likewise
 const $ = (id) => document.getElementById(id);
@@ -39,13 +39,21 @@ function fmtDuration(s) {
   return d ? `${d}d ${hr}h` : hr ? `${hr}h ${m}m` : `${m}m ${s % 60}s`;
 }
 
-// The token for POSTs comes from /api/session, which answers only with the
-// session cookie a link from NetSentinel set. Returns whether it changed, so a
-// refusal for any other reason is not retried.
-async function renewToken() {
-  const res = await fetch('/api/session', { cache: 'no-store' });
-  if (!res.ok) return false;
-  const fresh = (await res.json()).token || '';
+// The token comes from the page a link from NetSentinel opens (open.js keeps
+// it in this browser's storage for this address and port).
+function storedToken() {
+  try {
+    return localStorage.getItem('netsentinel-token') || sessionStorage.getItem('netsentinel-token') || '';
+  } catch (e) {
+    return '';
+  }
+}
+
+// Another tab may have been opened from NetSentinel since this page loaded,
+// after a restart. Returns whether there is a newer token, so a refusal for
+// any other reason is not retried.
+function renewToken() {
+  const fresh = storedToken();
   if (!fresh || fresh === token) return false;
   token = fresh;
   return true;
@@ -58,20 +66,33 @@ function sessionEnded() {
 }
 
 async function api(path, options = {}, renewed = false) {
-  if (options.method === 'POST' && !token) await renewToken().catch(() => false);
-  const headers = Object.assign({}, options.headers);
-  if (options.method === 'POST') headers['X-NetSentinel-Token'] = token;
+  if (!token) renewToken();
+  const headers = Object.assign({}, options.headers, { 'X-NetSentinel-Token': token });
   const res = await fetch(path, Object.assign({ cache: 'no-store' }, options, { headers }));
   const body = await res.json().catch(() => ({}));
   if (res.status === 401 && body.error === SESSION_REFUSED) sessionEnded();
-  // The server checks the token before doing anything, so trying again
-  // cannot do the action twice.
-  if (res.status === 403 && body.error === TOKEN_REFUSED && !renewed
-      && await renewToken().catch(() => false)) {
-    return api(path, options, true);
+  if (res.status === 403 && body.error === TOKEN_REFUSED) {
+    // The server checks the token before doing anything, so trying again
+    // cannot do the action twice.
+    if (!renewed && renewToken()) return api(path, options, true);
+    sessionEnded();
   }
   if (!res.ok) throw new Error(body.error || `${res.status} ${res.statusText}`);
   return body;
+}
+
+// A download the browser makes by going to an address cannot send the token:
+// it carries a ticket instead, good for that one request.
+async function downloadFrom(path, name) {
+  try {
+    const { ticket } = await api('/api/ticket', { method: 'POST' });
+    const a = h('a', { href: `${path}${path.includes('?') ? '&' : '?'}ticket=${encodeURIComponent(ticket)}`, download: name });
+    document.body.append(a);
+    a.click();
+    a.remove();
+  } catch (e) {
+    toast(`Could not download: ${e.message}`);
+  }
 }
 
 function toast(message) {
@@ -736,9 +757,9 @@ async function refreshTraffic() {
   const d = await api('/api/unifi-logs/devices');
   const s = d.status || {};
   $('traffic-status').textContent = d.enabled ? (s.note || '') : 'Off. Turn it on in the desktop app.';
-  $('traffic-days').replaceChildren(...(d.days || []).slice(-14).reverse().map((day) => h('a', {
-    class: 'chip', href: `/api/unifi-logs/export?day=${encodeURIComponent(day)}`,
-    download: `unifi-log-${day}.jsonl`, title: 'Download this day as JSON lines',
+  $('traffic-days').replaceChildren(...(d.days || []).slice(-14).reverse().map((day) => h('button', {
+    class: 'chip', title: 'Download this day as JSON lines',
+    onclick: () => downloadFrom(`/api/unifi-logs/export?day=${encodeURIComponent(day)}`, `unifi-log-${day}.jsonl`),
   }, `Export ${day}`)));
   const list = $('traffic-list');
   // UniFi sends only what its firewall blocks; an Allowed column of zeros says nothing.

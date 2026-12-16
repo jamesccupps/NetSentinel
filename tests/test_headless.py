@@ -166,8 +166,11 @@ class _ApiTestCase(unittest.TestCase):
         return f'{SESSION_COOKIE}={self.server.session}'
 
     def get(self, path, session=True):
-        request = urllib.request.Request(self.base + path,
-                                         headers={'Cookie': self.session} if session else {})
+        # What the dashboard page sends: the cookie the browser holds and the
+        # token the link's page gave it.
+        headers = {'Cookie': self.session,
+                   'X-NetSentinel-Token': self.server.token} if session else {}
+        request = urllib.request.Request(self.base + path, headers=headers)
         with urllib.request.urlopen(request, timeout=5) as r:
             return r.status, dict(r.headers), r.read().decode()
 
@@ -178,6 +181,7 @@ class _ApiTestCase(unittest.TestCase):
         headers = dict(headers or {})
         if session:
             headers.setdefault('Cookie', self.session)
+            headers.setdefault('X-NetSentinel-Token', self.server.token)
         req = urllib.request.Request(self.base + path, data=data, method=method,
                                      headers=headers)
         try:
@@ -401,10 +405,11 @@ class TestDashboard(_ApiTestCase):
         self.assertEqual(self.post('/api/scan/new', token='wrong')[0], 403)
         self.assertEqual(self.post('/api/scan/new')[0], 201)
 
-    def test_a_wrong_token_is_read_again_from_the_session(self):
-        """On "missing or wrong token" the page reads the token from /api/session,
-        which answers only with the session cookie, and tries once more. After a
-        restart the cookie is dead too, and the page says to open it from the app."""
+    def test_a_wrong_token_is_looked_for_again_then_the_page_says_to_reopen(self):
+        """On "missing or wrong token" the page looks in the browser's storage for
+        a newer one (another tab opened from the app since) and tries once more;
+        with none, as after a restart, it says to open it from the app. The
+        server no longer hands the token to anything holding the cookie."""
         from src import headless
         status, reply = self.post('/api/alerts/ack-all', token='from-the-last-run')
         self.assertEqual(status, 403)
@@ -413,8 +418,9 @@ class TestDashboard(_ApiTestCase):
             source = f.read()
         self.assertIn(f"const TOKEN_REFUSED = '{headless.TOKEN_REFUSED}'", source)
         self.assertIn(f"const SESSION_REFUSED = '{headless.SESSION_REFUSED}'", source)
-        self.assertIn("fetch('/api/session'", source)
-        self.assertEqual(self.get_json('/api/session')['token'], self.server.token)
+        self.assertIn("if (!renewed && renewToken()) return api(path, options, true);", source)
+        self.assertNotIn("fetch('/api/session'", source)
+        self.assertNotIn('token', self.get_json('/api/session'))
         other = HeadlessServer(self.app)
         self.assertNotEqual(other.token, self.server.token)
         self.assertNotEqual(other.session, self.server.session)

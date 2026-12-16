@@ -12,6 +12,12 @@ check.
 
 Now the session is a cookie that only a link the app opens hands out; the
 page never carries the token; uploads are loopback only.
+
+The review of 2026-12-16: that cookie alone read every route and fetched the
+token from /api/session, and a browser sends a cookie to every port on
+127.0.0.1, so any other local server the owner's browser visited held the
+whole session. Now every route needs the token as well, and the token comes
+only from the page a link answers with, once.
 """
 
 import json
@@ -36,10 +42,13 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def fetch(url, cookie=None):
+def fetch(url, cookie=None, token=None):
     """(status, headers, body) without following a redirect, as another program would."""
     opener = urllib.request.build_opener(_NoRedirect)
-    request = urllib.request.Request(url, headers={'Cookie': cookie} if cookie else {})
+    headers = {'Cookie': cookie} if cookie else {}
+    if token:
+        headers['X-NetSentinel-Token'] = token
+    request = urllib.request.Request(url, headers=headers)
     try:
         with opener.open(request, timeout=5) as r:
             return r.status, dict(r.headers), r.read().decode()
@@ -83,7 +92,8 @@ class TestAnotherProgram(_ApiTestCase):
         self.assertEqual(fetch(self.base + '/open')[0], 403)
 
     def test_health_metrics_and_the_scripts_need_no_session(self):
-        for path in ('/health', '/api/metrics', '/static/app.js', '/static/style.css'):
+        for path in ('/health', '/api/metrics', '/static/app.js', '/static/open.js',
+                     '/static/style.css'):
             with self.subTest(path=path):
                 self.assertEqual(fetch(self.base + path)[0], 200)
 
@@ -91,20 +101,35 @@ class TestAnotherProgram(_ApiTestCase):
 class TestALinkFromTheApp(_ApiTestCase):
 
     def open(self, url):
-        status, headers, _ = fetch(url)
-        self.assertEqual(status, 303)
-        cookie = headers['Set-Cookie']
-        return headers['Location'], cookie
+        """(the link's page, the cookie it set), as the browser gets them."""
+        status, headers, body = fetch(url)
+        self.assertEqual(status, 200)
+        return body, headers['Set-Cookie']
 
-    def test_it_sets_a_strict_http_only_session_and_goes_to_the_page(self):
-        location, cookie = self.open(self.server.open_url('#audit'))
-        self.assertEqual(location, '/')          # the link's #audit is kept by the browser
+    def test_it_sets_a_strict_http_only_session_and_hands_its_page_the_token(self):
+        body, cookie = self.open(self.server.open_url('#audit'))
         self.assertIn('HttpOnly', cookie)
         self.assertIn('SameSite=Strict', cookie)
+        # The link's page carries the token for its script, which goes on to /
+        # keeping the link's #audit.
+        self.assertIn(f'<meta name="netsentinel-token" content="{self.server.token}">', body)
+        self.assertIn('<script src="/static/open.js"', body)
         session = cookie.split(';')[0]
         self.assertEqual(fetch(self.base + '/', session)[0], 200)
-        token = json.loads(fetch(self.base + '/api/session', session)[2])['token']
-        self.assertEqual(token, self.server.token)
+        status, _, answer = fetch(self.base + '/api/session', session, self.server.token)
+        self.assertEqual((status, json.loads(answer)), (200, {'controls': True}))
+
+    def test_the_links_script_keeps_the_token_and_opens_the_dashboard(self):
+        from src import headless
+        with open(os.path.join(headless.WEBUI_DIR, 'open.js'), encoding='utf-8') as f:
+            script = f.read()
+        self.assertIn("localStorage.setItem('netsentinel-token'", script)
+        self.assertIn("location.replace('/' + location.hash)", script)
+        with open(os.path.join(headless.WEBUI_DIR, 'app.js'), encoding='utf-8') as f:
+            page = f.read()
+        self.assertIn("localStorage.getItem('netsentinel-token')", page)
+        # Sent with every request, not only POSTs.
+        self.assertIn("{ 'X-NetSentinel-Token': token }", page)
 
     def test_a_link_works_once(self):
         url = self.server.open_url()
@@ -162,6 +187,83 @@ class TestALinkFromTheApp(_ApiTestCase):
             self.assertEqual(headless.run_headless(_App(), port=0), 0)
         self.assertIn('/open?key=', out.getvalue())
         self.assertFalse(any('key=' in line for line in logs.output))
+
+
+class TestTheCookieAloneIsNotASession(_ApiTestCase):
+    """
+    What another server on 127.0.0.1 holds once the owner's browser has visited
+    it: the cookie, which browsers send to every port of an address.
+    """
+
+    @property
+    def cookie(self):
+        from src.headless import SESSION_COOKIE
+        return f'{SESSION_COOKIE}={self.server.session}'
+
+    def test_it_reads_no_data(self):
+        from src.headless import TOKEN_REFUSED
+        for path in ('/api/alerts', '/api/overview', '/api/exposures', '/api/devices',
+                     '/api/status', '/status.txt', '/api/unifi-logs/devices', '/api/session'):
+            with self.subTest(path=path):
+                status, _, body = fetch(self.base + path, self.cookie)
+                self.assertEqual(status, 403)
+                self.assertEqual(json.loads(body)['error'], TOKEN_REFUSED)
+                self.assertNotIn(self.server.token, body)
+
+    def test_nothing_it_can_fetch_carries_the_token(self):
+        for path in ('/', '/static/app.js', '/static/open.js', '/health', '/api/metrics'):
+            with self.subTest(path=path):
+                self.assertNotIn(self.server.token, fetch(self.base + path, self.cookie)[2])
+        # And a used link answers nothing again.
+        url = self.server.open_url()
+        fetch(url)
+        status, _, body = fetch(url, self.cookie)
+        self.assertEqual(status, 403)
+        self.assertNotIn(self.server.token, body)
+
+    def test_it_uses_no_control_and_gets_no_ticket(self):
+        for path in ('/api/monitoring/stop', '/api/alerts/ack-all', '/api/ticket'):
+            with self.subTest(path=path):
+                status, _ = self.post(path, token='')
+                self.assertEqual(status, 403)
+        self.assertTrue(self.app.capture_engine.is_running)
+
+    def test_the_token_alone_is_not_one_either(self):
+        self.assertEqual(fetch(self.base + '/api/alerts', token=self.server.token)[0], 401)
+
+    def test_with_both_the_page_reads_and_controls(self):
+        self.assertEqual(fetch(self.base + '/api/alerts', self.cookie, self.server.token)[0], 200)
+        self.assertEqual(self.post('/api/alerts/ack-all')[0], 200)
+
+
+class TestDownloadTickets(_ApiTestCase):
+    """A download the browser makes by address cannot send the token header."""
+
+    @property
+    def cookie(self):
+        from src.headless import SESSION_COOKIE
+        return f'{SESSION_COOKIE}={self.server.session}'
+
+    def ticket(self):
+        status, body = self.post('/api/ticket')
+        self.assertEqual(status, 200)
+        return json.loads(body)['ticket']
+
+    def test_a_ticket_stands_in_for_the_token_once(self):
+        url = f'{self.base}/api/alerts?ticket={self.ticket()}'
+        self.assertEqual(fetch(url, self.cookie)[0], 200)
+        self.assertEqual(fetch(url, self.cookie)[0], 403)
+
+    def test_it_still_needs_the_cookie(self):
+        self.assertEqual(fetch(f'{self.base}/api/alerts?ticket={self.ticket()}')[0], 401)
+
+    def test_a_made_up_or_old_ticket_is_refused(self):
+        from src import headless
+        self.assertEqual(fetch(self.base + '/api/alerts?ticket=guess', self.cookie)[0], 403)
+        url = f'{self.base}/api/alerts?ticket={self.ticket()}'
+        later = time.monotonic() + headless.TICKET_SECONDS + 1
+        with mock.patch.object(headless.time, 'monotonic', return_value=later):
+            self.assertEqual(fetch(url, self.cookie)[0], 403)
 
 
 class TestOffLoopback(_ApiTestCase):

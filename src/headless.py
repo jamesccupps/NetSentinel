@@ -18,25 +18,31 @@ A sensor that can be reconfigured over the network is a liability, and the
 failure modes of getting authentication wrong are worse than the inconvenience
 of editing config.json.
 
-**A session only from the app.** The page, every /api/ route but /health and
-/api/metrics, and every POST need the session cookie, and the only way to get it
-is a link NetSentinel itself opens: the desktop window's and the tray's Open in
-Browser make a one-time /open?key= link, and headless mode prints one to its
-console (never the log). The page used to carry the token, so any program on
-this PC, of any account and without rights, could fetch it and use the controls
-of a process running as Administrator (outside review, 2026-11-14, N1). The
-cookie is HttpOnly and SameSite=Strict, per process: after a restart, open the
-dashboard from NetSentinel again. /health is a liveness probe; /api/metrics is
-counters only, for a Prometheus scraper that cannot hold a cookie.
+**A session only from the app.** The page needs the session cookie, and every
+/api/ route but /health and /api/metrics, and every POST, need the cookie and
+the token. The only way to get either is a link NetSentinel itself opens: the
+desktop window's and the tray's Open in Browser make a one-time /open?key=
+link, and headless mode prints one to its console (never the log). The page
+used to carry the token, so any program on this PC, of any account and without
+rights, could fetch it and use the controls of a process running as
+Administrator (outside review, 2026-11-14, N1). Then the cookie alone read
+every route and fetched the token, and a browser sends a cookie to every port
+on 127.0.0.1: any other local server the owner's browser visited got the
+session (review, 2026-12-16). Now the link's own page, answered once, carries
+the token; its script keeps it in the browser's storage for this address and
+port, which another port's pages cannot read, and the dashboard sends it as a
+header with every request. The cookie is HttpOnly and SameSite=Strict; both are
+per process: after a restart, open the dashboard from NetSentinel again.
+/health is a liveness probe; /api/metrics is counters only, for a Prometheus
+scraper that holds neither.
 
 **Controls on loopback only.** A POST can, only while the server is bound to a
 loopback address, upload files to be scanned, start or stop monitoring,
 acknowledge alerts, record verdicts, build a review bundle, run a network audit
 and edit the scan ignore list. Turning audits on, like every other setting, stays
-in the desktop app. Every POST needs, besides the cookie, the token the page
-reads from /api/session: a custom header no other site can send without a CORS
-preflight this server never answers. Bound to anything else, the controls and
-uploads are refused.
+in the desktop app. The token travels in a custom header no other site can
+send without a CORS preflight this server never answers. Bound to anything
+else, the controls and uploads are refused.
 
 **Only its own name.** Requests whose Host header is not a loopback name are
 refused while bound to loopback, which stops DNS rebinding from turning a
@@ -52,9 +58,11 @@ bad trade.
 
 Endpoints
 ---------
-    GET /open?key=        a link the app opened: sets the session, goes to /
-    GET /                 the dashboard (with the session; else how to open it)
-    GET /api/session      the token for the page's POSTs
+    GET /open?key=        a link the app opened: sets the cookie, hands its page
+                          the token, goes to /
+    GET /                 the dashboard (with the cookie; else how to open it)
+    GET /api/session      whether the session is good, and has controls
+    POST /api/ticket      a ticket for one download made by address (?ticket=)
     GET /status.txt       human-readable status summary
     GET /health           liveness, for a supervisor or container probe
     GET /api/overview     what the dashboard's overview shows
@@ -96,15 +104,21 @@ from src import presentation, shutdown, __version__
 WEBUI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'webui')
 STATIC_FILES = {
     '/static/app.js': ('app.js', 'application/javascript; charset=utf-8'),
+    '/static/open.js': ('open.js', 'application/javascript; charset=utf-8'),
     '/static/style.css': ('style.css', 'text/css; charset=utf-8'),
 }
 LOOPBACK_NAMES = {'127.0.0.1', 'localhost', '::1'}
 DASHBOARD_CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; "
                  "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
                  "base-uri 'none'; form-action 'none'")
-# The dashboard knows these words: on them it fetches the page again for the new
-# token, since a page open across a restart holds the old process's one.
+# The dashboard knows these words: on them it looks for a newer token (another
+# tab may have been opened from the app since) and else says to open it again,
+# since a page open across a restart holds the old process's one.
 TOKEN_REFUSED = 'missing or wrong token'
+TOKEN_HEADER = 'X-NetSentinel-Token'
+# A download the browser makes by going to an address cannot carry the header:
+# it carries a ticket the page asked for instead, good for one request.
+TICKET_SECONDS = 60
 # And on these, that the page has no session: it says to open it from the app.
 SESSION_REFUSED = 'no dashboard session'
 SESSION_COOKIE = 'netsentinel_session'
@@ -225,6 +239,10 @@ class _Handler(BaseHTTPRequestHandler):
         return morsel is not None and hmac.compare_digest(
             morsel.value.encode(), self.server.netsentinel_session.encode())
 
+    def _has_token(self):
+        token = self.headers.get(TOKEN_HEADER) or ''
+        return hmac.compare_digest(token.encode(), self.server.netsentinel_token.encode())
+
     def do_GET(self):
         if not self._host_allowed():
             return
@@ -234,9 +252,13 @@ class _Handler(BaseHTTPRequestHandler):
             if self.server.netsentinel_redeem(key):
                 cookie = (f'{SESSION_COOKIE}={self.server.netsentinel_session}; '
                           'HttpOnly; SameSite=Strict; Path=/')
-                # Location without a fragment keeps the link's (#audit).
-                self._send_bytes(b'', 'text/plain', 303,
-                                 {'Location': '/', 'Set-Cookie': cookie})
+                # The link's own page: it carries the token, its script keeps
+                # it and goes on to / (with the link's #audit).
+                self._send_bytes(self.server.netsentinel_opened_page(),
+                                 'text/html; charset=utf-8', 200,
+                                 {'Set-Cookie': cookie,
+                                  'Content-Security-Policy': DASHBOARD_CSP,
+                                  'Referrer-Policy': 'no-referrer'})
             else:
                 self._send_bytes(self.server.netsentinel_locked_page(), 'text/html; charset=utf-8',
                                  403, {'Content-Security-Policy': DASHBOARD_CSP})
@@ -255,11 +277,19 @@ class _Handler(BaseHTTPRequestHandler):
         if route is None:
             self._send_json({'error': 'not found', 'path': parsed.path}, status=404)
             return
-        if not session and parsed.path not in OPEN_ROUTES:
-            self._send_json({'error': SESSION_REFUSED}, status=401)
-            return
+        params = parse_qs(parsed.query)
+        if parsed.path not in OPEN_ROUTES:
+            if not session:
+                self._send_json({'error': SESSION_REFUSED}, status=401)
+                return
+            # The cookie alone is not enough: a browser sends it to every port
+            # on this address, so any other local server the owner's browser
+            # visits holds it. The token never leaves this address and port.
+            if not self._has_token() and not self.server.netsentinel_ticket(
+                    (params.get('ticket') or [''])[0]):
+                self._send_json({'error': TOKEN_REFUSED}, status=403)
+                return
         try:
-            params = parse_qs(parsed.query)
             body, content_type = route(params)
         except Exception as e:
             status = getattr(e, 'status', 500)
@@ -290,8 +320,7 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._has_session():
             self._send_json({'error': SESSION_REFUSED}, status=401)
             return
-        token = self.headers.get('X-NetSentinel-Token') or ''
-        if not hmac.compare_digest(token.encode(), self.server.netsentinel_token.encode()):
+        if not self._has_token():
             self._send_json({'error': TOKEN_REFUSED}, status=403)
             return
         origin = self.headers.get('Origin')
@@ -378,11 +407,14 @@ class HeadlessServer:
         self._httpd = None
         self._thread = None
         self.started_at = time.time()
-        # Per process. The page reads the token from /api/session, which needs
-        # the session cookie, which only a link from open_url() hands out.
+        # Per process, and both only from a link open_url() hands out: the
+        # cookie, which the browser sends by itself, and the token, which the
+        # link's page gives the browser to keep for this address and port and
+        # the dashboard sends as a header. Every route needs both.
         self.token = secrets.token_urlsafe(24)
         self.session = secrets.token_urlsafe(32)
         self._open_keys = {}               # key -> expiry, or None: reusable
+        self._tickets = {}                 # ticket -> expiry
         self._open_lock = threading.Lock()
         self._scans = None
 
@@ -407,6 +439,7 @@ class HeadlessServer:
             '/api/unifi-logs/export': self._route_syslog_export,
         }
         self.post_routes = {
+            '/api/ticket': self._post_ticket,
             '/api/scan/new': self._post_scan_new,
             '/api/scan/upload': self._post_scan_upload,
             '/api/scan/upload-batch': self._post_scan_upload_batch,
@@ -456,6 +489,42 @@ class HeadlessServer:
                     return expires > time.monotonic()
         return False
 
+    def _post_ticket(self, params, rfile, length):
+        """A ticket for one download the browser makes by address (see TICKET_SECONDS)."""
+        ticket = secrets.token_urlsafe(24)
+        now = time.monotonic()
+        with self._open_lock:
+            self._tickets = {t: e for t, e in self._tickets.items() if e > now}
+            self._tickets[ticket] = now + TICKET_SECONDS
+        return {'ticket': ticket}, 200
+
+    def _redeem_ticket(self, ticket):
+        if not ticket:
+            return False
+        with self._open_lock:
+            for known, expires in list(self._tickets.items()):
+                if hmac.compare_digest(known.encode(), ticket.encode()):
+                    del self._tickets[known]
+                    return expires > time.monotonic()
+        return False
+
+    def _opened_page(self):
+        """
+        What a link from the app answers with, once: the token, for its script
+        (static/open.js) to keep where only this address and port can read it.
+        The dashboard page itself never carries it.
+        """
+        return (
+            '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            f'<meta name="netsentinel-token" content="{self.token}">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            '<title>NetSentinel Dashboard</title>'
+            '<link rel="stylesheet" href="/static/style.css">'
+            '<script src="/static/open.js" defer></script></head>'
+            '<body><main class="locked"><h1>Opening the dashboard...</h1>'
+            '<noscript><p>The dashboard needs JavaScript.</p></noscript>'
+            '</main></body></html>').encode('utf-8')
+
     def _locked_page(self):
         """What / shows without a session: how to open it, and nothing else."""
         return (
@@ -502,6 +571,8 @@ class HeadlessServer:
         self._httpd.netsentinel_token = self.token
         self._httpd.netsentinel_session = self.session
         self._httpd.netsentinel_redeem = self._redeem
+        self._httpd.netsentinel_ticket = self._redeem_ticket
+        self._httpd.netsentinel_opened_page = self._opened_page
         self._httpd.netsentinel_locked_page = self._locked_page
         self._httpd.netsentinel_allowed_hosts = (
             LOOPBACK_NAMES if self.host in LOOPBACK_NAMES else None)
@@ -549,8 +620,9 @@ class HeadlessServer:
             return f.read(), entry[1], {}
 
     def _route_session(self, params):
-        """The token for the page's POSTs; reached only with the session cookie."""
-        return {'token': self.token, 'controls': self.controls_allowed}, 'application/json'
+        """Whether this page's session is good, and whether it has controls. It
+        used to hand the token to anything holding the cookie."""
+        return {'controls': self.controls_allowed}, 'application/json'
 
     def _network_rows(self):
         """This network's rows (NetSentinelApp.network_rows); none rather than no overview."""
