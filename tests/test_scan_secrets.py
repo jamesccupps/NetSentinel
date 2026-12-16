@@ -361,6 +361,103 @@ class TestSecretShapes(unittest.TestCase):
         self.assertNotIn(b, json.dumps(r))
 
 
+class TestMoreSecretFormats(unittest.TestCase):
+    """Passwords written without ':' or '=' before them: PHP, credential
+    files, command lines, SQL, network device configs, and password hashes."""
+
+    def found(self, text, kind='password', name='notes.txt', secret=None):
+        r = scan(text, name)
+        self.assertIn(kind, kinds(r), text)
+        if secret is not None:
+            self.assertNotIn(secret, json.dumps(r))      # masked wherever it goes
+        return r
+
+    def quiet(self, text, name='notes.txt'):
+        r = scan(text, name)
+        self.assertEqual([s for s in r['secrets'] if s['kind'] in ('password', 'password_hash')],
+                         [], text)
+
+    def test_php(self):
+        pw = rand(14, seed='php')
+        self.found(f"define('DB_PASSWORD', '{pw}');\n", secret=pw)
+        self.found(f'define( "SMTP_PASS", "{pw}" );\n', secret=pw)
+        self.found(f"$config = ['host' => 'db', 'password' => '{pw}'];\n", secret=pw)
+        self.found(f"  :password => \"{pw}\",\n", secret=pw)
+        for text in ("define('DB_PASSWORD', '');\n", "define('DB_PASSWORD', getenv('DB_PASS'));\n",
+                     "define('AUTH_KEY', 'put your unique phrase here');\n",
+                     "'password' => 'required|string|min:8|confirmed',\n",
+                     "'password' => 'The provided password is incorrect.',\n",
+                     "'password' => $request->password,\n", "'password' => '{{ password }}',\n",
+                     "'password' => '<password>',\n"):
+            with self.subTest(text=text):
+                self.quiet(text)
+
+    def test_netrc_and_pgpass(self):
+        pw = rand(12, seed='netrc')
+        self.found(f'machine ftp.example.com login deploy password {pw}\n', secret=pw)
+        self.found(f'machine git.example.com\n  login deploy\n  password {pw}\n', name='.netrc', secret=pw)
+        self.found(f'db.example.com:5432:app:appuser:{pw}\n', name='.pgpass', secret=pw)
+        self.found(f'*:*:*:report:{pw}\n', name='pgpass.conf', secret=pw)
+        self.quiet('machine ftp.example.com login deploy password <password>\n')
+        self.quiet('machine git.example.com\n  login deploy\n  password $TOKEN\n', name='.netrc')
+        self.quiet('# hostname:port:database:username:password\n', name='.pgpass')
+        # outside a .pgpass, a line of colons is something else (/etc/passwd, a log)
+        self.quiet(f'db.example.com:5432:app:appuser:{pw}\n')
+
+    def test_command_lines(self):
+        pw = rand(12, seed='cli')
+        self.found(f'mysqldump --user backup --password {pw} shop > shop.sql\n', secret=pw)
+        self.found(f"sshpass -p '{pw}' ssh admin@192.0.2.10\n", secret=pw)
+        self.found(f'sshpass -p{pw} scp a.txt admin@192.0.2.10:\n', secret=pw)
+        self.found(f'curl -u admin:{pw} https://nas.example.com/api/status\n', secret=pw)
+        self.found(f'curl -s --user "admin:{pw}" -X POST https://nas.example.com/api\n', secret=pw)
+        for text in ('mysqldump --password $DB_PASS shop\n', 'tool --password <password>\n',
+                     'tool --password-file /etc/tool/pw\n', 'tool --password --verbose\n',
+                     'use the --username and --password options instead\n',
+                     'sshpass -p "$SSHPASS" ssh admin@192.0.2.10\n',
+                     'docker run -u 1000:1000 -v /data:/data example/app\n',
+                     'curl -u "$USER:$PASS" https://nas.example.com/\n'):
+            with self.subTest(text=text):
+                self.quiet(text)
+
+    def test_sql(self):
+        pw = rand(12, seed='sql')
+        self.found(f"CREATE USER 'app'@'%' IDENTIFIED BY '{pw}';\n", secret=pw)
+        self.found(f"ALTER USER app IDENTIFIED WITH caching_sha2_password BY '{pw}';\n", secret=pw)
+        self.found("GRANT ALL ON *.* TO 'old'@'localhost' IDENTIFIED BY PASSWORD "
+                   f"'*{rand(40, HEX, 'my').upper()}';\n", kind='password_hash')
+        self.quiet("ALTER USER app IDENTIFIED BY '';\n")
+        self.quiet("Load the dynamic library identified by 'name'.\n")
+        self.quiet("CREATE USER app IDENTIFIED BY '<password>';\n")
+
+    def test_network_device_configs(self):
+        pw = rand(12, seed='ios')
+        md5 = '$1$' + rand(4, seed='s') + '$' + rand(22, ALNUM + './', 'h')
+        self.found(f'enable secret 0 {pw}\n', secret=pw)
+        self.found(f'enable secret 5 {md5}\n', kind='password_hash', secret=md5[8:])
+        self.found(f'username admin privilege 15 secret {pw}\n', secret=pw)
+        self.found(f'username backup password 7 {rand(16, "0123456789ABCDEF", "t7")}\n')
+        self.found(f'line vty 0 4\n password 7 {rand(16, "0123456789ABCDEF", "v7")}\n')
+        self.found(f'snmp-server community {pw} RO\n', secret=pw)
+        self.found(f'crypto isakmp key {pw} address 192.0.2.1\n', secret=pw)
+        self.found(f'tunnel-group 192.0.2.1 ipsec-attributes\n ikev1 pre-shared-key {pw}\n', secret=pw)
+        self.found(f' pre-shared-key address 192.0.2.1 key {pw}\n', secret=pw)
+        for text in ('snmp-server community public RO\n', 'enable secret <password>\n',
+                     'snmp-server community ******** RW\n'):
+            with self.subTest(text=text):
+                self.quiet(text)
+
+    def test_password_hashes_are_a_lower_severity(self):
+        apr = '$apr1$' + rand(8, ALNUM, 'a') + '$' + rand(22, ALNUM + './', 'b')
+        sha512 = '$6$' + rand(16, ALNUM, 'c') + '$' + rand(86, ALNUM + './', 'd')
+        r = self.found(f'admin:{apr}\n', kind='password_hash', name='.htpasswd', secret=apr[10:])
+        self.assertEqual(r['secrets'][0]['severity'], 'MEDIUM')
+        self.found(f'root:{sha512}:19700:0:99999:7:::\n', kind='password_hash', name='shadow',
+                   secret=sha512[10:])
+        self.quiet('root:*:19700:0:99999:7:::\ndaemon:!:19700::::::\n', name='shadow')
+        self.quiet('root:x:0:0:root:/root:/bin/bash\n', name='passwd')
+
+
 class TestWindowsLeaks(unittest.TestCase):
 
     def test_unattend_passwords_are_decoded_then_masked(self):
@@ -613,6 +710,10 @@ class TestHostileText(unittest.TestCase):
         'powershell -', 'pwsh ', 'certutil ', 'regsvr32 ', 'rundll32 ', 'bitsadmin ', 'set-mppreference ',
         'i' 'ex ', '| i' 'ex', 'invoke-' 'expression', '.download' 'string(', 'mshta ', '-enc AAAA', '-e ',
         '<EventID', '<Data Name="a">',
+        "define('a_pass', ", "'password' => '", 'machine a ', 'machine a login a ', '--password ',
+        'sshpass -p ', '-u a:', 'curl -u a:', 'identified by ', 'identified with a by ',
+        'enable secret ', 'username a ', 'username a privilege 1 ', 'snmp-server community ',
+        'pre-shared-key ', 'pre-shared-key address a ', 'crypto isakmp key ', 'a:$6$', 'a:a:',
     ]
 
     @staticmethod

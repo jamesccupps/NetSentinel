@@ -125,11 +125,56 @@ _PASSWORD_CAMEL = re.compile(
 _SECURESTRING = re.compile(r'(?i)convertto-securestring\s+(?:-string\s+)?["\']([^"\'\r\n]{4,128})["\']'
                            r'\s+-asplaintext')
 _NET_USER = re.compile(r'(?i)\bnet(?:\.exe)?\s+user\s+\S{1,64}\s+([^\s*/][^\s]{3,127})\s+/add\b')
+# Passwords written with no ':' or '=' before them.
+_QUOTED = r'''(?:'([^'\r\n]{4,128})'|"([^"\r\n]{4,128})")'''
+_PHP_DEFINE = re.compile(
+    r'''(?i)\bdefine\s*\(\s*['"]([A-Z0-9_]{0,40}(?:PASS(?:WORD|WD)?|PWD|SECRET|TOKEN|AUTH_KEY|'''
+    r'''API_KEY|SALT)[A-Z0-9_]{0,20})['"]\s*,\s*''' + _QUOTED)
+# 'password' => '...' in PHP, :password => '...' in Ruby and Perl
+_PASSWORD_ARROW = re.compile(
+    r'''(?i)(?<![A-Za-z0-9])((?:[A-Za-z0-9]{1,40}[_.-]){0,3}(?:pass(?:word|wd|phrase)?|pwd|secret|'''
+    r'''api[_-]?key|auth[_-]?token|access[_-]?token|client[_-]?secret))['"]?[ \t]*=>[ \t]*''' + _QUOTED)
+_NETRC_LINE = re.compile(r'(?im)^[ \t]*(?:machine[ \t]+\S{1,253}|default)'
+                         r'(?:[ \t]+(?:login|account)[ \t]+\S{1,128}){0,2}[ \t]+password[ \t]+(\S{1,128})')
+_NETRC_PASSWORD = re.compile(r'(?<!\S)password[ \t\r\n]+(\S{1,128})')
+_PGPASS_LINE = re.compile(r'(?m)^(?!#)(?:(?:[^:\n\\]|\\.){0,253}:){4}((?:[^\r\n\\]|\\.){1,128})')
+_CLI_PASSWORD = re.compile(r'(?i)(?<![\w-])--(?:[a-z]{1,20}-)?pass(?:word)?[ \t]+(?!-)' + _VALUE)
+_SSHPASS = re.compile(r'(?i)\bsshpass[ \t]+-p[ \t]*' + _VALUE)
+# -u user:password, counted only on a curl command line (_noise_key):
+# docker's -u 1000:1000 is a user and a group
+_CURL_USER = re.compile(r'''(?<![\w-])(?:-u|--user)[ \t]+["']?[^\s:"'@]{1,64}:([^\s"']{4,128})''')
+_SQL_IDENTIFIED = re.compile(r'(?i)\bidentified[ \t\r\n]+(?:with[ \t]+\w{1,40}[ \t]+)?by[ \t\r\n]+'
+                             + _QUOTED)
+_SQL_ACCOUNT = re.compile(r'(?i)\b(?:user|role|login|grant)\b')
+_SQL_HASH = re.compile(r'''(?i)\bidentified[ \t]+(?:by[ \t]+password|with[ \t]+\w{1,40}[ \t]+as)'''
+                       r'''[ \t]+'([^'\r\n]{8,200})'(?!')''')
+# Cisco-style device configs. Type 5, 8 and 9 secrets are one-way hashes;
+# type 7 is a reversible scramble, as good as the password itself.
+_IOS_LOGIN = (r'(?im)^[ \t]*(?:enable[ \t]+(?:secret|password)|username[ \t]+\S{1,64}'
+              r'(?:[ \t]+privilege[ \t]+\d{1,2})?[ \t]+(?:secret|password))(?:[ \t]+level[ \t]+\d{1,2})?')
+_IOS_HASH = re.compile(_IOS_LOGIN + r'[ \t]+[589][ \t]+(\S{8,200})[ \t]*\r?$')
+_IOS_PASSWORD = re.compile(_IOS_LOGIN + r'(?:[ \t]+[07])?[ \t]+(\S{3,128})[ \t]*\r?$')
+_IOS_LINE_PASSWORD = re.compile(r'(?im)^[ \t]*password[ \t]+7[ \t]+([0-9A-F]{4,128})[ \t]*\r?$')
+_SNMP_COMMUNITY = re.compile(r'(?im)^[ \t]*snmp-server[ \t]+community[ \t]+(?:[07][ \t]+)?(\S{3,128})')
+_PRESHARED_KEY = re.compile(
+    r'(?im)(?<![\w-])(?:pre-shared-key[ \t]+(?:(?:local|remote)[ \t]+|(?:address|hostname)[ \t]+'
+    r'\S{1,253}[ \t]+(?:\S{1,64}[ \t]+)?key[ \t]+)?|crypto[ \t]+isakmp[ \t]+key[ \t]+)'
+    r'(?:[0-9][ \t]+)?(\S{3,128})(?:[ \t]+(?:address|hostname)[ \t]+\S{1,253})?[ \t]*\r?$')
+# htpasswd and /etc/shadow lines, and the like
+_PASSWORD_HASH_LINE = re.compile(
+    r'(?m)^[A-Za-z0-9_.@-]{1,64}:((?:\$(?:apr1|1|2[abxy]|5|6|7|y|gy)\$|\{S?SHA\})[^:\s]{16,300})'
+    r'(?=:|[ \t]*\r?$)')
 _NOISE_WORDS = frozenset('''
 page next prev previous continuation cursor csrf xsrf sync cancel max min num count show hide
 toggle label placeholder hint policy expiry expires length type format field input regex
 pattern validation required file path name public publishable
 '''.split())
+
+# 'password' => 'The provided password is incorrect.' (a translation) and
+# 'password' => 'required|min:8' (a validation rule) are not passwords.
+_PROSE = re.compile(r"[A-Za-z][A-Za-z ,.'!?:()-]*")
+_RULE_LIST = re.compile(r'(?:required|nullable|sometimes|confirmed|bail|string)(?:\|.*)?|'
+                        r'[a-z_]+(?::[^|]*)?(?:\|[a-z_]+(?::[^|]*)?)+')
 
 _PLACEHOLDERS = re.compile(r'^(?:\*+|x+|\.+|none|null|nil|true|false|undefined|password|'
                            r'secret|changeme_?later|your[_-]?\w*|<[^>]*>|\$.*|%\w+%|'
@@ -194,6 +239,20 @@ _GENERIC = [
     ('password', 'Password in a script', 'HIGH', _NET_USER, 1),
     ('password', 'Password or secret in a setting', 'HIGH', _PASSWORD_SETTING, (2, 3, 4)),
     ('password', 'Password or secret in a setting', 'HIGH', _PASSWORD_CAMEL, (2, 3, 4)),
+    ('password', 'Password or secret in a setting', 'HIGH', _PHP_DEFINE, (2, 3)),
+    ('password', 'Password or secret in a setting', 'HIGH', _PASSWORD_ARROW, (2, 3)),
+    ('password', 'Password in a .netrc line', 'HIGH', _NETRC_LINE, 1),
+    ('password', 'Password on a command line', 'HIGH', _CLI_PASSWORD, (1, 2, 3)),
+    ('password', 'Password on a command line', 'HIGH', _SSHPASS, (1, 2, 3)),
+    ('password', 'Password on a command line', 'HIGH', _CURL_USER, 1),
+    ('password_hash', 'Password hash', 'MEDIUM', _SQL_HASH, 1),
+    ('password', 'Password in SQL', 'HIGH', _SQL_IDENTIFIED, (1, 2)),
+    ('password_hash', 'Password hash (device config)', 'MEDIUM', _IOS_HASH, 1),
+    ('password', 'Password in a device config', 'HIGH', _IOS_PASSWORD, 1),
+    ('password', 'Password in a device config', 'HIGH', _IOS_LINE_PASSWORD, 1),
+    ('password', 'SNMP community string', 'HIGH', _SNMP_COMMUNITY, 1),
+    ('password', 'VPN pre-shared key', 'HIGH', _PRESHARED_KEY, 1),
+    ('password_hash', 'Password hash', 'MEDIUM', _PASSWORD_HASH_LINE, 1),
 ]
 
 _PII = [
@@ -226,6 +285,12 @@ _TRIGGERS.update({
     _SECURESTRING: ('-asplaintext',), _NET_USER: ('/add',),
     _PASSWORD_SETTING: ('pass', 'pwd', 'secret', 'token', 'key'),
     _PASSWORD_CAMEL: ('Pass', 'Secret', 'Key', 'Token'),
+    _PHP_DEFINE: ('define',), _PASSWORD_ARROW: ('=>',), _NETRC_LINE: ('password',),
+    _CLI_PASSWORD: ('--',), _SSHPASS: ('sshpass',), _CURL_USER: ('-u', '--user'),
+    _SQL_IDENTIFIED: ('identified',), _SQL_HASH: ('identified',),
+    _IOS_HASH: ('enable', 'username'), _IOS_PASSWORD: ('enable', 'username'),
+    _IOS_LINE_PASSWORD: ('password',), _SNMP_COMMUNITY: ('snmp-server',),
+    _PRESHARED_KEY: ('pre-shared-key', 'isakmp'), _PASSWORD_HASH_LINE: ('$', '{SHA}', '{SSHA}'),
 })
 
 # ─── Structured secrets ─────────────────────────────────────────────────
@@ -1183,7 +1248,26 @@ class _TextScan:
 
     @staticmethod
     def _noise_key(m):
-        if m.re not in (_PASSWORD_SETTING, _PASSWORD_CAMEL):
+        if m.re in (_PHP_DEFINE, _PASSWORD_ARROW):
+            value = next(v for v in m.groups()[1:] if v is not None)
+            if (_PROSE.fullmatch(value) and value.count(' ') >= 2) or _RULE_LIST.fullmatch(value):
+                return True
+        elif m.re is _SNMP_COMMUNITY:
+            # the well-known defaults are an exposure, not a leaked secret
+            return m.group(1).lower() in ('public', 'private')
+        elif m.re is _CURL_USER:
+            text, at = m.string, m.start()
+            line = text[max(text.rfind('\n', max(0, at - 500), at) + 1, at - 500):at]
+            return 'curl' not in line.lower()
+        elif m.re is _CLI_PASSWORD:
+            # "the --username and --password options": prose about the flag
+            return m.group(3) is not None and m.group(3).isalpha() and m.group(3).islower()
+        elif m.re is _SQL_IDENTIFIED:
+            # "a library identified by 'name'" is prose; SQL names a user or role first
+            text, at = m.string, m.start()
+            statement = text[max(text.rfind(';', max(0, at - 300), at) + 1, at - 300):at]
+            return _SQL_ACCOUNT.search(statement) is None
+        if m.re not in (_PASSWORD_SETTING, _PASSWORD_CAMEL, _PASSWORD_ARROW):
             return False
         words = _key_words(m.group(1))
         value = next(v for v in m.groups()[1:] if v is not None).lower()
@@ -1238,6 +1322,21 @@ class _TextScan:
                                 m.start(1), m.end(1), m.group(1))
         if _env_file(self.name):
             self._env_values()
+        self._credential_files()
+
+    def _credential_files(self):
+        """.netrc and .pgpass, whose lines are credentials by where they are."""
+        base = os.path.basename(self.name.replace('\\', '/')).lower()
+        if base in ('.netrc', '_netrc'):
+            pattern, label = _NETRC_PASSWORD, 'Password in a .netrc file'
+        elif base in ('.pgpass', 'pgpass.conf'):
+            pattern, label = _PGPASS_LINE, 'Password in a .pgpass file'
+        else:
+            return
+        for m in pattern.finditer(self.text):
+            value = m.group(1)
+            if len(value) >= 4 and not _PLACEHOLDERS.match(value):
+                self.add_secret('password', label, 'HIGH', m.start(1), m.end(1), value)
 
     def _xml_passwords(self):
         text = self.text
