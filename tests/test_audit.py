@@ -280,8 +280,7 @@ class TestScope(RunCase):
             audit.start_audit(NET, prober=prober, interfaces=IFACES,
                               config=FakeConfig(enabled=False), store_dir=self.store)
         self.assertEqual(prober.calls, [])
-        report = self.audit(prober, config=FakeConfig(enabled=False), require_enabled=False)
-        self.assertTrue(report['complete'])
+        self.assertTrue(self.audit(prober)['complete'])
 
     def test_a_scoped_ipv6_network_is_refused(self):
         # the scope rode into the saved record's file name, and a scope of
@@ -1254,12 +1253,26 @@ class TestLocalNetworks(unittest.TestCase):
 # ══════════════════════════════════════════════════════════════════════
 class TestCli(RunCase):
 
-    def cli(self, *argv, prober=None):
+    def cli(self, *argv, prober=None, enabled=True):
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             code = audit.main(list(argv), prober=prober or FakeProber({}), interfaces=IFACES,
-                              config=FakeConfig(enabled=False), store_dir=self.store)
+                              config=FakeConfig(enabled=enabled), store_dir=self.store)
         return code, out.getvalue(), err.getvalue()
+
+    def test_refused_until_the_audit_is_turned_on(self):
+        # the owner's rule: off until audit.enabled, from the command line too
+        prober = FakeProber({'10.77.0.10': {'ports': {23: b'login:'}}})
+        code, out, err = self.cli('--network', NET, prober=prober, enabled=False)
+        self.assertEqual(code, 2)
+        self.assertEqual(prober.calls, [])
+        self.assertEqual(out, '')
+        self.assertIn('audit.enabled', err)
+        self.assertIn('"enabled": true', err)
+        self.assertEqual(os.listdir(self.store), [])
+        code, out, _ = self.cli('--list', enabled=False)    # sends nothing, so allowed
+        self.assertEqual(code, 0)
+        self.assertIn('10.77.0.0/24', out)
 
     def test_json_report(self):
         world = {'10.77.0.10': {'ports': {23: b'login:'}}}
@@ -1310,8 +1323,9 @@ class TestCli(RunCase):
         proc = subprocess.run([sys.executable, '-m', 'src.audit', '--network', '8.8.8.0/24'],
                               cwd=ROOT, env=env, capture_output=True, text=True,
                               encoding='utf-8', timeout=120)
+        # the tests' HOME has the default settings, where the audit is off
         self.assertEqual(proc.returncode, 2, proc.stderr)
-        self.assertIn('not a private network', proc.stderr)
+        self.assertIn('The network audit is off', proc.stderr)
 
 
 # ══════════════════════════════════════════════════════════════════════

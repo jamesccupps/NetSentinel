@@ -1910,8 +1910,7 @@ def _check_enabled(cfg):
 
 
 def run_audit(networks, *, gentle=False, ports=None, progress=None, cancel=None,
-              config=None, prober=None, interfaces=None, store_dir=None, save=True,
-              require_enabled=True):
+              config=None, prober=None, interfaces=None, store_dir=None, save=True):
     """
     Audit the given networks, one after another, and return the report.
 
@@ -1927,14 +1926,13 @@ def run_audit(networks, *, gentle=False, ports=None, progress=None, cancel=None,
               so the next diff compares against the last complete one.
 
     The rest are for the CLI and tests: config (anything with .get like Config),
-    prober (fake network), interfaces (fake psutil), store_dir, save, and
-    require_enabled (the CLI passes False: typing the command is the opt-in).
+    prober (fake network), interfaces (fake psutil), store_dir and save. The
+    audit is refused while audit.enabled is off, from every caller.
 
     Raises ScopeError, AuditDisabled or AuditBusy before sending anything.
     """
     cfg = config if config is not None else _load_config()
-    if require_enabled:
-        _check_enabled(cfg)
+    _check_enabled(cfg)
     ifaces = _normalise_interfaces(interfaces if interfaces is not None else _interface_addresses())
     nets = validate_networks(networks, ifaces)
     port_list = parse_ports(ports) if ports is not None else None
@@ -2098,8 +2096,7 @@ def start_audit(networks, **kwargs):
     cfg = kwargs.get('config')
     if cfg is None:
         cfg = kwargs['config'] = _load_config()
-    if kwargs.get('require_enabled', True):
-        _check_enabled(cfg)
+    _check_enabled(cfg)
     interfaces = kwargs.get('interfaces')
     validate_networks(networks, _normalise_interfaces(interfaces) if interfaces is not None else None)
     if kwargs.get('ports') is not None:
@@ -2231,6 +2228,16 @@ def main(argv=None, *, prober=None, interfaces=None, config=None, store_dir=None
     if not args.network:
         parser.error('give at least one --network (see --list for the choices)')
 
+    # Typing the command is not the opt-in: the owner's rule is that the audit
+    # is off until audit.enabled, wherever it is started from.
+    cfg = config if config is not None else _load_config()
+    try:
+        _check_enabled(cfg)
+    except AuditDisabled as exc:
+        print(f'audit: {exc} To use it from the command line, set "enabled": true in the '
+              f'"audit" section of {_config.CONFIG_FILE}.', file=sys.stderr)
+        return 2
+
     cancel = threading.Event()
     result = {}
     last_msg = {'m': None}
@@ -2244,8 +2251,8 @@ def main(argv=None, *, prober=None, interfaces=None, config=None, store_dir=None
         try:
             result['report'] = run_audit(
                 args.network, gentle=args.gentle, ports=args.ports, progress=progress,
-                cancel=cancel, config=config, prober=prober, interfaces=interfaces,
-                store_dir=store_dir, save=not args.no_save, require_enabled=False)
+                cancel=cancel, config=cfg, prober=prober, interfaces=interfaces,
+                store_dir=store_dir, save=not args.no_save)
         except Exception as exc:
             result['error'] = exc
 
