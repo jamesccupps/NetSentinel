@@ -432,6 +432,8 @@ class TestAConnectionToAListedAddress(unittest.TestCase):
                 self.assertEqual(verdict_of(alert), 'LIKELY_THREAT')
                 self.assertEqual(sev(alert), 'CRITICAL')
                 self.assertIn('LIKELY THREAT', alert.title)
+                self.assertNotIn('No action needed',
+                                 alert.evidence['verification']['recommendation'])
 
     def test_a_signed_browser_explains_nothing_about_the_connection(self):
         alert = self.open_connection('chrome.exe', SIGNED_GOOGLE, PROGRAM_FILES)
@@ -440,6 +442,7 @@ class TestAConnectionToAListedAddress(unittest.TestCase):
         self.assertEqual(alert.title, 'Active Connection to Threat Intel IP')
         self.assertIn('Google LLC', reasons(alert), 'who made it is still shown')
         self.assertIn('not where it should connect', reasons(alert))
+        self.assertNotIn('No action needed', alert.evidence['verification']['recommendation'])
 
     def test_an_unsigned_program_in_a_temp_folder_is_still_a_threat(self):
         alert = self.open_connection('svch0st.exe', NOT_SIGNED, TEMP)

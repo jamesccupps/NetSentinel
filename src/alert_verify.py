@@ -75,8 +75,9 @@ KNOWN_TRANSFER_SERVICES = {
     'fbcdn.net',
 }
 
-# Programs that move data for a living, trusted by name only when the process
-# verifier cannot look at their signature.
+# Programs that move data for a living, by name, for when the process verifier
+# cannot look at their signature. A name explains an upload and can offset what
+# counts against it; it never takes one to LOW (see _verify_data_exfil).
 KNOWN_TRANSFER_PROCESSES = {
     'onedrive.exe', 'dropbox.exe', 'googledrivesync.exe', 'icloudservices.exe',
     'steam.exe', 'steamwebhelper.exe', 'chrome.exe', 'firefox.exe', 'msedge.exe',
@@ -1057,6 +1058,12 @@ class AlertVerifier:
         from src.process_verify import Verdict
         process = str(evidence.get('process') or '')
         pv_verdict, pv_summary = pv.get('verdict', ''), pv.get('summary', '')
+        if pv_verdict in (Verdict.VERIFIED_SAFE, Verdict.LIKELY_SAFE):
+            # The process verifier's own advice for a file that checks out is
+            # "No action needed", which under this alert reads as an all-clear.
+            pv['recommendation'] = ("The program's file is what it claims to be. That does "
+                                    "not explain a connection to a listed address: find "
+                                    "what it was running or was asked to open.")
         if pv_verdict == Verdict.MALICIOUS:
             return {'verdict': AlertVerdict.VERIFIED_THREAT, 'confidence': 0.9,
                     'reasoning': [pv_summary or 'Malicious indicators'],
