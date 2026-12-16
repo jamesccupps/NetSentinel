@@ -449,6 +449,14 @@ class TestAttacksStillAlert(unittest.TestCase):
                                    flags='S', ttl=128))
         self.assertRaised(alerts, 'SYN-FLOOD', 'CRITICAL')
 
+    def test_a_syn_flood_from_forged_sources(self):
+        """Every SYN from an address of its own: each source was under its bar."""
+        ids, alerts = defects.engine()
+        for i in range(8000):
+            ids.inspect_packet(defects.syn(defects.made_up(i * 7919), NAS, T0 + i / 4000))
+        [alert] = self.assertRaised(alerts, 'SYN-FLOOD', 'CRITICAL')
+        self.assertEqual(alert.evidence['target_ip'], NAS)
+
     def test_a_dga_burst(self):
         """Generated names, including under co.uk and a dynamic-DNS provider."""
         self.assertRaised(as_alerts(dga_findings(GENERATED)), 'IOC-DGA', 'HIGH')
@@ -1006,6 +1014,15 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
             for p in defects.connection(PC, 50000 + i, NAS, 22, T0 + i * 10):
                 ids.inspect_packet(p)
         self.assertNotIn('BRUTE-FORCE', [a.rule_id for a in alerts])
+
+    def test_a_household_on_the_nas(self):
+        """SYNs to one server are counted from all its clients now: sixty of
+        them opening a connection a second each, for a minute, are a busy day."""
+        ids, alerts = defects.engine(defects.environment())
+        for i in range(3600):
+            ids.inspect_packet(defects.syn(f'192.168.10.{100 + i % 60}', NAS, T0 + i / 60,
+                                           port=(445, 5000)[i % 2], sport=40000 + i % 20000))
+        self.assertNotIn('SYN-FLOOD', [a.rule_id for a in alerts])
 
     def test_a_vpn_reaching_twenty_peers_behind_one_nat(self):
         """The nine HIGH "Port Scan Detected" of the third review, with more

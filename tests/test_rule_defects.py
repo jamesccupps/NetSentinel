@@ -619,5 +619,148 @@ class TestBruteForceCountsLogins(unittest.TestCase):
         self.assertLessEqual(len(self.ids._login_opens), 4096)
 
 
+# ─── SYN floods from many sources, and state that cannot grow ────────────────
+
+def made_up(i):
+    """The i-th of 16 million private addresses nobody here has."""
+    return f'10.{(i >> 16) & 255}.{(i >> 8) & 255}.{i & 255}'
+
+
+def syn(src, dst, ts, port=80, sport=40000):
+    return tcp(src, sport, dst, port, flags='S', server=port, ts=ts)
+
+
+class TestSynFloodFromManySources(unittest.TestCase):
+
+    def floods(self, packets, net_env=None):
+        self.ids, alerts = engine(net_env)
+        for p in packets:
+            self.ids.inspect_packet(p)
+        return [a for a in alerts if a.rule_id == 'SYN-FLOOD']
+
+    def test_a_flood_from_made_up_sources(self):
+        """4,000 SYNs a second at one host, each from an address of its own:
+        SYNs were counted per source and destination, so there was no alert,
+        and every source left a window and a queue behind."""
+        raised = self.floods(syn(made_up(i * 7919), NAS, T0 + i / 4000) for i in range(30000))
+        self.assertEqual(len(raised), 1, 'one alert for the target, not one per source')
+        alert = raised[0]
+        self.assertEqual(str(getattr(alert.severity, 'name', alert.severity)), 'CRITICAL')
+        self.assertEqual((alert.dst_ip, alert.evidence['target_ip']), (NAS, NAS))
+        self.assertGreater(alert.evidence['syn_count'], 1000)
+        self.assertGreaterEqual(alert.evidence['distinct_sources'], 64)
+        self.assertNotIn(NAS, alert.evidence['sample_sources'])
+
+    def test_a_flood_from_a_few_sources_each_under_its_own_bar(self):
+        raised = self.floods(syn(f'192.168.10.{70 + i % 5}', NAS, T0 + i * 0.006)
+                             for i in range(1250))
+        self.assertEqual(len(raised), 1)
+        self.assertEqual(raised[0].evidence['distinct_sources'], 5)
+
+    def test_a_flood_from_one_source_is_one_alert(self):
+        raised = self.floods(syn(EVIL, NAS, T0 + i * 0.005, sport=20000 + i) for i in range(1500))
+        self.assertEqual(len(raised), 1)
+        self.assertEqual(raised[0].evidence['attacker_ip'], EVIL)
+
+    def test_many_clients_connecting_to_one_server(self):
+        """Sixty clients opening ten connections each in ten seconds, and three
+        hundred keeping fifty a second up for a minute: under a hundred a
+        second, and a server doing its job."""
+        self.assertEqual(self.floods(syn(f'192.168.10.{100 + i % 60}', NAS, T0 + i / 60,
+                                         port=443) for i in range(600)), [])
+        self.assertEqual(self.floods(syn(made_up(i % 300), NAS, T0 + i / 50, port=443)
+                                     for i in range(3000)), [])
+
+    def test_the_gateway_is_left_out_as_it_is_for_one_source(self):
+        self.assertEqual(self.floods((syn(made_up(i), GATEWAY, T0 + i / 4000)
+                                      for i in range(5000)), environment()), [])
+
+    def test_path_probes_are_not_counted(self):
+        packets = []
+        for i in range(3000):
+            p = syn(f'192.168.10.{100 + i % 50}', INTERNET, T0 + i / 1000, port=443)
+            p.ttl = 1 + i % 12
+            packets.append(p)
+        self.assertEqual(self.floods(packets), [])
+
+
+class TestStateIsBounded(unittest.TestCase):
+    """Tables keyed by addresses off the wire: a flood from made-up sources
+    gave each a new key, pruned only after five idle minutes."""
+
+    def setUp(self):
+        from src.ids_engine import _TRACKED_MAX
+        self.limit = _TRACKED_MAX
+        self.ids, self.alerts = engine()
+        self.many = range(self.limit + 4000)
+
+    def sizes(self, *tables):
+        return {name: len(getattr(self.ids, name)) for name in tables}
+
+    def assertBounded(self, *tables):
+        for name, size in self.sizes(*tables).items():
+            self.assertLessEqual(size, self.limit, name)
+            self.assertGreater(size, 0, f'{name} is not used any more')
+
+    def test_the_recent_table(self):
+        from src.ids_engine import _RecentTable
+        table = _RecentTable(3, list)
+        for key in 'abc':
+            table.touch(key).append(key)
+        self.assertEqual(table.touch('a'), ['a'])            # used: now the most recent
+        table.touch('d')
+        self.assertEqual(list(table), ['c', 'a', 'd'], 'b was used longest ago')
+        self.assertEqual(table.get('b', ()), ())
+
+    def test_syns_from_made_up_sources(self):
+        for i in self.many:
+            self.ids.inspect_packet(syn(made_up(i), NAS, T0 + i / 4000, port=22))
+        self.assertBounded('_port_access', '_syn_times', '_login_opens')
+        self.assertEqual(len(self.ids._syn_targets), 1)
+
+    def test_syns_to_made_up_destinations(self):
+        for i in self.many:
+            self.ids.inspect_packet(syn(EVIL, made_up(i), T0 + i / 4000))
+        self.assertBounded('_syn_times', '_syn_targets')
+
+    def test_pings_from_made_up_sources(self):
+        for i in self.many:
+            self.ids.inspect_packet(pkt(ts=T0 + i / 4000, src_ip=made_up(i), dst_ip=NAS,
+                                        protocol='ICMP', icmp_type=8, payload_size=56))
+            self.ids.inspect_packet(pkt(ts=T0 + i / 4000, src_ip=made_up(i), dst_ip=NAS,
+                                        protocol='ICMP', icmp_type=3, payload_size=56))
+        self.assertBounded('_icmp_flood_tracker', '_icmp_error_counts', '_ping_targets')
+
+    def test_lookups_from_made_up_sources(self):
+        for i in self.many:
+            self.ids.inspect_packet(udp(made_up(i), 50000, GATEWAY, 53, ts=T0 + i / 4000,
+                                        dns_query='www.example.com'))
+        self.assertBounded('_dns_queries_by_ip')
+
+    def test_an_alert_from_each_made_up_source(self):
+        """Every alert leaves a cooldown or a hold behind, by source and destination."""
+        from src.ids_engine import _ALERT_KEYS_MAX
+        for i in range(_ALERT_KEYS_MAX + 3000):
+            self.ids.inspect_packet(tcp(made_up(i), 40000, INTERNET, 4444, flags='PA',
+                                        server=4444, ts=T0 + i / 4000))
+        self.assertGreater(len(self.alerts), _ALERT_KEYS_MAX)
+        self.assertLessEqual(len(self.ids._alert_cooldowns), _ALERT_KEYS_MAX)
+        self.ids._alert_cooldowns.clear()
+        for i in range(_ALERT_KEYS_MAX + 3000):
+            self.ids._create_alert('TEST-HOLD', 'LOW', 't', 'd', syn(made_up(i), NAS, T0),
+                                   hold_sec=86400)
+        self.assertLessEqual(len(self.ids._holds), _ALERT_KEYS_MAX)
+
+    def test_a_key_in_use_outlives_a_flood_of_new_ones(self):
+        """The scanner keeps its window while it keeps scanning."""
+        for i in range(20):
+            self.ids.inspect_packet(tcp(EVIL, 40000 + i, NAS, 20 + i * 7, flags='S',
+                                        ts=T0 + i * 0.5))
+            for k in range(1000):
+                self.ids.inspect_packet(syn(made_up(i * 1000 + k), '192.168.10.99',
+                                            T0 + i * 0.5 + k / 4000, port=8081))
+        self.assertIn('PORT-SCAN', rules(self.alerts))
+
+
 if __name__ == '__main__':
     unittest.main()

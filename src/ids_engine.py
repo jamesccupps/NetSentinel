@@ -338,7 +338,7 @@ class _RecentTable(OrderedDict):
     dropped as a new one arrives, so no traffic can grow a table past it.
     """
 
-    def __init__(self, limit, factory):
+    def __init__(self, limit, factory=None):
         super().__init__()
         self.limit = limit
         self._factory = factory
@@ -349,16 +349,40 @@ class _RecentTable(OrderedDict):
             value = self[key]
         except KeyError:
             value = self[key] = self._factory()
-            while len(self) > self.limit:
-                self.popitem(last=False)
+            self._trim()
         else:
             self.move_to_end(key)
         return value
 
+    def put(self, key, value):
+        """Sets `key`, and marks it the most recent."""
+        self[key] = value
+        self.move_to_end(key)
+        self._trim()
 
+    def _trim(self):
+        while len(self) > self.limit:
+            self.popitem(last=False)
+
+
+# Sources, pairs and targets each rule follows at once. A scanner or a flood
+# in progress keeps its own entry fresh, so it is the idle that go first.
+_TRACKED_MAX = 4096
 # Connections to login services followed from their SYN, and client and
 # service pairs whose short connections are counted (Rule 6).
-_LOGIN_TABLE_MAX = 4096
+_LOGIN_TABLE_MAX = _TRACKED_MAX
+# Alert cooldowns and holds, one per rule and address pair: an alert per
+# made-up source left one each behind until the next pruning.
+_ALERT_KEYS_MAX = 16384
+# SYNs to one host on this network within ten seconds, from two sources or
+# more, above which it is a flood. One source has its own bar (Rule 7); a
+# flood from many, or from made-up addresses, stays under that bar for every
+# one of them. A thousand is a hundred new connections a second for ten
+# seconds: a home or office server's busiest clients come nowhere near it.
+SYN_FLOOD_TARGET_PER_10S = 1000
+# Sources of SYNs remembered per target: enough to show a flood comes from
+# many, bounded whatever it comes from.
+_SYN_SOURCES_KEPT = 64
 
 
 class SlidingPortWindow:
@@ -517,7 +541,7 @@ class IDSEngine:
         self.baseline_whitelist = None  # Set by app after init
 
         # Alert dedup / cooldown
-        self._alert_cooldowns = {}  # {rule_id+ip: last_alert_time}
+        self._alert_cooldowns = _RecentTable(_ALERT_KEYS_MAX)  # {rule_id+ip: last_alert_time}
         self.cooldown_sec = config.get('alerts', 'cooldown_sec', default=30)
 
         # Suppressions measured in hours rather than seconds, kept separate so the
@@ -581,19 +605,26 @@ class IDSEngine:
         self.uploads = UploadHistory(self.large_upload_mb)
 
         # State tracking
-        self._port_access = defaultdict(
-            lambda: SlidingPortWindow(self.port_scan_window))  # {src_ip: SlidingPortWindow}
-        self._conn_failures = defaultdict(lambda: deque(maxlen=500))  # {src_ip: [time]}
+        # Each table below keyed by addresses off the wire is a _RecentTable,
+        # so a flood from made-up addresses cannot grow it without end.
+        self._port_access = _RecentTable(  # {src_ip: SlidingPortWindow}
+            _TRACKED_MAX, lambda: SlidingPortWindow(self.port_scan_window))
+        # Rule 7: SYN times per (source, target), and per target
+        # [window start, SYNs in it, some of their sources].
+        self._syn_times = _RecentTable(_TRACKED_MAX, lambda: deque(maxlen=600))
+        self._syn_targets = _RecentTable(_TRACKED_MAX, lambda: [0.0, 0, set()])
         # Rule 6. Connections to login services, from their SYN until they
         # close: (client, its port, server, service port) -> [opened, accepted].
         # And when each client's short ones to a service ended.
         self._login_opens = OrderedDict()
         self._short_logins = _RecentTable(_LOGIN_TABLE_MAX, lambda: deque(maxlen=500))
         self._arp_table = {}  # {ip: mac}
-        self._dns_queries_by_ip = defaultdict(lambda: deque(maxlen=200))
-        self._icmp_flood_tracker = defaultdict(lambda: deque(maxlen=200))  # (src, dst)
-        self._icmp_error_counts = {}  # (src, dst) -> [window start, ICMP errors in it]
-        self._ping_targets = {}     # src -> {local address pinged: last time}
+        self._dns_queries_by_ip = _RecentTable(_TRACKED_MAX, lambda: deque(maxlen=200))
+        self._icmp_flood_tracker = _RecentTable(  # (src, dst)
+            _TRACKED_MAX, lambda: deque(maxlen=200))
+        # (src, dst) -> [window start, ICMP errors in it]
+        self._icmp_error_counts = _RecentTable(_TRACKED_MAX)
+        self._ping_targets = _RecentTable(_TRACKED_MAX, dict)  # src -> {address: last time}
 
         # DNS resolution tracking: maps IPs to domains and vice versa
         # When we see DNS query "docs.google.com" followed by a connection to 142.x.x.x,
@@ -653,7 +684,7 @@ class IDSEngine:
 
         # Hold-downs set by the modules' findings: {key: until}. Separate from
         # the cooldowns, which are pruned at 5x cooldown_sec.
-        self._holds = {}
+        self._holds = _RecentTable(_ALERT_KEYS_MAX)
 
         # The latest packet time seen. Pruning and windows run on this clock, so a
         # capture file replays at its own pace rather than in a two-second burst.
@@ -749,14 +780,17 @@ class IDSEngine:
         for key in [k for k, ts in self._dns_pending.items() if now - ts > _DNS_PENDING_SEC]:
             del self._dns_pending[key]
 
-        # Prune port_access / conn_failures / dns_queries / icmp trackers
+        # Prune port_access / SYN / dns_queries / icmp trackers
         # — remove IPs not seen in 5 minutes
         stale_sources = [ip for ip, w in self._port_access.items()
                          if len(w) and now - w.last_seen > 300]
         for ip in stale_sources:
             del self._port_access[ip]
+        for target in [t for t, (start, _, _) in self._syn_targets.items()
+                       if now - start > 300]:
+            del self._syn_targets[target]
 
-        for tracker in (self._conn_failures, self._dns_queries_by_ip,
+        for tracker in (self._syn_times, self._dns_queries_by_ip,
                         self._icmp_flood_tracker):
             stale = [k for k, dq in tracker.items()
                      if dq and (now - (dq[-1][0] if isinstance(dq[-1], tuple) else dq[-1])) > 300]
@@ -1462,7 +1496,7 @@ class IDSEngine:
                                            or server not in (0, pkt_info.dst_port))
 
             if not src_is_service_response:
-                window = self._port_access[pkt_info.src_ip]
+                window = self._port_access.touch(pkt_info.src_ip)
                 window.add(now, pkt_info.dst_port, pkt_info.dst_ip, attempt)
                 unique_ports = window.unique_ports
 
@@ -1592,11 +1626,9 @@ class IDSEngine:
         if pkt_info.protocol == "TCP" and pkt_info.flags and not self._is_path_probe(pkt_info):
             if 'S' in pkt_info.flags and 'A' not in pkt_info.flags:
                 # Track per (src, dst) pair — this is the key change
-                pair_key = f"syn-{pkt_info.src_ip}->{pkt_info.dst_ip}"
-                if pair_key not in self._conn_failures:
-                    self._conn_failures[pair_key] = deque(maxlen=600)   # above both thresholds
-                self._conn_failures[pair_key].append(now)
-                recent = [t for t in self._conn_failures[pair_key] if now - t < 10]
+                syns = self._syn_times.touch((pkt_info.src_ip, pkt_info.dst_ip))
+                syns.append(now)
+                recent = [t for t in syns if now - t < 10]
 
                 # Determine if this is local outbound (browsing) vs external inbound (attack)
                 src_is_local = self._is_local_ip(pkt_info.src_ip)
@@ -1649,6 +1681,8 @@ class IDSEngine:
                             category="DoS"
                         ))
 
+                alerts.append(self._syn_flood_at_target(pkt_info, now))
+
         # === Rule 8: ICMP Flood, and ping sweeps ===
         # Not from the gateway: during a traceroute or a path-MTU problem it sends
         # this machine streams of time-exceeded and unreachable messages.
@@ -1673,14 +1707,16 @@ class IDSEngine:
                 # would be a thousand entries per pair.
                 window = self._icmp_error_counts.get(pair)
                 if window is None or now - window[0] >= 10:
-                    window = self._icmp_error_counts[pair] = [now, 0]
+                    window = [now, 0]
+                self._icmp_error_counts.put(pair, window)
                 window[1] += 1
                 count, limit = window[1], ICMP_ERROR_FLOOD_PER_10S
             elif self._is_path_probe(pkt_info):
                 count, limit = 0, ICMP_FLOOD_PER_10S
             else:
-                self._icmp_flood_tracker[pair].append(now)
-                count = len([t for t in self._icmp_flood_tracker[pair] if now - t < 10])
+                pings = self._icmp_flood_tracker.touch(pair)
+                pings.append(now)
+                count = len([t for t in pings if now - t < 10])
                 limit = ICMP_FLOOD_PER_10S
             if count > limit:
                 kind = 'ICMP error messages' if errors else 'ICMP packets'
@@ -1712,7 +1748,7 @@ class IDSEngine:
             echo_request = (pkt_info.icmp_type == ICMP6_ECHO_REQUEST if icmp6
                             else pkt_info.icmp_type in (8, -1))
             if echo_request and is_private(pkt_info.dst_ip):
-                swept = self._ping_targets.setdefault(pkt_info.src_ip, {})
+                swept = self._ping_targets.touch(pkt_info.src_ip)
                 swept[pkt_info.dst_ip] = now
                 if len(swept) > 512:
                     for ip in sorted(swept, key=swept.get)[:256]:
@@ -1754,7 +1790,7 @@ class IDSEngine:
             query = ''
         if query:
             if is_dns_query:
-                self._dns_queries_by_ip[pkt_info.src_ip].append((now, query))
+                self._dns_queries_by_ip.touch(pkt_info.src_ip).append((now, query))
 
             # Skip DNS heuristics for known cloud/CDN domains
             is_known_cloud = False
@@ -1777,7 +1813,7 @@ class IDSEngine:
             tld = _tld_of(query)
             if not is_known_cloud and not is_learned and tld in _HIGH_ABUSE_TLDS:
                 recent_same_tld = [
-                    q for _, q in self._dns_queries_by_ip[pkt_info.src_ip]
+                    q for _, q in self._dns_queries_by_ip.get(pkt_info.src_ip, ())
                     if _tld_of(q) == tld
                 ]
                 alerts.append(self._create_alert(
@@ -1813,10 +1849,10 @@ class IDSEngine:
             # link-local packet was skipped as noise.
             if is_link_local_addr(pkt_info.dst_ip):
                 to_own_resolver = True
-            recent_dns = [t for t, _ in self._dns_queries_by_ip[pkt_info.src_ip]
+            recent_dns = [t for t, _ in self._dns_queries_by_ip.get(pkt_info.src_ip, ())
                           if now - t < 10] if is_dns_query else ()
             if len(recent_dns) > 50 and not to_own_resolver:  # 50+ DNS queries in 10 seconds
-                recent_domains = [q for t, q in self._dns_queries_by_ip[pkt_info.src_ip]
+                recent_domains = [q for t, q in self._dns_queries_by_ip.get(pkt_info.src_ip, ())
                                   if now - t < 10]
                 unique_domains = list(set(recent_domains))
                 alerts.append(self._create_alert(
@@ -2095,6 +2131,61 @@ class IDSEngine:
                     return key
                 return None
         return None
+
+    def _syn_flood_at_target(self, pkt_info, now):
+        """
+        Rule 7 by target: SYNs to one host on this network from two sources or
+        more, above SYN_FLOOD_TARGET_PER_10S in ten seconds. Counted per
+        (source, target) alone, a flood from many addresses, or from made-up
+        ones, kept every source under its bar and raised nothing. Only this
+        network's hosts: many clients reaching one internet server at once is
+        what a busy service looks like from here.
+        """
+        target = pkt_info.dst_ip
+        if not self._is_local_ip(target):
+            return None
+        window = self._syn_targets.touch(target)
+        if now - window[0] >= 10:
+            window[:] = [now, 0, set()]
+        window[1] += 1
+        sources = window[2]
+        if len(sources) < _SYN_SOURCES_KEPT:
+            sources.add(pkt_info.src_ip)
+        count = window[1]
+        if count <= SYN_FLOOD_TARGET_PER_10S or len(sources) < 2:
+            return None
+        if self.net_env and target in (getattr(self.net_env, 'gateways', None) or ()):
+            return None
+        if target in self.whitelist_ips:
+            return None
+        many = len(sources) >= _SYN_SOURCES_KEPT
+        counted = f"{len(sources)}{' or more' if many else ''}"
+        return self._create_alert(
+            "SYN-FLOOD", Severity.CRITICAL,
+            "SYN Flood Attack",
+            f"{count} SYN packets to {target} from {counted} sources in 10 seconds",
+            pkt_info,
+            evidence={
+                'target_ip': target,
+                'target': target,
+                'syn_count': count,
+                'rate': f"{count / 10:.0f} SYNs/sec",
+                'distinct_sources': len(sources),
+                'sources_capped': many,
+                'sample_sources': sorted(sources)[:10],
+                'threshold_used': SYN_FLOOD_TARGET_PER_10S,
+                'description': 'SYN flood exhausts server resources by sending '
+                    'many connection requests without completing the handshake. '
+                    'These come from many addresses, which are often forged.',
+                'recommendation': 'This is a denial-of-service attack on '
+                    f'{target}. Blocking single sources will not stop it if '
+                    'they are forged; rate-limit new connections to it at the '
+                    'firewall, or turn on SYN cookies there.',
+            },
+            category="DoS",
+            cooldown_key=f"SYN-FLOOD:target:{target}",
+            hold_sec=300,
+        )
 
     def _is_path_probe(self, pkt_info):
         """A traceroute-style probe from this network to the internet (see
@@ -2544,13 +2635,13 @@ class IDSEngine:
             key = cooldown_key or f"{rule_id}:{pkt_info.src_ip}:{pkt_info.dst_ip}"
             if self._holds.get(key, -1.0) >= now:
                 return None
-            self._holds[key] = now + hold_sec
+            self._holds.put(key, now + hold_sec)
         else:
             cooldown_key = cooldown_key or f"{rule_id}:{pkt_info.src_ip}:{pkt_info.dst_ip}"
             if cooldown_key in self._alert_cooldowns:
                 if 0 <= now - self._alert_cooldowns[cooldown_key] < self.cooldown_sec:
                     return None  # Suppress duplicate
-            self._alert_cooldowns[cooldown_key] = now
+            self._alert_cooldowns.put(cooldown_key, now)
 
         # Auto-enrich evidence with connection context
         # This gives every alert domain info, packet details, etc.
