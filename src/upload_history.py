@@ -11,7 +11,12 @@ Now each program and destination keeps how much went there each day, for 30
 days. A program's first large upload to a destination in that time is still
 reported, at the configured floor (ids.large_upload_mb). After that a day is
 reported only once it passes four times the biggest day the pair has had,
-and again at four times that. A destination is known by its address and by
+and again at four times that. Only days at or over the floor count as that
+history: a day under it was never large, so it is neither the first large
+upload nor a reason to expect a larger one. And the first day a pair passes
+1 GB, 10 GB, 100 GB or 1 TB is reported whatever its biggest day was, so
+uploads that grow a little under four times a day cannot go unreported for
+good. A destination is known by its address and by
 its owner (the registrable domain a DNS answer gave it, or its network when
 GeoIP is on), so a service spread over many addresses keeps one history.
 
@@ -30,6 +35,10 @@ logger = logging.getLogger("NetSentinel.UploadHistory")
 MB = 1024 * 1024
 KEEP_DAYS = 30
 GROWTH = 4              # how far past its biggest day a known pair may go unreported
+# Day totals a known pair is reported at the first time it passes them, however
+# close its biggest day came: 99, 390, 1,550, 6,190, 24,700 and 98,000 MB on six
+# days each stayed under four times the day before, 131 GB and no report.
+MARKS_MB = (1024, 10 * 1024, 100 * 1024, 1024 * 1024)
 MAX_PAIRS = 5000        # program-and-destination histories kept
 MAX_TODAY = 20000       # program-and-address counters for the current day
 SAVE_EVERY = 300
@@ -102,7 +111,9 @@ class UploadHistory:
         history = self._history(program, keys, day, now)
         level = self.floor
         if history['days'] and not history['held']:
-            level = max(self.floor, GROWTH * history['max_mb'])
+            biggest = history['max_mb']
+            mark = next((m for m in MARKS_MB if m > biggest), float('inf'))
+            level = max(self.floor, min(GROWTH * biggest, mark))
         counter = {'day': day, 'bytes': 0.0, 'next': level, 'keys': keys, 'history': history}
         if len(self._today) >= MAX_TODAY:
             self._roll(day, everything=True)
@@ -110,7 +121,11 @@ class UploadHistory:
         return counter
 
     def _history(self, program, keys, day, now):
-        """The pair's days before today within KEEP_DAYS, over all its keys."""
+        """
+        The pair's large days before today within KEEP_DAYS, over all its keys.
+        A day under the floor is kept but teaches nothing: one 90 MB day used to
+        put the level at 360 MB, so the 350 MB day after it was never reported.
+        """
         since = day_of(now - KEEP_DAYS * 86400)
         days, biggest, held = set(), 0.0, False
         for key in keys:
@@ -119,7 +134,7 @@ class UploadHistory:
                 continue
             held = held or entry.get('held', False)
             for d, mb in entry['days'].items():
-                if since <= d < day:
+                if since <= d < day and mb >= self.floor:
                     days.add(d)
                     biggest = max(biggest, mb)
         return {'days': len(days), 'max_mb': round(biggest, 1), 'held': held}

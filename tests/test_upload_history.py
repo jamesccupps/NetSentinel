@@ -116,6 +116,61 @@ class TestTheHistory(unittest.TestCase):
         self.assertIsNotNone(h.add('x.exe', PEER, 1.5 * MB, T0 + DAY))
 
 
+class TestWhatADayTeaches(unittest.TestCase):
+    """Every day's total set the next level, days under the floor included, at
+    four times the biggest: 99, 390, 1,550, 6,190, 24,700 and 98,000 MB on six
+    days were 131 GB and no alert, and a 350 MB day after a 90 MB one was not
+    the first large upload the module notes promise."""
+
+    def history(self, floor_mb=100):
+        from src.upload_history import UploadHistory
+        return UploadHistory(floor_mb)
+
+    def day(self, h, mb, n, program='sync.exe'):
+        """Day n's upload of mb, in twenty pieces: what each report said."""
+        reports = []
+        for i in range(20):
+            crossed = h.add(program, PEER, mb * MB / 20, T0 + n * DAY + i * 600)
+            if crossed:
+                reports.append(crossed)
+        return reports
+
+    def levels(self, reports):
+        return [round(r['level']) for r in reports]
+
+    def test_a_day_under_the_floor_does_not_raise_the_level(self):
+        h = self.history()
+        self.assertEqual(self.day(h, 90, 0), [])
+        [report] = self.day(h, 350, 1)
+        self.assertEqual(round(report['level']), 100)
+        self.assertEqual(report['history_days'], 0, 'still the first large upload')
+
+    def test_a_steady_climb_is_reported_at_each_mark(self):
+        h = self.history()
+        climb = (99, 390, 1550, 6190, 24700, 98000)
+        self.assertEqual([self.levels(self.day(h, mb, n)) for n, mb in enumerate(climb)],
+                         [[], [100], [1024], [], [10240], []])
+
+    def test_each_mark_is_reported_once(self):
+        h = self.history()
+        self.day(h, 390, 0)
+        self.assertEqual(self.levels(self.day(h, 1100, 1)), [1024])
+        for n in range(2, 8):                       # about a gigabyte a day from then on
+            self.assertEqual(self.day(h, 1100 + n * 40, n), [], f'day {n}')
+
+    def test_a_similar_amount_every_day_alerts_only_the_first_day(self):
+        h = self.history()
+        self.assertEqual(self.levels(self.day(h, 2000, 0)), [100, 400, 1600])
+        for n in range(1, 15):
+            self.assertEqual(self.day(h, 1900 + (n % 3) * 100, n), [], f'day {n}')
+
+    def test_a_floor_above_a_mark_is_still_the_floor(self):
+        h = self.history(floor_mb=2000)
+        self.assertEqual(self.day(h, 1500, 0), [])
+        self.assertEqual(self.levels(self.day(h, 2500, 1)), [2000])
+        self.assertEqual(self.day(h, 2600, 2), [])
+
+
 class TestUpkeep(unittest.TestCase):
 
     def test_kept_across_runs(self):
@@ -213,6 +268,13 @@ class TestTheCheck(unittest.TestCase):
                               days_with_uploads=12, usual_daily_max_mb=30)
         self.assertGreater(known['confidence'], base['confidence'])
         self.assertIn('12 of the last 30 days', ' '.join(known['reasoning']))
+
+    def test_a_known_pair_past_a_mark_is_not_called_four_times_its_usual(self):
+        out, _ = self.check(verifier=_Verifier(valid=True), mb=1550, first_large_upload=False,
+                            days_with_uploads=1, usual_daily_max_mb=390, threshold_mb=1024)
+        text = ' '.join(out['reasoning'])
+        self.assertIn('first day past 1024 MB', text)
+        self.assertNotIn('four times', text)
 
     def test_without_a_verifier_a_name_is_still_only_a_name(self):
         out, _ = self.check(process='msedge.exe')

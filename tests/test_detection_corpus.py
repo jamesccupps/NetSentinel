@@ -169,6 +169,15 @@ class _HostingGeoIP:
         return {'asn': owner[0], 'as_org': owner[1]} if owner else {}
 
 
+def bulk_upload(ids, mb, ts, dst='93.184.216.34', process='sync.exe', pieces=40):
+    """mb in an hour, as sampled packets: each stands for sample_weight like it."""
+    weight = int(mb * 1024 * 1024 / 1460 / pieces)
+    for i in range(pieces):
+        p = tcp(PC, 41641, dst, 443, b'\x00' * 1460, ts=ts + i * 90)
+        p.process_name, p.sample_weight = process, weight
+        ids.inspect_packet(p)
+
+
 def dns_answer(ids, name, answers, ttl, ts):
     p = pkt(ts=ts, src_ip=GATEWAY, dst_ip=PC, src_port=53, dst_port=51000, protocol='UDP',
             dns_query=name, dns_rcode=0, dns_answers=tuple(answers), dns_ttl=ttl, length=90)
@@ -253,6 +262,23 @@ class TestAttacksStillAlert(unittest.TestCase):
         upload(ids, 1.2, ts=T0 + DAY)
         upload(ids, 12.5, ts=T0 + 2 * DAY)
         self.assertEqual(len(exfil(alerts)), 2)
+
+    def test_uploads_growing_a_little_under_four_times_a_day(self):
+        """131 GB in six days and no alert: each day under four times the last,
+        the first of them under the floor."""
+        ids, alerts = upload_engine(floor_mb=100)
+        for day, mb in enumerate((99, 390, 1550, 6190, 24700, 98000)):
+            bulk_upload(ids, mb, T0 + day * DAY)
+        self.assertEqual([round(a.evidence['threshold_mb']) for a in exfil(alerts)],
+                         [100, 1024, 10240])
+        self.assertEqual({sev(a) for a in exfil(alerts)}, {'HIGH'})
+
+    def test_a_large_upload_after_a_day_under_the_floor(self):
+        ids, alerts = upload_engine(floor_mb=100)
+        bulk_upload(ids, 90, T0)
+        bulk_upload(ids, 350, T0 + DAY)
+        [alert] = exfil(alerts)
+        self.assertTrue(alert.evidence['first_large_upload'])
 
     def test_an_upload_marked_real_is_not_learnt(self):
         ids, alerts = upload_engine()
@@ -435,6 +461,15 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
         for day in range(4):
             upload(ids, 1.2 + day * 0.4, ts=T0 + day * DAY)
         self.assertEqual(len(exfil(alerts)), 1)
+
+    def test_a_backup_of_about_the_same_size_every_night(self):
+        """The first night is reported; the nights after it are its usual."""
+        ids, alerts = upload_engine(floor_mb=100)
+        for day in range(10):
+            bulk_upload(ids, 1900 + (day % 3) * 100, T0 + day * DAY, process='backup.exe')
+        self.assertEqual({a.evidence['first_large_upload'] for a in exfil(alerts)}, {True})
+        self.assertEqual([round(a.evidence['threshold_mb']) for a in exfil(alerts)],
+                         [100, 400, 1600])
 
     def test_edges_own_headless_job(self):
         """Five HIGH "Suspicious User Agent" alerts: Edge, headless, asking Microsoft."""

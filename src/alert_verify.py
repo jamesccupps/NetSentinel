@@ -31,6 +31,8 @@ import socket
 import threading
 import logging
 
+from src.upload_history import GROWTH
+
 logger = logging.getLogger("NetSentinel.AlertVerify")
 
 
@@ -639,12 +641,19 @@ class AlertVerifier:
             score -= 2
 
         # The pair's own history (src/upload_history.py). A known pair is only
-        # reported past four times its biggest day, which is itself worth noting.
+        # reported past four times its biggest day, or the first day it passes
+        # one of that module's marks, which is itself worth noting.
         if evidence.get('first_large_upload') is False:
+            usual = evidence.get('usual_daily_max_mb', 0)
+            level = evidence.get('threshold_mb') or 0
+            if 0 < level < GROWTH * usual:
+                past = f"its first day past {level:.0f} MB here (its biggest was {usual} MB)"
+            else:
+                past = f"past four times its biggest day ({usual} MB)"
             reasoning.append(
                 f"{process or 'This program'} uploads here regularly ("
                 f"{evidence.get('days_with_uploads', 0)} of the last 30 days), but today is "
-                f"past four times its biggest day ({evidence.get('usual_daily_max_mb', 0)} MB)")
+                f"{past}")
             score += 1
         elif evidence.get('first_large_upload'):
             reasoning.append("The first large upload from this program to this "
