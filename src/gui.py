@@ -3792,8 +3792,7 @@ class NetSentinelGUI:
         self._devices_search.trace_add('write', lambda *a: self._devices_search_changed())
 
         self._devices_show_all = tk.BooleanVar(value=False)
-        tk.Checkbutton(top, text=f"Show all (not only the {presentation.DEVICES_SHOWN} "
-                                 "seen last)",
+        tk.Checkbutton(top, text="Show all",
                        variable=self._devices_show_all, font=('Segoe UI', 9),
                        fg=COLORS['text'], bg=COLORS['bg_dark'],
                        activebackground=COLORS['bg_dark'], activeforeground=COLORS['text'],
