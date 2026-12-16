@@ -315,5 +315,34 @@ class TestNotificationsOnTheThreatDataPage(unittest.TestCase):
             self.assertNotIn(part, text)
 
 
+class TestOldLogsGo(unittest.TestCase):
+    """G5: a log file a start day, never removed."""
+
+    def test_only_its_own_old_logs_in_its_folder(self):
+        import main
+        folder = tempfile.mkdtemp(dir=_test_support.TEST_HOME)
+        now = time.time()
+        old, recent = now - 40 * 86400, now - 5 * 86400
+        files = {'netsentinel_20261001.log': old, 'netsentinel_20261210.log': recent,
+                 'netsentinel_20261001.log.bak': old, 'other_20261001.log': old,
+                 'notes.txt': old}
+        for name, when in files.items():
+            path = os.path.join(folder, name)
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write('x')
+            os.utime(path, (when, when))
+        os.makedirs(os.path.join(folder, 'netsentinel_20260101.log'))    # a folder, kept
+        inner = os.path.join(folder, 'sub')
+        os.makedirs(inner)
+        with open(os.path.join(inner, 'netsentinel_20260101.log'), 'w', encoding='utf-8') as f:
+            f.write('x')
+        os.utime(os.path.join(inner, 'netsentinel_20260101.log'), (old, old))
+        self.assertEqual(main.prune_old_logs(folder, now=now), 1)
+        self.assertEqual(sorted(os.listdir(folder)), sorted(
+            set(files) - {'netsentinel_20261001.log'} | {'netsentinel_20260101.log', 'sub'}))
+        self.assertTrue(os.path.exists(os.path.join(inner, 'netsentinel_20260101.log')))
+        self.assertEqual(main.prune_old_logs(os.path.join(folder, 'missing'), now=now), 0)
+
+
 if __name__ == '__main__':
     unittest.main()

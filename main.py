@@ -10,6 +10,7 @@ import sys
 import os
 import ctypes
 import logging
+import re
 from datetime import datetime
 
 # Fix blurry rendering on high-DPI Windows displays
@@ -45,6 +46,45 @@ logger = logging.getLogger("NetSentinel")
 
 APP_VERSION = "1.19.2"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+# Log files are one a start day and were never removed: a PC that ran for a
+# year kept a year of them. Older than this (by when last written) go at start.
+LOG_KEEP_DAYS = 30
+_LOG_NAME = re.compile(r'netsentinel_\d{8}\.log\Z')
+
+
+def prune_old_logs(folder=None, days=LOG_KEEP_DAYS, now=None):
+    """
+    Remove NetSentinel's own log files last written more than `days` ago, from
+    the logs folder only: names of the form netsentinel_YYYYMMDD.log, plain
+    files, nothing in a subfolder. Returns how many went.
+    """
+    import stat
+    import time
+    folder = folder or LOG_DIR
+    now = time.time() if now is None else now
+    removed = 0
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return 0
+    for name in names:
+        if not _LOG_NAME.match(name):
+            continue
+        path = os.path.join(folder, name)
+        try:
+            info = os.lstat(path)
+            if not stat.S_ISREG(info.st_mode) or now - info.st_mtime < days * 86400:
+                continue
+            os.remove(path)
+            removed += 1
+        except OSError:
+            continue        # in use by another copy, or gone already
+    if removed:
+        logger.info("Removed %d log file%s older than %d days.", removed,
+                    '' if removed == 1 else 's', days)
+    return removed
 
 
 def get_asset_path(filename):
@@ -268,6 +308,7 @@ def main(argv=None):
     logger.info("=" * 60)
     logger.info("NetSentinel %s Starting...", APP_VERSION)
     logger.info("=" * 60)
+    prune_old_logs()
 
     # Hold this exe for as long as it runs, so a restart starts these bytes and
     # not a file another program put in its place (src/launch_guard.py).
