@@ -269,6 +269,13 @@ _SIGNED_PATH_PREFIXES = (b'/filestreamingservice/files/',)
 _SIGNED_PATH_AGENT = b'user-agent: microsoft-delivery-optimization/'
 
 
+# Every pattern in this file is compiled here, at the top level, and none is
+# given to re.search() as text inside a function: tests/test_forensics_patterns.py
+# runs each one it finds here over hostile payloads, and fails on a slow one.
+_PERCENT_ESCAPE_RE = re.compile(rb'%([0-9A-Fa-f]{2})')
+_SLASHES_RE = re.compile(rb'/{2,}')
+
+
 def is_ocsp_get(path):
     """
     An OCSP check sent by GET (RFC 6960, appendix A.1): the last segment of the
@@ -276,7 +283,7 @@ def is_ocsp_get(path):
     since the responders' names vary: status.thawte.com, oneocsp.microsoft.com.
     """
     segment = path.split(b'?')[0].rsplit(b'/', 1)[-1]
-    segment = re.sub(rb'%([0-9A-Fa-f]{2})', lambda m: bytes([int(m.group(1), 16)]), segment)
+    segment = _PERCENT_ESCAPE_RE.sub(lambda m: bytes([int(m.group(1), 16)]), segment)
     if not 8 <= len(segment) <= 2048:
         return False
     try:
@@ -304,7 +311,7 @@ def is_signed_fetch(host, payload):
     request = HTTP_REQUEST_RE.search(payload)
     target = request.group(2).split(b'?')[0] if request else b''
     # Windows Update asks for /filestreamingservice//files/ as often as not.
-    path = re.sub(rb'/{2,}', b'/', target.lower())
+    path = _SLASHES_RE.sub(b'/', target.lower())
     lowered = payload.lower()
     return (path.endswith(_SIGNED_FILE_SUFFIXES)
             or (path.startswith(_SIGNED_PATH_PREFIXES) and _SIGNED_PATH_AGENT in lowered)
@@ -325,10 +332,23 @@ HTTP_POST_CRED_RE = re.compile(
     rb'\s*[=:]\s*([^\s&\r\n]{1,200})', re.IGNORECASE
 )
 
+# A header's value, for the patterns that read one whole: the header starts a
+# line and the value runs to the line's end, which must be there. They were
+# "Name:\s*(.+?)(?:\r?\n)", tried at every "Name:" in the payload and, when no
+# line end followed, at every length of the spaces after it: a 64 KB payload of
+# "User-Agent:" and spaces took 33 s, with capture, the dashboard and the
+# window stopped while it ran (`re` holds the interpreter). Tied to the start
+# of a line and with no two neighbors that can match the same byte, each of
+# these reads a payload once. A value cut off by the end of the packet is not
+# read, as before: half a version number is another version.
+_HEADER_REST = rb'([^ \t\r\n][^\r\n]*)\r?\n'
+_HEADER_VALUE = rb'[ \t]*' + _HEADER_REST
+_HEADER_FLAGS = re.IGNORECASE | re.MULTILINE
+
 # HTTP Cookie headers (may contain session tokens)
 # Not the end of "Set-Cookie:", which HTTP_SET_COOKIE_RE reads: one header was two findings.
-HTTP_COOKIE_RE = re.compile(rb'(?<![\w-])Cookie:\s*(.+?)(?:\r?\n)', re.IGNORECASE)
-HTTP_SET_COOKIE_RE = re.compile(rb'Set-Cookie:\s*(.+?)(?:\r?\n)', re.IGNORECASE)
+HTTP_COOKIE_RE = re.compile(rb'^Cookie:' + _HEADER_VALUE, _HEADER_FLAGS)
+HTTP_SET_COOKIE_RE = re.compile(rb'^Set-Cookie:' + _HEADER_VALUE, _HEADER_FLAGS)
 
 # HTTP Authorization headers (Bearer tokens, API keys). The value ends at the
 # line: "\s" ran across the line break, so a bare key with no scheme (AMD's
@@ -354,7 +374,7 @@ VENDOR_TOKEN_SERVICES = (
 
 # HTTP Digest Auth (used by many routers, cameras, HVAC controllers)
 HTTP_DIGEST_RE = re.compile(
-    rb'Authorization:\s*Digest\s+(.+?)(?:\r?\n)', re.IGNORECASE
+    rb'^Authorization:[ \t]*Digest[ \t]+' + _HEADER_REST, _HEADER_FLAGS
 )
 HTTP_DIGEST_USER_RE = re.compile(rb'username="([^"]+)"', re.IGNORECASE)
 HTTP_DIGEST_REALM_RE = re.compile(rb'realm="([^"]+)"', re.IGNORECASE)
@@ -433,8 +453,8 @@ MONGO_AUTH_RE = re.compile(rb'(?:authenticate|createUser|pwd)\s*[=:]\s*["\']?(\S
 VNC_AUTH_RE = re.compile(rb'RFB\s+\d+\.\d+')
 
 # SIP Authorization
-SIP_AUTH_RE = re.compile(rb'(?:Authorization|Proxy-Authorization):\s*Digest\s+(.+?)(?:\r?\n)',
-                         re.IGNORECASE)
+SIP_AUTH_RE = re.compile(rb'^(?:Authorization|Proxy-Authorization):[ \t]*Digest[ \t]+'
+                         + _HEADER_REST, _HEADER_FLAGS)
 
 # rsync module listing (indicates open access)
 RSYNC_MODULE_RE = re.compile(rb'@RSYNCD:', re.IGNORECASE)
@@ -482,14 +502,24 @@ SKIDATA_TICKET_RE = re.compile(rb'<TicketNumber>\s*(\d+)\s*</TicketNumber>', re.
 SKIDATA_ENTRY_CRED_RE = re.compile(
     rb'<EntryCredential>\s*:?(\d{1,3}:\d+)\s*</EntryCredential>', re.IGNORECASE
 )
-# Account IDs and pricing UUIDs
-SKIDATA_ACCOUNT_RE = re.compile(rb'<AccountId>\s*([^<]+)\s*</AccountId>', re.IGNORECASE)
+# Account IDs and pricing UUIDs. This and the sender were "\s*([^<]+)\s*": a
+# space fits all three parts, so every way of sharing out a run of spaces was
+# tried before giving up, and the time grew with the cube of the run. 800
+# spaces after "<SenderId>" took 0.3 s; a full datagram of them, hours. The
+# value now starts at its first character that is not a space and ends at the
+# tag, one way only; the code trims the spaces after it.
+SKIDATA_ACCOUNT_RE = re.compile(rb'<AccountId>\s*([^<\s][^<]*)</AccountId>', re.IGNORECASE)
 SKIDATA_PRICING_RE = re.compile(
     rb'<(?:PricingId|PricingUuid)>\s*([0-9a-f-]{36})\s*</(?:PricingId|PricingUuid)>',
     re.IGNORECASE
 )
 # Sender/Gate PC identification
-SKIDATA_SENDER_RE = re.compile(rb'<SenderId>\s*([^<]+)\s*</SenderId>', re.IGNORECASE)
+SKIDATA_SENDER_RE = re.compile(rb'<SenderId>\s*([^<\s][^<]*)</SenderId>', re.IGNORECASE)
+# A card used as the ticket: its last four after a colon
+SKIDATA_CARD_ENTRY_RE = re.compile(rb'<EntryCredential>\s*:(\d{4})\s*</EntryCredential>',
+                                   re.IGNORECASE)
+# Names from the wire go into alerts and the vault: no more of one than this.
+MAX_PARKING_NAME = 100
 # GETEIP heartbeat: MAC + device ID + command + WAN IP + token
 GETEIP_RE = re.compile(
     rb'([0-9a-f]{12})\s+(K\d+)\s+GETEIP\s+(\d+\.\d+\.\d+\.\d+)\s+([0-9a-f]{40})',
@@ -725,14 +755,35 @@ DEFAULT_EXPLOITATION = {
 
 # HTTP Response headers (server info leakage)
 HTTP_RESPONSE_RE = re.compile(rb'^HTTP/\d\.\d\s+\d+', re.MULTILINE)
-HTTP_SERVER_RE = re.compile(rb'Server:\s*(.+?)(?:\r?\n)', re.IGNORECASE)
-HTTP_POWERED_BY_RE = re.compile(rb'X-Powered-By:\s*(.+?)(?:\r?\n)', re.IGNORECASE)
-HTTP_ASPNET_RE = re.compile(rb'X-AspNet-Version:\s*(.+?)(?:\r?\n)', re.IGNORECASE)
-HTTP_PHP_RE = re.compile(rb'X-PHP-Version:\s*(.+?)(?:\r?\n)', re.IGNORECASE)
-HTTP_GENERATOR_RE = re.compile(rb'X-Generator:\s*(.+?)(?:\r?\n)', re.IGNORECASE)
+HTTP_SERVER_RE = re.compile(rb'^Server:' + _HEADER_VALUE, _HEADER_FLAGS)
+HTTP_POWERED_BY_RE = re.compile(rb'^X-Powered-By:' + _HEADER_VALUE, _HEADER_FLAGS)
+HTTP_ASPNET_RE = re.compile(rb'^X-AspNet-Version:' + _HEADER_VALUE, _HEADER_FLAGS)
+HTTP_PHP_RE = re.compile(rb'^X-PHP-Version:' + _HEADER_VALUE, _HEADER_FLAGS)
+HTTP_GENERATOR_RE = re.compile(rb'^X-Generator:' + _HEADER_VALUE, _HEADER_FLAGS)
+
+# What a server's headers show of software long out of support. The last was
+# "ASP\.NET.*[1-3]\.", tried again from every "ASP.NET" in the value: now each
+# is read only as far as the next.
+OLD_SERVER_SOFTWARE = (
+    (re.compile(r'Apache/2\.[0-2]\.'), 'Apache 2.0-2.2 (end-of-life, known vulnerabilities)'),
+    (re.compile(r'PHP/[45]\.'), 'PHP 4.x or 5.x (end-of-life)'),
+    (re.compile(r'IIS/[5-7]\.'), 'IIS 5-7 (very old, many vulnerabilities)'),
+    (re.compile(r'nginx/1\.[0-9]\.'), 'nginx 1.0-1.9 (outdated)'),
+    (re.compile(r'OpenSSL/0\.'), 'OpenSSL 0.x (Heartbleed era)'),
+    (re.compile(r'ASP\.NET(?:(?!ASP\.NET).)*[1-3]\.'), 'Old ASP.NET version'),
+)
+# A server names its software in a few dozen characters. The value is kept for
+# the alert and the vulnerability check, so no more of it than that is.
+MAX_SERVER_HEADER = 200
+
+
+def header_text(match):
+    """A server header's value as kept: text, trimmed, MAX_SERVER_HEADER at most."""
+    return match.group(1).decode('utf-8', errors='replace').strip()[:MAX_SERVER_HEADER]
+
 
 # HTTP Request inspection
-HTTP_USER_AGENT_RE = re.compile(rb'User-Agent:\s*(.+?)(?:\r?\n)', re.IGNORECASE)
+HTTP_USER_AGENT_RE = re.compile(rb'^User-Agent:' + _HEADER_VALUE, _HEADER_FLAGS)
 
 # ─── Known suspicious/malicious user agents ──────────────────────────────────
 # Based on Emerging Threats ET USER_AGENTS ruleset categories.
@@ -826,9 +877,16 @@ def http_request_details(payload):
 # ─── Suspicious URL patterns (SQL injection, path traversal, etc.) ────────────
 # NOTE: These are matched against the HTTP REQUEST LINE ONLY (method + URL),
 # not the full payload body, to avoid false positives from response content.
-SUSPICIOUS_URL_PATTERNS = [
+# Two of these have "anything" in the middle: "select+ ... +from" and
+# "/wp-admin/ ... .php?". Written ".*", each was tried again from every
+# "select+" in the request, to the end of the line each time. The middle now
+# stops at the next "select+" (or WordPress path), which is where the next try
+# starts, so a request is read once and the same requests match.
+_WORDPRESS_PATH = rb'/wp-(?:admin|login|content/uploads)/'
+SUSPICIOUS_URL_PATTERNS = [(re.compile(_pattern, re.IGNORECASE), _name) for _pattern, _name in (
     # SQL injection — require URI context (query string indicators)
-    (rb"(?:union\+select|union%20select|select\+.*\+from|insert\+into|drop\+table|'%20or%20'1'='1|%27%20or)", 'SQL Injection attempt'),
+    (rb"(?:union\+select|union%20select|select\+(?:(?!select\+).)*\+from|insert\+into"
+     rb"|drop\+table|'%20or%20'1'='1|%27%20or)", 'SQL Injection attempt'),
     # Path traversal
     (rb'(?:\.\./\.\./|\.\.\\\.\.\\|%2e%2e%2f|%252e%252e)', 'Path traversal attempt'),
     # Command injection — require shell metachar + command
@@ -840,10 +898,10 @@ SUSPICIOUS_URL_PATTERNS = [
     # Common webshell paths (specific filenames)
     (rb'(?:/(?:cmd|shell|c99|r57|b374k|wso)\.(php|asp|jsp))', 'Webshell access attempt'),
     # WordPress exploit paths
-    (rb'(?:/wp-(?:admin|login|content/uploads)/.*\.php\?)', 'WordPress exploit probe'),
+    (_WORDPRESS_PATH + rb'(?:(?!' + _WORDPRESS_PATH + rb').)*\.php\?', 'WordPress exploit probe'),
     # Admin panel probes — standalone paths only (not /api/v1/admin/settings)
     (rb'^(?:GET|POST|PUT)\s+/(?:phpmyadmin|adminer|manager/html|jenkins|solr)(?:/|\s)', 'Admin panel probe'),
-]
+)]
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -2079,7 +2137,8 @@ class NetworkForensics:
             cmd_match = SKIDATA_COMMAND_RE.search(payload)
             cmd_type = cmd_match.group(1).decode('utf-8', errors='replace') if cmd_match else 'Unknown'
             sender_match = SKIDATA_SENDER_RE.search(payload)
-            sender = sender_match.group(1).decode('utf-8', errors='replace') if sender_match else src
+            sender = (sender_match.group(1).decode('utf-8', errors='replace').strip()
+                      [:MAX_PARKING_NAME] if sender_match else src)
             ticket_match = SKIDATA_TICKET_RE.search(payload)
             ticket_num = ticket_match.group(1).decode('utf-8', errors='replace') if ticket_match else ''
 
@@ -2182,8 +2241,7 @@ class NetworkForensics:
             # ── Credit-card-as-ticket (EntryCredential with :NNNN) ──
             elif not entry_cred_match and not last4_match:
                 # Check for colon-prefixed last-four in EntryCredential
-                cc_entry_re = re.search(rb'<EntryCredential>\s*:(\d{4})\s*</EntryCredential>',
-                                         payload, re.IGNORECASE)
+                cc_entry_re = SKIDATA_CARD_ENTRY_RE.search(payload)
                 if cc_entry_re:
                     last4 = cc_entry_re.group(1).decode('utf-8', errors='replace')
                     raw_value = (f"EntryCredential=:{last4}, Command={cmd_type}, "
@@ -2198,7 +2256,8 @@ class NetworkForensics:
             # ── General transaction metadata logging ──────────
             if cmd_match and not last4_match and not entry_cred_match:
                 account_match = SKIDATA_ACCOUNT_RE.search(payload)
-                account = account_match.group(1).decode('utf-8', errors='replace') if account_match else ''
+                account = (account_match.group(1).decode('utf-8', errors='replace').strip()
+                           [:MAX_PARKING_NAME] if account_match else '')
 
                 self._add_timeline_event(ts, 'parking_cmd',
                     f"Parking {cmd_type}: ticket={ticket_num}, "
@@ -2500,7 +2559,7 @@ class NetworkForensics:
             scan_region = payload[:min(header_end if header_end > 0 else 2048, 2048)]
 
             for pattern, attack_name in SUSPICIOUS_URL_PATTERNS:
-                if re.search(pattern, scan_region, re.IGNORECASE):
+                if pattern.search(scan_region):
                     dedup_key = (src, dst, attack_name)
                     if dedup_key not in self._http_attack_alerted:
                         self._http_attack_alerted.add(dedup_key)
@@ -2860,27 +2919,27 @@ class NetworkForensics:
         # Server header (e.g., "Apache/2.2.3 (CentOS)")
         match = HTTP_SERVER_RE.search(payload)
         if match:
-            findings['server'] = match.group(1).decode('utf-8', errors='replace').strip()
+            findings['server'] = header_text(match)
 
         # X-Powered-By (e.g., "PHP/5.3.3", "ASP.NET")
         match = HTTP_POWERED_BY_RE.search(payload)
         if match:
-            findings['x_powered_by'] = match.group(1).decode('utf-8', errors='replace').strip()
+            findings['x_powered_by'] = header_text(match)
 
         # ASP.NET version
         match = HTTP_ASPNET_RE.search(payload)
         if match:
-            findings['aspnet_version'] = match.group(1).decode('utf-8', errors='replace').strip()
+            findings['aspnet_version'] = header_text(match)
 
         # PHP version
         match = HTTP_PHP_RE.search(payload)
         if match:
-            findings['php_version'] = match.group(1).decode('utf-8', errors='replace').strip()
+            findings['php_version'] = header_text(match)
 
         # X-Generator
         match = HTTP_GENERATOR_RE.search(payload)
         if match:
-            findings['generator'] = match.group(1).decode('utf-8', errors='replace').strip()
+            findings['generator'] = header_text(match)
 
         if not findings:
             return
@@ -2901,16 +2960,8 @@ class NetworkForensics:
             # smart plugs was two MEDIUM "Sensitive Data in Transit" alerts.
 
             # Very old/known-vulnerable versions
-            old_patterns = [
-                (r'Apache/2\.[0-2]\.', 'Apache 2.0-2.2 (end-of-life, known vulnerabilities)'),
-                (r'PHP/[45]\.', 'PHP 4.x or 5.x (end-of-life)'),
-                (r'IIS/[5-7]\.', 'IIS 5-7 (very old, many vulnerabilities)'),
-                (r'nginx/1\.[0-9]\.', 'nginx 1.0-1.9 (outdated)'),
-                (r'OpenSSL/0\.', 'OpenSSL 0.x (Heartbleed era)'),
-                (r'ASP\.NET.*[1-3]\.', 'Old ASP.NET version'),
-            ]
-            for pattern, desc in old_patterns:
-                if re.search(pattern, value):
+            for pattern, desc in OLD_SERVER_SOFTWARE:
+                if pattern.search(value):
                     risk = 'HIGH'
                     details_parts.append(f"  ⚠ {desc}")
 
