@@ -16,6 +16,7 @@ UnRAR library.
 """
 
 import bz2
+import contextlib
 import gzip
 import lzma
 import os
@@ -27,15 +28,19 @@ import zlib
 ZIP, TAR, GZIP, BZIP2, XZ, SEVENZIP, RAR = 'zip', 'tar', 'gzip', 'bzip2', 'xz', '7z', 'rar'
 RAR_REASON = 'RAR archive not opened (reading RAR needs the non-free UnRAR library)'
 
-_TAR_MODES = {GZIP: ('r:gz', 'r|gz'), BZIP2: ('r:bz2', 'r|bz2'), XZ: ('r:xz', 'r|xz')}
-_OPENERS = {GZIP: gzip.open, BZIP2: bz2.open, XZ: lzma.open}
+_OPENERS = {TAR: open, GZIP: gzip.open, BZIP2: bz2.open, XZ: lzma.open}
 _SUFFIXES = {GZIP: ('.gz', '.gzip', '.z'), BZIP2: ('.bz2', '.bzip2'), XZ: ('.xz', '.lzma')}
 _READ_ERRORS = (tarfile.TarError, zipfile.BadZipFile, OSError, EOFError, lzma.LZMAError,
                 zlib.error, ValueError)
+MAX_TAR_HEADER = 4 * 1024 ** 2     # one member's headers, extended ones and sparse map included
 
 
 class ArchiveError(Exception):
     """An archive that cannot be opened; the message is the reason to report."""
+
+
+class ArchiveLimit(Exception):
+    """An archive hit a decompression limit; the message says which."""
 
 
 class Member:
@@ -98,10 +103,10 @@ def walk(path, kind, name, visit, skip, make_writer=None):
         if kind == ZIP:
             _walk_zip(path, visit, skip)
         elif kind == TAR:
-            _walk_tar(path, 'r|', visit, skip)
-        elif kind in _TAR_MODES:
+            _walk_tar(path, kind, visit, skip)
+        elif kind in _SUFFIXES:
             if _holds_tar(path, kind):
-                _walk_tar(path, _TAR_MODES[kind][1], visit, skip)
+                _walk_tar(path, kind, visit, skip)
             else:
                 visit(Member(_inner_name(name, kind), opener=lambda: _OPENERS[kind](path, 'rb'),
                              compressed=os.path.getsize(path)))
@@ -124,12 +129,97 @@ def _inner_name(name, kind):
     return base + '.decompressed'
 
 
+class _Inflated:
+    """
+    A tar's bytes, decompressed no further than they are asked for. tarfile's
+    own stream reader inflates every block of compressed input in full, and
+    10 KB of bzip2 can hold gigabytes; the standard file objects stop at the
+    size requested. Each read takes one piece at a time, so the good bytes
+    ahead of damage, or ahead of junk after a gzip stream, still arrive
+    before the error does.
+    """
+
+    def __init__(self, raw):
+        self._raw = raw
+        self._error = None
+
+    def read(self, size):
+        pieces = []
+        while size > 0 and self._error is None:
+            try:
+                piece = self._raw.read1(size)
+            except (OSError, EOFError, lzma.LZMAError, zlib.error) as e:
+                self._error = e
+                break
+            if not piece:
+                break
+            pieces.append(piece)
+            size -= len(piece)
+        if self._error is not None and not pieces:
+            raise tarfile.ReadError('invalid compressed data') from self._error
+        return b''.join(pieces)
+
+
+class _HeaderGuard:
+    """
+    What tarfile reads the decompressed archive through. tarfile takes the
+    size a pax or GNU long-name header declares and reads that much into
+    memory in one go, and follows a sparse map for as long as the archive
+    says it goes on, all before the caller has been handed a byte to count:
+    a few hundred bytes of bzip2 can claim gigabytes. So no read may end
+    past `limit`, which _GuardedTar keeps one allowance beyond where the
+    next header starts.
+    """
+
+    def __init__(self, fileobj):
+        self._fileobj = fileobj
+        self.limit = MAX_TAR_HEADER
+
+    def read(self, size=-1):
+        if size is None or size < 0 or self._fileobj.tell() + size > self.limit:
+            raise ArchiveLimit(f'a tar header of more than {MAX_TAR_HEADER // 1024 ** 2} MB, '
+                               'which looks like a decompression bomb')
+        return self._fileobj.read(size)
+
+    def __getattr__(self, name):
+        return getattr(self._fileobj, name)
+
+
+class _GuardedTar(tarfile.TarFile):
+    """A TarFile that reads through a _HeaderGuard."""
+
+    def __init__(self, name=None, mode='r', fileobj=None, **kwargs):
+        if fileobj is not None:
+            fileobj = _HeaderGuard(fileobj)
+        super().__init__(name, mode, fileobj, **kwargs)
+
+    def next(self):
+        member = super().next()
+        # self.offset is now where the header after this member starts: the
+        # member's own data ends there, and the headers that follow get the
+        # allowance. Until the first header is read the guard's own limit holds.
+        if isinstance(self.fileobj, _HeaderGuard):
+            self.fileobj.limit = self.offset + MAX_TAR_HEADER
+        return member
+
+
+@contextlib.contextmanager
+def _open_tar(path, kind):
+    # Stream mode ('r|'): members are read in order without seeking, which is
+    # the only cheap way through a compressed tar.
+    with _OPENERS[kind](path, 'rb') as raw, \
+            _GuardedTar.open(fileobj=_Inflated(raw), mode='r|') as tf:
+        yield tf
+
+
 def _holds_tar(path, kind):
-    # tarfile reads and checks only the first header block here, so this costs
-    # one small decompression, not the whole file.
+    # tarfile reads and checks only the first header here, so this costs one
+    # small decompression, not the whole file.
     try:
-        with tarfile.open(path, _TAR_MODES[kind][0]) as tf:
+        with _open_tar(path, kind) as tf:
             return tf.firstmember is not None
+    except ArchiveLimit:
+        return True        # a tar, with a first header the walk will report
     except _READ_ERRORS:
         return False
 
@@ -152,10 +242,8 @@ def _walk_zip(path, visit, skip):
                              size=info.file_size, compressed=info.compress_size))
 
 
-def _walk_tar(path, mode, visit, skip):
-    # Stream mode ('r|'): members are read in order without seeking, which is
-    # the only cheap way through a compressed tar.
-    with tarfile.open(path, mode) as tf:
+def _walk_tar(path, kind, visit, skip):
+    with _open_tar(path, kind) as tf:
         for ti in tf:
             if ti.isdir():
                 continue

@@ -62,8 +62,7 @@ _ARCHIVE_EXTS = ('.zip', '.jar', '.war', '.ear', '.apk', '.aab', '.whl', '.nupkg
 _SEVERITY_ORDER = ('INFO', 'LOW', 'MEDIUM', 'HIGH', 'CRITICAL')
 
 
-class ArchiveLimit(Exception):
-    """An archive hit a decompression limit; the message says which."""
+ArchiveLimit = archives.ArchiveLimit
 
 
 class _Cancelled(Exception):

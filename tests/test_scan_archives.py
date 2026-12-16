@@ -10,10 +10,12 @@ import io
 import json
 import lzma
 import os
+import random
 import shutil
 import sys
 import tarfile
 import tempfile
+import tracemalloc
 import unittest
 import zipfile
 import zlib
@@ -54,6 +56,30 @@ def zip_bytes(members, compression=zipfile.ZIP_DEFLATED):
         for name, data in members.items():
             zf.writestr(name, data)
     return buf.getvalue()
+
+
+def tar_header(name, size, kind, more_sparse=False):
+    """One raw header block, for archives tarfile itself would not write."""
+    info = tarfile.TarInfo(name)
+    info.size = size
+    info.type = kind
+    block = bytearray(info.tobuf(tarfile.GNU_FORMAT))
+    if more_sparse:
+        block[482] = 1                     # "the sparse map goes on in the next block"
+        block[148:156] = b' ' * 8
+        block[148:156] = b'%06o\0 ' % sum(block)
+    return bytes(block)
+
+
+def compressed_run(compressor, head, filler, total):
+    """`head`, then `filler` repeated to `total` bytes, compressed a piece at a
+    time so that the test never holds the expanded bytes itself."""
+    piece = filler * (1024 * 1024 // len(filler))
+    out = [compressor.compress(head)]
+    for _ in range(total // len(piece)):
+        out.append(compressor.compress(piece))
+    out.append(compressor.flush())
+    return b''.join(out)
 
 
 class _Case(unittest.TestCase):
@@ -216,6 +242,90 @@ class TestSafety(_Case):
                 self.assertIn('decompression bomb', errors[f'{name}/zeros.bin'])
                 self.assertEqual(report['secrets'], [], 'the rest of the archive is not opened')
                 self.assertTrue(any('decompression bomb' in s['reason'] for s in report['skipped']))
+
+    def test_a_tar_header_cannot_claim_its_way_into_memory(self):
+        # tarfile reads the size a pax or GNU long-name header declares into
+        # memory in one go, and follows a sparse map for as long as the
+        # archive says to, before the scan has a byte to count. The claims
+        # here are kept modest so that a failure cannot exhaust the machine.
+        claim = 200 * 1024 * 1024
+        one = tar_bytes({'first.txt': b'hello'})[:1024]
+        sparse_more = (b'00000000001\0' * 42).ljust(504, b'\0') + b'\x01' + b'\0' * 7
+        cases = {
+            'first.tar.bz2': compressed_run(
+                bz2.BZ2Compressor(), tar_header('x', claim, tarfile.XHDTYPE), b'\0', claim),
+            'later.tar.gz': compressed_run(
+                zlib.compressobj(1, zlib.DEFLATED, 31),
+                one + tar_header('x', claim, tarfile.GNUTYPE_LONGNAME), b'\0', claim),
+            'sparse.tgz': compressed_run(
+                zlib.compressobj(1, zlib.DEFLATED, 31),
+                one + tar_header('x', 0, tarfile.GNUTYPE_SPARSE, more_sparse=True),
+                sparse_more, 48 * 1024 * 1024),
+        }
+        for name, data in cases.items():
+            with self.subTest(name=name):
+                path = self.file(name, data)
+                tracemalloc.start()
+                try:
+                    report = self.scan(path)
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+                self.assertLess(peak, 32 * 1024 * 1024, 'the header was read into memory')
+                self.assertIn('decompression bomb', self.reasons(report)[name])
+                if name != 'first.tar.bz2':
+                    self.assertEqual([f['file'] for f in report['files'] if f['type'] == 'file'],
+                                     [f'{name}/first.txt'], 'the member ahead of it is still read')
+
+    def test_a_compressed_tar_is_inflated_a_piece_at_a_time(self):
+        # tarfile's own stream reader inflates each 10 KB of compressed input
+        # in full, which for bzip2 can be gigabytes, before a byte is counted
+        claim = 200 * 1024 * 1024
+        path = self.file('zeros.tar.bz2', compressed_run(
+            bz2.BZ2Compressor(), tar_header('zeros.bin', claim, tarfile.REGTYPE), b'\0', claim))
+        with mock.patch.object(batch_scan, 'RATIO_FLOOR', 64 * 1024):
+            tracemalloc.start()
+            try:
+                report = self.scan(path)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+        self.assertLess(peak, 32 * 1024 * 1024, 'the member was inflated in one piece')
+        errors = {f['file']: f.get('error', '') for f in report['files']}
+        self.assertIn('decompression bomb', errors['zeros.tar.bz2/zeros.bin'])
+
+    def test_a_damaged_or_padded_compressed_tar_gives_up_what_it_holds(self):
+        # bytes that do not compress, so that two thirds of the gzip ends inside b.conf
+        noise = random.Random(7).randbytes(60000)
+        plain = tar_bytes({'a.conf': SECRET_LINE % 1, 'b.conf': SECRET_LINE % 2 + noise})
+        whole = gzip.compress(plain)
+        report = self.scan(self.file('junk-after.tgz', whole + b'not gzip' * 8))
+        self.assertEqual(self.secret_files(report), ['junk-after.tgz/a.conf', 'junk-after.tgz/b.conf'])
+        self.assertFalse(any('error' in f for f in report['files']))
+        report = self.scan(self.file('two-streams.tar.bz2',
+                                     bz2.compress(plain[:10240]) + bz2.compress(plain[10240:])))
+        self.assertEqual(self.secret_files(report),
+                         ['two-streams.tar.bz2/a.conf', 'two-streams.tar.bz2/b.conf'])
+        report = self.scan(self.file('cut-short.tgz', whole[:len(whole) * 2 // 3]))
+        errors = {f['file']: f.get('error', '') for f in report['files']}
+        self.assertEqual(self.secret_files(report), ['cut-short.tgz/a.conf'])
+        self.assertIn('unreadable gzip archive', errors['cut-short.tgz'])
+
+    def test_long_names_and_pax_headers_of_ordinary_size_still_open(self):
+        long_name = 'deep/' * 60 + 'app.conf'
+        for fmt in (tarfile.GNU_FORMAT, tarfile.PAX_FORMAT):
+            with self.subTest(format=fmt):
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode='w:gz', format=fmt) as tf:
+                    for name in (long_name, 'second.conf'):
+                        info = tarfile.TarInfo(name)
+                        info.size = len(SECRET_LINE % 1)
+                        info.pax_headers = {'comment': 'x' * 70000}
+                        tf.addfile(info, io.BytesIO(SECRET_LINE % 1))
+                report = self.scan(self.file('long.tgz', buf.getvalue()))
+                self.assertEqual(self.secret_files(report),
+                                 [f'long.tgz/{long_name}', 'long.tgz/second.conf'])
+                self.assertEqual(report['skipped'], [])
 
     def test_one_budget_covers_an_archive_and_everything_inside_it(self):
         members = {f'part{i}.txt': (SECRET_LINE % i) + b'filler text\n' * 5000 for i in range(4)}
