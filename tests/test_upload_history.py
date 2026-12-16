@@ -219,6 +219,24 @@ class TestUpkeep(unittest.TestCase):
         h.attach(path)
         self.assertEqual(h._pairs, {'a|ip:x': {'days': {}, 'held': False}})
 
+    def test_a_file_that_cannot_be_read_is_set_aside_not_saved_over(self):
+        """It was taken as empty, and the next save wrote this run's few days
+        over thirty days of every program's uploads."""
+        from src.upload_history import UploadHistory
+        folder = tempfile.mkdtemp()
+        path = os.path.join(folder, 'uploads.json')
+        broken = '{"version": 1, "pairs": {"backup.exe|ip:93.184.1.7": {"days": {'
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(broken)
+        h = UploadHistory(1)
+        h.attach(path)
+        h.add('a.exe', PEER, 1.5 * MB, T0)
+        h.flush(T0 + 60)
+        h.save(force=True)
+        [aside] = [n for n in os.listdir(folder) if n.startswith('uploads.json.broken-')]
+        with open(os.path.join(folder, aside), encoding='utf-8') as f:
+            self.assertEqual(f.read(), broken)
+
 
 class _Verifier:
     """A process verifier that answers with the signature it was given."""

@@ -219,7 +219,10 @@ class UploadHistory:
         except FileNotFoundError:
             return
         except Exception as e:
-            logger.warning("Upload history %s unreadable, starting fresh: %s", path, e)
+            # Set aside: carrying on from empty, the next save wrote this run's
+            # few days over thirty days of every program's uploads.
+            from src.config import set_aside
+            set_aside(path, e, 'upload history')
             return
         pairs = data.get('pairs') if isinstance(data, dict) else None
         if not isinstance(pairs, dict):
