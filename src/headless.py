@@ -1100,14 +1100,18 @@ class HeadlessServer:
 
     def _route_devices(self, params):
         summary = self.app.device_learner.get_summary()
-        # The UniFi console's names, when it is configured (src/unifi.py).
+        # The UniFi console's names, when it is configured (src/unifi.py); else
+        # the name the device gave itself (DHCP, mDNS, LLMNR, NetBIOS), which
+        # stays in 'hostname' either way.
         unifi = getattr(self.app, 'unifi', None)
-        if unifi is not None and unifi.count:
-            for device in summary.get('devices', []):
-                client = unifi.client_for(ip=device.get('ip'), mac=device.get('mac'))
-                if client:
-                    device['name'] = client['name']
-                    device['connection'] = client['connection']
+        consoles = unifi is not None and unifi.count
+        for device in summary.get('devices', []):
+            client = consoles and unifi.client_for(ip=device.get('ip'), mac=device.get('mac'))
+            if client:
+                device['name'] = client['name']
+                device['connection'] = client['connection']
+            elif device.get('hostname') and device['hostname'] != '—':
+                device['name'] = device['hostname']
         return summary, 'application/json'
 
     def _route_metrics(self, params):

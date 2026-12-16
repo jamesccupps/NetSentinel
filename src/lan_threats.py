@@ -383,7 +383,7 @@ class LanThreatMonitor:
         # gave itself, for the device list: source is 'dhcp' (option 12),
         # 'dhcp-vendor-class' (option 60), 'mdns', 'llmnr' or 'netbios'. mac is
         # '' when the frame carried none worth keeping. The name is the
-        # sender's choice, cut and cleaned for display (_display_name), and is
+        # sender's choice, cut and cleaned for display (display_name), and is
         # never used to decide anything. None: names are not read.
         self.on_device_name = None
         self._names_told = {}             # (mac, ip, source) -> (name, when)
@@ -1078,7 +1078,7 @@ class LanThreatMonitor:
             self._tell_name(mac if _usable_mac(mac) else '', pkt.src_ip, short, source, now)
 
     def _tell_name(self, mac, ip, name, source, now):
-        name = _display_name(name)
+        name = display_name(name)
         if not name:
             return
         key = (mac, ip, source)
@@ -1287,7 +1287,7 @@ UPLOAD_MIN_WINDOWS = 12          # an hour of history before judging
 UPLOAD_ALPHA = 0.1
 
 
-def _display_name(raw):
+def display_name(raw):
     """
     A name off the network, fit only to be shown: control and formatting
     characters out (a terminal escape, a line break, a right-to-left override

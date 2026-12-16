@@ -152,6 +152,8 @@ _DROP_KEYS = {'value', 'raw', 'value_raw', 'value_masked', 'raw_value', 'payload
               'packet_capture', 'packet_capture_note', 'cookies', 'headers',
               # UniFi's device names ("Sam's phone"): people's names, local only.
               'src_name', 'dst_name',
+              # And the names devices give themselves ("Sams-iPhone"), the same.
+              'device_name', 'device_name_source',
               # Card and RFID fields, even masked: a hard rule keeps them out of
               # anything sent to an AI.
               'tag_value', 'tag_masked', 'transponder_id', 'last_four', 'card_number',

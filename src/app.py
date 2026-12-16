@@ -268,6 +268,7 @@ class NetSentinelApp:
         # A BACnet device announcing itself is a building controller in the
         # device list (it used to be a "credential" in the vault).
         self.forensics.on_bacnet_device = self.device_learner.note_bacnet_device
+        self._connect_device_names()
 
         # Baseline whitelist: learns normal domains/IPs/ports automatically
         from src.baseline_whitelist import BaselineWhitelist
@@ -576,8 +577,24 @@ class NetSentinelApp:
                 k: t for k, t in self._alert_cooldowns.items() if t >= cutoff}
         return True
 
+    def _connect_device_names(self):
+        """
+        The names devices give themselves on the LAN (DHCP, mDNS, LLMNR,
+        NetBIOS), which the LAN monitor reads, into their profiles. Nothing
+        took them before: DeviceLearner.observe_dhcp had no caller, and every
+        device's host name was blank.
+        """
+        lan = getattr(self.ids_engine, 'lan', None)
+        if lan is not None:
+            lan.on_device_name = self.device_learner.observe_name
+
     def _name_devices(self, alert):
-        """The UniFi console's names for the alert's hosts, when it knows them."""
+        """
+        The UniFi console's names for the alert's hosts, when it knows them;
+        and for a new device, the name it gave itself if it has by now.
+        """
+        if alert.rule_id == 'NEW-DEVICE':
+            self._name_new_device(alert)
         unifi = getattr(self, 'unifi', None)
         if unifi is None or not unifi.count:
             return
@@ -585,6 +602,21 @@ class NetSentinelApp:
             name = unifi.name_for(ip=getattr(alert, f'{side}_ip', ''))
             if name:
                 alert.evidence[f'{side}_name'] = name
+
+    def _name_new_device(self, alert):
+        """A NEW-DEVICE alert's device's own name, when one has been heard.
+        It is usually first seen in the same DHCP exchange that names it."""
+        learner = getattr(self, 'device_learner', None)
+        if learner is None:
+            return
+        ev = alert.evidence
+        # By its MAC first: that is the device the alert is about.
+        dev = learner.get_device(mac=ev['mac']) if ev.get('mac') else None
+        if dev is None:
+            dev = learner.get_device(ip=ev.get('ip_address') or alert.src_ip)
+        if dev is not None and dev.hostname:
+            ev['device_name'] = dev.hostname
+            ev['device_name_source'] = dev.hostname_source
 
     def _emit_alert(self, alert):
         """Deliver a finished alert to storage, the GUI and the correlator."""

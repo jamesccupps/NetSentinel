@@ -34,6 +34,7 @@ from collections import defaultdict, Counter
 from datetime import datetime
 
 from src.ipcache import classify
+from src.lan_threats import DEVICE_NAME_MAX, display_name
 
 logger = logging.getLogger("NetSentinel.DeviceLearner")
 
@@ -70,11 +71,25 @@ _DEVICE_SIGNATURES = {
 }
 
 
+# Where a device's own name came from (LanThreatMonitor.on_device_name), by how
+# far it is the device's chosen host name. A DHCP host name is what the device
+# calls itself when it asks for its address; an mDNS, LLMNR or NetBIOS name is
+# as often a service's, a Bonjour name or a short form. A name of the same or a
+# better source replaces an older one; a worse one does not.
+NAME_SOURCE_RANK = {'dhcp': 2, 'mdns': 1, 'llmnr': 1, 'netbios': 1}
+
+
+def _shown_name(name):
+    """A name off the network or out of the saved file, fit to show (bounded,
+    no control or formatting characters)."""
+    return display_name(name)[:DEVICE_NAME_MAX] if name else ''
+
+
 class DeviceProfile:
     """Profile for a single observed device."""
 
     __slots__ = [
-        'ip', 'mac', 'hostname', 'vendor_class', 'first_seen', 'last_seen',
+        'ip', 'mac', 'hostname', 'hostname_source', 'vendor_class', 'first_seen', 'last_seen',
         'device_type', 'services_seen', 'dst_ports_used', 'protocols_used',
         'dns_domains', 'packet_count', 'byte_count', 'mdns_services',
         'src_ports_served', 'confidence', 'is_gateway',
@@ -84,6 +99,7 @@ class DeviceProfile:
         self.ip = ip
         self.mac = mac.lower() if mac else ""
         self.hostname = ""
+        self.hostname_source = ""        # NAME_SOURCE_RANK's key, or '' when unknown
         self.vendor_class = ""
         self.first_seen = time.time()
         self.last_seen = self.first_seen
@@ -104,6 +120,7 @@ class DeviceProfile:
             'ip': self.ip,
             'mac': self.mac,
             'hostname': self.hostname,
+            'hostname_source': self.hostname_source,
             'vendor_class': self.vendor_class,
             'first_seen': self.first_seen,
             'last_seen': self.last_seen,
@@ -122,8 +139,12 @@ class DeviceProfile:
     @classmethod
     def from_dict(cls, data):
         dev = cls(data['ip'], data.get('mac', ''))
-        dev.hostname = data.get('hostname', '')
-        dev.vendor_class = data.get('vendor_class', '')
+        # The file is one any program running as the owner could write: the
+        # names are cleaned as they were when they came off the network.
+        dev.hostname = _shown_name(str(data.get('hostname') or ''))
+        source = data.get('hostname_source', '')
+        dev.hostname_source = source if source in NAME_SOURCE_RANK else ''
+        dev.vendor_class = _shown_name(str(data.get('vendor_class') or ''))
         dev.first_seen = data.get('first_seen', time.time())
         dev.last_seen = data.get('last_seen', time.time())
         dev.device_type = data.get('device_type', 'unknown')
@@ -265,9 +286,34 @@ class DeviceLearner:
                 dev.mac = mac.lower()
                 self._mac_to_ip[mac.lower()] = ip
             if hostname:
-                dev.hostname = hostname
+                dev.hostname = _shown_name(hostname)
+                dev.hostname_source = 'dhcp'
             if vendor_class:
-                dev.vendor_class = vendor_class
+                dev.vendor_class = _shown_name(vendor_class)
+
+    def observe_name(self, mac, ip, name, source):
+        """
+        A name a device gave itself (LanThreatMonitor.on_device_name): source
+        'dhcp', 'mdns', 'llmnr' or 'netbios' for its host name, ranked by
+        NAME_SOURCE_RANK, or 'dhcp-vendor-class' for its DHCP client. Only for
+        a device on this network. The name is the sender's choice: it is only
+        ever shown, and decides nothing.
+        """
+        rank = NAME_SOURCE_RANK.get(source)
+        if (rank is None and source != 'dhcp-vendor-class') or not self._is_local_device(ip):
+            return
+        name = _shown_name(name)
+        if not name:
+            return
+        with self._lock:
+            dev = self._get_or_create(ip, mac)
+            if mac and not dev.mac and _usable_mac(mac.lower()):
+                dev.mac = mac.lower()
+                self._mac_to_ip[dev.mac] = ip
+            if rank is None:
+                dev.vendor_class = name
+            elif not dev.hostname or rank >= NAME_SOURCE_RANK.get(dev.hostname_source, 0):
+                dev.hostname, dev.hostname_source = name, source
 
     def _is_local_device(self, ip):
         """
@@ -495,6 +541,7 @@ class DeviceLearner:
                         'ip': d.ip,
                         'mac': d.mac,
                         'hostname': d.hostname or '—',
+                        'hostname_source': d.hostname_source if d.hostname else '',
                         'type': d.device_type,
                         'confidence': f"{d.confidence:.0%}",
                         'packets': d.packet_count,

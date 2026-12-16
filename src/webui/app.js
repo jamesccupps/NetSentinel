@@ -782,7 +782,7 @@ function renderDevices() {
   const column = DEVICE_COLUMNS.find((c) => c.key === key);
   const shown = (d.devices || []).filter((x) =>
     (deviceView.type === 'ALL' || x.type === deviceView.type) &&
-    (!q || [x.ip, x.hostname, x.mac].some((f) => String(f || '').toLowerCase().includes(q))));
+    (!q || [x.ip, x.name, x.hostname, x.mac].some((f) => String(f || '').toLowerCase().includes(q))));
   if (column) {
     shown.sort((a, b) => {
       const va = column.sort(a), vb = column.sort(b);
@@ -791,7 +791,8 @@ function renderDevices() {
   }
   const rows = shown.map((x) => h('tr', null,
     h('td', { class: 'mono' }, x.ip),
-    h('td', { title: x.name && x.hostname !== '—' ? `hostname ${x.hostname}` : null }, x.name || x.hostname || '—'),
+    h('td', { title: x.hostname && x.hostname !== '—' ? `calls itself ${x.hostname}${x.hostname_source ? ` (${x.hostname_source})` : ''}` : null },
+      x.name || x.hostname || '—'),
     h('td', { class: 'mono' }, x.mac || '—'),
     h('td', null, x.type), h('td', { class: 'num' }, x.confidence), h('td', { class: 'num' }, fmtNum(x.packets)),
     h('td', { class: 'mono' }, x.last_seen), h('td', { class: 'wrap' }, (x.services || []).join(', '))));
@@ -815,7 +816,8 @@ const ipKey = (ip) => String(ip || '').includes(':') ? `z${ip}`
   : String(ip || '').split('.').map((n) => n.padStart(3, '0')).join('.');
 const DEVICE_COLUMNS = [
   { key: 'ip', label: 'IP', sort: (x) => ipKey(x.ip) },
-  // The UniFi console's name when it is configured, else what the device announced.
+  // The UniFi console's name when it knows the device, else what the device
+  // calls itself (DHCP, mDNS, LLMNR, NetBIOS); the tooltip says which source.
   { key: 'hostname', label: 'Name', sort: (x) => String(x.name || x.hostname || '~').toLowerCase() },
   { key: 'mac', label: 'MAC', sort: (x) => String(x.mac || '~') },
   { key: 'type', label: 'Type', sort: (x) => String(x.type || '') },
