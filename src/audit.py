@@ -531,6 +531,11 @@ def validate_network(text, interfaces=None):
         except ValueError:
             raise ScopeError(f'"{raw[:60]}" is not a network; use CIDR, like 192.168.1.0/24.',
                              'invalid') from None
+    if getattr(net.network_address, 'scope_id', None):
+        # A ULA needs no interface scope, and the scope is free text that would
+        # otherwise ride into the saved record's file name.
+        raise ScopeError(f'{_unscoped(net)} was given with an interface scope (%...); '
+                         'give the network without it.', 'invalid')
     if any(net.version == lb.version and net.subnet_of(lb) for lb in _LOOPBACK):
         raise ScopeError(f'{net} is loopback; the audit only scans real networks.', 'loopback')
     if net.version == 6 and net.subnet_of(_V6_LINK_LOCAL):
@@ -1415,12 +1420,25 @@ def _store_dir(store_dir=None):
     return store_dir or os.path.join(_config.DB_DIR, 'audit')
 
 
+def _unscoped(net):
+    """The network without an IPv6 scope id: fd00::%1/112 is fd00::/112."""
+    if getattr(net.network_address, 'scope_id', None):
+        return type(net)((int(net.network_address), net.prefixlen))
+    return net
+
+
 def _slug(net):
-    return str(net).replace(':', '-').replace('/', '_')
+    text = str(net)
+    try:
+        text = str(_unscoped(ipaddress.ip_network(text, strict=False)))
+    except ValueError:
+        pass
+    # Whatever the text, the name stays one plain file name inside the store.
+    return re.sub(r'[^0-9A-Za-z._-]', '-', text.replace(':', '-').replace('/', '_'))
 
 
 def _record_files(network, store_dir=None):
-    net = ipaddress.ip_network(str(network), strict=False)
+    net = _unscoped(ipaddress.ip_network(str(network), strict=False))
     directory = _store_dir(store_dir)
     prefix = _slug(net) + '__'
     try:
@@ -1441,7 +1459,10 @@ def _save_record(record, store_dir=None, keep=20):
             break
         stamp += timedelta(microseconds=1)
     _config.atomic_write_json(path, record, indent=2)
-    _, _, names = _record_files(record['network'], store_dir)
+    try:
+        _, _, names = _record_files(record['network'], store_dir)
+    except ValueError:
+        names = []
     for old in names[max(1, int(keep)):]:
         try:
             os.remove(os.path.join(directory, old))

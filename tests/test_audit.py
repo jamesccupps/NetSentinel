@@ -283,6 +283,15 @@ class TestScope(RunCase):
         report = self.audit(prober, config=FakeConfig(enabled=False), require_enabled=False)
         self.assertTrue(report['complete'])
 
+    def test_a_scoped_ipv6_network_is_refused(self):
+        # the scope rode into the saved record's file name, and a scope of
+        # x\..\..\..\escaped put that file above the audit folder
+        ula = [('ula', 'fd00::5/64')]
+        for text in ('fd00::%1/112', 'fd00::%x\\..\\..\\..\\escaped/124', 'fd00::%eth0'):
+            with self.subTest(text=text):
+                self.refuse(text, ula, 'invalid')
+        self.assertEqual(str(audit.validate_network('fd00::/112', ula)), 'fd00::/112')
+
     def test_saved_choices_are_revalidated(self):
         cfg = FakeConfig(networks=['10.77.0.0/24', '8.8.8.0/24', 'junk', '10.99.0.0/24'])
         self.assertEqual(audit.saved_networks(cfg), ['10.77.0.0/24'])
@@ -1181,6 +1190,21 @@ class TestPersistenceAndDiff(RunCase):
             f.write('{"truncated": ')
         rec = audit.last_report(NET, self.store)
         self.assertIn('10.77.0.11', {h['ip'] for h in rec['hosts']})
+
+    def test_a_record_stays_in_its_folder_whatever_the_network_text(self):
+        store = os.path.join(self.store, 'audit')
+        for network in ('fd00::%x\\..\\..\\..\\escaped/124', 'fd00::%x/../../escaped/124',
+                        '10.77.0.0/24'):
+            with self.subTest(network=network):
+                path = audit._save_record({'network': network, 'hosts': []}, store)
+                self.assertEqual(os.path.dirname(os.path.abspath(path)), os.path.abspath(store))
+        self.assertEqual(os.listdir(self.store), ['audit'])
+
+    def test_a_scope_does_not_make_another_network(self):
+        audit._save_record({'network': 'fd00::/112', 'started': 't1', 'hosts': []}, self.store)
+        self.assertEqual(audit.last_report('fd00::%1/112', self.store)['started'], 't1')
+        directory, key, names = audit._record_files('fd00::%1/112', self.store)
+        self.assertEqual((key, len(names)), ('fd00::/112', 1))
 
     def test_saved_under_the_data_directory_by_default(self):
         from src import config
