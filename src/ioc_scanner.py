@@ -372,9 +372,12 @@ class IOCScanner:
         # ─── TOR / Anonymizer Detection ──────────────────────
         # Only when 9050 is the server's end (capture.TcpRoles): replies to this
         # computer's own outgoing port 9050, from a Raspberry Pi, were "Tor".
+        # And only TCP, which Tor's SOCKS and control ports are: one UDP packet to
+        # a WireGuard or BitTorrent peer listening on 9050 was "Tor" as well.
         server = getattr(pkt_info, 'server_port', 0)
-        if pkt_info.dst_port in TOR_PORTS and server in (0, pkt_info.dst_port) and self._hold(
-                f"IOC-TOR:{pkt_info.src_ip}:{pkt_info.dst_ip}", now):
+        if pkt_info.protocol == 'TCP' and pkt_info.dst_port in TOR_PORTS \
+                and server in (0, pkt_info.dst_port) and self._hold(
+                    f"IOC-TOR:{pkt_info.src_ip}:{pkt_info.dst_ip}", now):
             findings.append({
                 'rule_id': 'IOC-TOR',
                 'severity': 'HIGH',

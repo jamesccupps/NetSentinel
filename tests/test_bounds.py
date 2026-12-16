@@ -196,7 +196,8 @@ class TestIocScanner(unittest.TestCase):
                                            timestamp=3_000_000.0 + i))
             doh += sum(1 for f in found if f['rule_id'] == 'IOC-DOH-BYPASS')
             found = s.check_packet_ioc(pkt(src_ip='10.0.0.7', dst_ip='45.155.205.9',
-                                           dst_port=9050, timestamp=3_000_000.0 + i))
+                                           dst_port=9050, protocol='TCP',
+                                           timestamp=3_000_000.0 + i))
             tor += sum(1 for f in found if f['rule_id'] == 'IOC-TOR')
         self.assertEqual((doh, tor), (1, 1))
 
