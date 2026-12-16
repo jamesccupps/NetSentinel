@@ -126,5 +126,48 @@ class TestACommandInjectionIsInWhatCarriesOne(unittest.TestCase):
                          ['Shellshock (CVE-2014-6271) exploit attempt'])
 
 
+
+class TestARedisConnectionOpenBeforeCaptureStarted(unittest.TestCase):
+    """A pooled connection authenticated once, before NetSentinel started; its
+    commands and their answers were a CRITICAL "Redis No Auth" at every start."""
+
+    GET = b'*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n'
+
+    def open_redis(self, *, syn, client_port=50000, auth=False):
+        f = forensics()
+        if syn:
+            f.analyze_packet(tcp(PC, client_port, NAS, 6379, flags='S', server=6379))
+            f.analyze_packet(tcp(NAS, 6379, PC, client_port, flags='SA', server=6379,
+                                 ts=T0 + 0.001))
+        if auth:
+            f.analyze_packet(tcp(PC, client_port, NAS, 6379,
+                                 b'*2\r\n$4\r\nAUTH\r\n$8\r\nexample1\r\n', server=6379))
+        for i in range(3):
+            f.analyze_packet(tcp(PC, client_port, NAS, 6379, self.GET, server=6379,
+                                 ts=T0 + 1 + i))
+            f.analyze_packet(tcp(NAS, 6379, PC, client_port, b'$5\r\nvalue\r\n', server=6379,
+                                 ts=T0 + 1.01 + i))
+        return f
+
+    def test_a_connection_whose_start_was_not_seen_is_not_judged(self):
+        self.assertEqual(found(self.open_redis(syn=False), 'Redis No Auth'), [])
+
+    def test_one_seen_from_its_start_is(self):
+        [item] = found(self.open_redis(syn=True), 'Redis No Auth')
+        self.assertEqual((item['source_ip'], item['destination_ip'], item['risk']),
+                         (PC, NAS, 'CRITICAL'))
+
+    def test_and_one_that_authenticates_after_its_start_is_not_open(self):
+        self.assertEqual(found(self.open_redis(syn=True, auth=True), 'Redis No Auth'), [])
+
+    def test_the_start_of_one_connection_is_not_anothers(self):
+        f = forensics()
+        f.analyze_packet(tcp(PC, 50001, NAS, 6379, flags='S', server=6379))
+        f.analyze_packet(tcp(PC, 50000, NAS, 6379, self.GET, server=6379, ts=T0 + 1))
+        f.analyze_packet(tcp(NAS, 6379, PC, 50000, b'$5\r\nvalue\r\n', server=6379,
+                             ts=T0 + 1.01))
+        self.assertEqual(found(f, 'Redis No Auth'), [])
+
+
 if __name__ == '__main__':
     unittest.main()

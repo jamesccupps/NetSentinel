@@ -448,8 +448,11 @@ class TestAttacksStillAlert(unittest.TestCase):
         self.assertRaised(raised, 'FORENSICS-SENSITIVE-DATA', 'HIGH', title='Credit Card')
 
     def test_a_redis_that_answers_anyone(self):
+        """Judged on a connection seen from its start: one open before capture
+        started authenticated where nobody saw it."""
         get = b'*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n'
-        raised = _Pipeline().feed(tcp(PC, 50000, NAS, 6379, get, server=6379),
+        raised = _Pipeline().feed(tcp(PC, 50000, NAS, 6379, flags='S', server=6379),
+                                  tcp(PC, 50000, NAS, 6379, get, server=6379),
                                   tcp(NAS, 6379, PC, 50000, b'$5\r\nvalue\r\n', server=6379,
                                       ts=T0 + 0.01))
         self.assertRaised(raised, 'FORENSICS-SENSITIVE-DATA', 'HIGH', title='Redis No Auth')
@@ -1166,6 +1169,16 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
             ids.inspect_packet(udp('fe80::32', 50000 + i, 'fe80::1', 53, ts=T0 + i * 0.1,
                                    dns_query=f'cdn{i}.example.com'))
         self.assertEqual([a.rule_id for a in alerts], [])
+
+    def test_a_pooled_redis_connection_open_before_capture_started(self):
+        """Found by the whole-program review: a connection that authenticated
+        before NetSentinel started (every pooled one, at each start) was a
+        CRITICAL "Redis No Auth"."""
+        get = b'*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n'
+        raised = _Pipeline().feed(tcp(PC, 50000, NAS, 6379, get, server=6379),
+                                  tcp(NAS, 6379, PC, 50000, b'$5\r\nvalue\r\n', server=6379,
+                                      ts=T0 + 0.01))
+        self.assertNotIn('Redis No Auth', ' '.join(a.title for a in raised))
 
     def test_home_assistants_token_on_four_days(self):
         """Four CRITICAL alerts for one standing condition; now one, at HIGH."""

@@ -104,6 +104,7 @@ class TestRedis(unittest.TestCase):
 
     def test_a_command_answered_without_a_password_is_open(self):
         f = forensics()
+        f.analyze_packet(tcp(PC, 50000, CACHE, 6379, flags='S', server=6379))
         f.analyze_packet(tcp(PC, 50000, CACHE, 6379, GET, server=6379))
         self.assertEqual(redis_findings(f), [], 'not before the server answers')
         f.analyze_packet(tcp(CACHE, 6379, PC, 50000, b'$5\r\nvalue\r\n', server=6379))

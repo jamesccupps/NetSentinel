@@ -1426,10 +1426,12 @@ class NetworkForensics:
         # IPs that have active TLS/HTTPS sessions
         self._tls_ips = set()  # {ip} — IPs we've seen on port 443
         # Redis: clients seen authenticating to a server, servers that answered
-        # NOAUTH, and commands sent without either, waiting for the answer.
+        # NOAUTH, connections seen starting, and commands sent on one of those
+        # without either, waiting for the answer.
         self._redis_authed = set()       # {(client, server)}
         self._redis_needs_auth = set()   # {server}
-        self._redis_pending = {}         # {(client, server): ts}
+        self._redis_opened = set()       # {(client, client port, server)}
+        self._redis_pending = {}         # {(client, client port, server): ts}
         # (ip, port) sent an HTTP request on a port INSECURE_PROTOCOLS lacks
         self._odd_http_servers = set()
         # What LAN servers say they run (headers, greetings), once per server,
@@ -1497,7 +1499,8 @@ class NetworkForensics:
                       self._cdn_ips, self._ip_to_domains,
                       self._dual_port_ips, self._http_methods, self._http_has_form_fields,
                       self._mdns_responders, self._llmnr_responders,
-                      self._redis_authed, self._redis_needs_auth, self._redis_pending,
+                      self._redis_authed, self._redis_needs_auth, self._redis_opened,
+                      self._redis_pending,
                       # Dedup sets and per-server notes, which grew for as long as
                       # it ran (outside review, 2026-11-14, N10).
                       self._http_ua_alerted, self._http_attack_alerted, self._http_servers,
@@ -1601,6 +1604,11 @@ class NetworkForensics:
                         self._cdn_ips.add(resp_ip)
             except Exception:
                 pass
+
+        # A Redis connection seen from its start: only those are judged open.
+        if (pkt_info.dst_port == 6379 and pkt_info.protocol == 'TCP'
+                and 'S' in (pkt_info.flags or '') and 'A' not in (pkt_info.flags or '')):
+            self._redis_opened.add((pkt_info.src_ip, pkt_info.src_port, pkt_info.dst_ip))
 
         # Check for insecure protocols
         self._check_insecure_protocol(pkt_info)
@@ -2056,21 +2064,29 @@ class NetworkForensics:
             # authenticated. AUTH is sent once per connection, so a command
             # packet without AUTH in it, the old test, was every session with
             # a password too. The server's answer settles it: data, or NOAUTH.
+            # Only a connection seen from its SYN is judged: one that was open
+            # before capture started (every pooled connection, at each start of
+            # NetSentinel) sent its AUTH where nobody saw it.
             if port == 6379:
+                conn = (src, getattr(pkt_info, 'src_port', 0), dst)
                 if match or (b'HELLO' in payload[:32].upper() and b'AUTH' in payload.upper()):
                     self._redis_authed.add((src, dst))
-                    self._redis_pending.pop((src, dst), None)
+                    self._redis_opened.discard(conn)
+                    self._redis_pending.pop(conn, None)
                 elif (payload.startswith(b'*') and (b'SET' in payload or b'GET' in payload)
+                      and conn in self._redis_opened
                       and (src, dst) not in self._redis_authed
                       and dst not in self._redis_needs_auth):
-                    self._redis_pending.setdefault((src, dst), ts)
+                    self._redis_pending.setdefault(conn, ts)
             elif sport == 6379:
-                pair = (dst, src)
+                pair = (dst, getattr(pkt_info, 'dst_port', 0), src)
                 if payload.startswith((b'-NOAUTH', b'-NOPERM', b'-WRONGPASS')):
                     self._redis_needs_auth.add(src)
+                    self._redis_opened.discard(pair)
                     self._redis_pending.pop(pair, None)
                 elif pair in self._redis_pending and payload[:1] and payload[:1] in b'+:$*_%#,(=~>':
                     del self._redis_pending[pair]
+                    self._redis_opened.discard(pair)
                     self._add_sensitive_data('Redis No Auth',
                         'Redis answered commands from a client that never authenticated '
                         '— database is open',

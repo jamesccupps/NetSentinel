@@ -125,6 +125,7 @@ class TestProtocolChecks(unittest.TestCase):
         f = forensics()
         f.analyze_packet(tcp(PC, 50000, PI, 6379, payload=b'GET / HTTP/1.1\r\n\r\n', server=6379))
         self.assertNotIn('Redis No Auth', kinds(f))
+        f.analyze_packet(tcp(PC, 50001, PI, 6379, flags='S', server=6379))
         f.analyze_packet(tcp(PC, 50001, PI, 6379, payload=b'*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n',
                              server=6379))
         # Open is the server answering it (tests/test_flow_and_redis.py)
