@@ -4081,21 +4081,22 @@ class NetSentinelGUI:
         def work():
             try:
                 path = updater.download(info, progress=say)
+                say('Starting the new version...')
+                # Here, not on the window's thread: the hand-over waits until
+                # the new copy holds its own file, a few seconds. A refusal is
+                # an UpdateError, which used to go by unshown (only OSError
+                # was caught).
+                updater.hand_over(path, monitor=self.app.is_monitoring)
             except Exception as e:
                 self.root.after(0, failed, str(e) or e.__class__.__name__)
                 return
-            self.root.after(0, finish, path)
+            self.root.after(0, finish)
 
         def failed(message):
             status.config(text=message, fg=COLORS['red'])
             install.config(state='normal')
 
-        def finish(path):
-            try:
-                updater.hand_over(path, monitor=self.app.is_monitoring)
-            except OSError as e:
-                failed(f"Could not start the new version: {e}")
-                return
+        def finish():
             self._statusbar_text.config(text=f"Updating to {info.version}...")
             self._shutdown()
             self.root.destroy()

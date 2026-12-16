@@ -222,7 +222,10 @@ class TestHandingOver(_Folder):
         self.assertEqual(cmd[:3], [os.path.join(self.dir, up.UPDATE_NAME), '--finish-update',
                                    os.path.abspath(self.exe)])
         self.assertIn(str(os.getpid()), cmd[3].split(','))
-        self.assertEqual(cmd[4:], ['--review', 'D:\\review', '--monitor'])
+        # What the new exe must be, and what it replaces, then the arguments.
+        self.assertEqual(cmd[4], up.FINISH_NEW + hashlib.sha256(EXE).hexdigest())
+        self.assertEqual(cmd[5], up.FINISH_OLD + hashlib.sha256(b'MZ old').hexdigest())
+        self.assertEqual(cmd[6:], ['--review', 'D:\\review', '--monitor'])
 
     def test_finishing_puts_the_new_exe_in_place_and_starts_it(self):
         new = os.path.join(self.dir, up.UPDATE_NAME)
@@ -241,7 +244,8 @@ class TestHandingOver(_Folder):
     def test_a_failed_install_still_starts_the_old_one(self):
         started = []
         up.finish_update(self.exe, '', [], source=os.path.join(self.dir, 'missing.exe'),
-                         popen=lambda cmd, **kw: started.append(cmd), timeout=1)
+                         popen=lambda cmd, **kw: started.append(cmd), timeout=1,
+                         replaces=hashlib.sha256(b'MZ old').hexdigest())
         with open(self.exe, 'rb') as f:
             self.assertEqual(f.read(), b'MZ old')
         self.assertEqual(started, [[self.exe]])

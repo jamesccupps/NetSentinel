@@ -245,8 +245,16 @@ def main(argv=None):
     if argv[:1] == ['--finish-update'] and len(argv) >= 3:
         # A new exe finishing an update (src/updater.py). First, and with no
         # elevation request: the old copy, elevated, started this one.
-        from src.updater import finish_update
-        return finish_update(argv[1], argv[2], argv[3:])
+        # Hold this exe first and tell the copy that started it (which holds
+        # it until then): the update is read from this file once that copy exits.
+        from src.launch_guard import announce_held, hold_own_exe
+        from src.updater import finish_update, split_finish_args
+        if hold_own_exe() is not None:
+            announce_held()
+        new, old, rest = split_finish_args(argv[3:])
+        if new is None and old is None:
+            return finish_update(argv[1], argv[2], rest)
+        return finish_update(argv[1], argv[2], rest, sha256=new, replaces=old)
     if argv[:1] == ['--stop']:
         # Before the elevation request: a script runs this already elevated, and
         # a copy started from an elevation prompt could not return its exit code.
@@ -260,8 +268,9 @@ def main(argv=None):
 
     # Hold this exe for as long as it runs, so a restart starts these bytes and
     # not a file another program put in its place (src/launch_guard.py).
-    from src.launch_guard import hold_own_exe
-    hold_own_exe()
+    from src.launch_guard import announce_held, hold_own_exe
+    if hold_own_exe() is not None:
+        announce_held()         # the copy that started this one can let go of it now
 
     if not is_admin():
         if sys.platform == 'win32':

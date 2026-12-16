@@ -332,17 +332,62 @@ class Updater:
             raise UpdateError("That file was not downloaded and checked here.")
         args = relaunch_command(argv=argv, executable=self.exe_path, frozen=True,
                                 monitor=monitor)[1:]
+        # The new exe is told what it must be and what it replaces. It reads
+        # itself by path again once this copy has exited, and a running exe can
+        # be renamed and another file put at its name: without these it would
+        # install, and start as Administrator, whatever it found there.
+        checks = [FINISH_NEW + sha256]
+        current = _sha256_of_exe(self.exe_path)
+        if current:
+            checks.append(FINISH_OLD + current)
         command = [update_exe, '--finish-update', os.path.abspath(self.exe_path),
-                   ','.join(str(p) for p in _own_pids(self.exe_path))] + args
+                   ','.join(str(p) for p in _own_pids(self.exe_path))] + checks + args
         flags = 0
         if os.name == 'nt':
             flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
         try:
+            # Held until the new copy holds itself (launch_guard): this copy is
+            # about to exit, and the new one is still unpacking then.
             return start_held(command, sha256=sha256, popen=popen, cwd=os.getcwd(),
                               env=relaunch_environment(), creationflags=flags,
-                              close_fds=True)
+                              close_fds=True, until_held=popen is None)
         except LaunchRefused as e:
             raise UpdateError(f"{e} Nothing was installed.") from e
+        except OSError as e:
+            raise UpdateError(f"Could not start the new version: {e}") from e
+
+
+# How the old copy tells the new one which bytes to install and which to fall
+# back to. Arguments, since only an elevated copy starts --finish-update.
+FINISH_NEW = '--update-sha256='
+FINISH_OLD = '--replaces-sha256='
+
+
+def split_finish_args(args):
+    """(sha256 of the update, sha256 of the exe it replaces, the remaining arguments).
+    A copy from before 1.20 sends neither, and gets None for both."""
+    new = old = None
+    rest = list(args or [])
+    while rest and rest[0].startswith((FINISH_NEW, FINISH_OLD)):
+        first = rest.pop(0)
+        if first.startswith(FINISH_NEW):
+            new = first[len(FINISH_NEW):].lower() or None
+        else:
+            old = first[len(FINISH_OLD):].lower() or None
+    return new, old, rest
+
+
+def _sha256_of_exe(path):
+    """The running exe's SHA-256, through this process's hold on it when it has one."""
+    from src.launch_guard import held, own_exe_hold, sha256_of
+    try:
+        hold = own_exe_hold(path)
+        if hold is not None:
+            return sha256_of(hold)
+        with held(path) as f:
+            return sha256_of(f)
+    except OSError:
+        return None
 
 
 def _own_pids(exe_path):
@@ -383,12 +428,17 @@ def _retry(action, attempts=40, pause=0.25):
             time.sleep(pause)
 
 
-def finish_update(target, pids, args, source=None, popen=None, timeout=120):
+def finish_update(target, pids, args, source=None, popen=None, timeout=120,
+                  sha256=None, replaces=None):
     """
     Run by the new exe (started as `NetSentinel.update.exe --finish-update
-    TARGET PIDS ARGS...`): wait for the old copy to exit, put this exe in its
-    place, keep the old one as TARGET.old, and start TARGET with ARGS.
-    Returns a process exit code.
+    TARGET PIDS [--update-sha256=.. --replaces-sha256=..] ARGS...`): wait for
+    the old copy to exit, put this exe in its place, keep the old one as
+    TARGET.old, and start TARGET with ARGS. Returns a process exit code.
+
+    sha256 is what the old copy checked against the signed release, and the
+    only thing installed; replaces is the exe being replaced, the only thing
+    started when the install fails. Nothing is started unchecked.
     """
     from src.launch_guard import LaunchRefused, held, sha256_of, start_held
     source = source or sys.executable
@@ -399,10 +449,17 @@ def finish_update(target, pids, args, source=None, popen=None, timeout=120):
     installed = None            # the SHA-256 of what was put in place
     try:
         # Copied through a held handle, so what is put in place is what was read.
-        with held(source) as src, open(staged, 'wb') as out:
-            installed = sha256_of(src)
-            src.seek(0)
-            shutil.copyfileobj(src, out)
+        with held(source) as src:
+            found = sha256_of(src)
+            # This process runs the checked exe, but the file at its path is
+            # read again here, after the old copy's hold on it ended.
+            if sha256 is not None and found.lower() != sha256.lower():
+                raise OSError(f"{os.path.basename(source)} is not the update that was "
+                              f"checked")
+            with open(staged, 'wb') as out:
+                src.seek(0)
+                shutil.copyfileobj(src, out)
+            installed = found
         if os.path.exists(old):
             _retry(lambda: os.remove(old))
         # The old exe can stay locked for a moment after its process ends.
@@ -427,14 +484,22 @@ def finish_update(target, pids, args, source=None, popen=None, timeout=120):
         flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
     # Held, and the update only if it is still what was copied: between the
     # move and the start, another program could put a file of its own there.
+    # After a failed install the exe in place must be the one that was
+    # replaced; when the old copy did not say what that was (1.19 and older),
+    # nothing is started: it used to be started unchecked.
+    expected = installed or replaces
+    if expected is None:
+        logger.error("Not starting NetSentinel: the update was not installed and the copy "
+                     "in place cannot be checked. Start NetSentinel again yourself.")
+        return 1
     try:
-        start_held([target] + list(args), sha256=installed, popen=popen,
+        start_held([target] + list(args), sha256=expected, popen=popen,
                    cwd=os.path.dirname(target) or None, env=relaunch_environment(),
-                   creationflags=flags, close_fds=True)
-    except LaunchRefused as e:
+                   creationflags=flags, close_fds=True, until_held=popen is None)
+    except (LaunchRefused, OSError) as e:
         logger.error("Not starting NetSentinel after the update: %s", e)
         return 1
-    return 0
+    return 0 if installed else 1
 
 
 def cleanup_leftovers(exe_path=None):

@@ -57,5 +57,8 @@ def relaunch(monitor=False, popen=None):
                   close_fds=True)
     hold = own_exe_hold(command[0]) if getattr(sys, 'frozen', False) else None
     if hold is not None:
-        return start_held(command, held_file=hold, popen=popen, **kwargs)
+        # Held until the new copy holds the file itself: this copy's hold ends
+        # when it exits, which can be before the new one has finished unpacking.
+        return start_held(command, held_file=hold, popen=popen,
+                          until_held=popen is None, **kwargs)
     return (popen or subprocess.Popen)(command, **kwargs)
