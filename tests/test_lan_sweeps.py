@@ -183,5 +183,70 @@ class TestArpSweep(_Sweeps):
         self.assertTrue(all(len(v) <= 512 for v in ids.lan._arp_asks.values()))
 
 
+class TestPortSweep(_Sweeps):
+
+    def sweep(self, ids, t, port=8080, src=SCANNER, hosts=range(2, 255), flags='S'):
+        for i in hosts:
+            p = syn(src, f'192.168.1.{i}', port, t + i * 0.01)
+            p.flags = flags
+            ids.inspect_packet(p)
+
+    def test_one_port_across_the_range_is_a_sweep(self):
+        ids, alerts, t = self.listening()
+        self.sweep(ids, t)
+        [alert] = self.raised(alerts, 'PORT-SWEEP')
+        self.assertEqual(alert.severity, 'MEDIUM')
+        self.assertEqual((alert.evidence['source_ip'], alert.evidence['port']), (SCANNER, 8080))
+        self.assertGreaterEqual(alert.evidence['silent_hosts'], 12)
+
+    def test_on_any_port(self):
+        for port in (22, 23, 80, 443, 8443, 1883, 50000):
+            ids, alerts, t = self.listening()
+            self.sweep(ids, t, port=port)
+            self.assertTrue(self.raised(alerts, 'PORT-SWEEP'), port)
+
+    def test_polling_the_devices_that_are_there_is_not(self):
+        """Home Assistant asking forty plugs for their state every 30 seconds,
+        and a few it still has that are unplugged."""
+        ids, alerts, t = self.listening()
+        gone = [f'192.168.1.{i}' for i in range(200, 211)]
+        for rnd in range(20):
+            for i, ip in enumerate(LIVE + gone):
+                ids.inspect_packet(syn(HA, ip, 80, t + rnd * 30 + i * 0.05, sport=41000 + i))
+        self.assertEqual(self.raised(alerts, 'PORT-SWEEP'), [])
+
+    def test_the_lateral_movement_ports_are_that_rules(self):
+        ids, alerts, t = self.listening()
+        self.sweep(ids, t, port=445)
+        self.assertEqual(self.raised(alerts, 'PORT-SWEEP'), [])
+        self.assertTrue(self.raised(alerts, 'LATERAL-MOVEMENT'))
+
+    def test_only_connection_attempts_count(self):
+        ids, alerts, t = self.listening()
+        self.sweep(ids, t, flags='SA')
+        self.sweep(ids, t + 1, flags='A')
+        self.sweep(ids, t + 2, flags='R')
+        self.assertEqual(self.raised(alerts, 'PORT-SWEEP'), [])
+
+    def test_this_pcs_own_network_audit_is_not(self):
+        ids, alerts, t = self.listening()
+        with mock.patch('src.audit.is_running', return_value=True):
+            self.sweep(ids, t, src=PC, port=22)
+        self.assertEqual(self.raised(alerts, 'PORT-SWEEP'), [])
+
+    def test_nothing_is_judged_before_the_network_has_been_heard(self):
+        ids, alerts = self.engine(created=0)
+        for i, ip in enumerate(LIVE):
+            ids.inspect_packet(syn(HA, ip, 80, T0 + i * 0.05))
+        self.assertEqual(self.raised(alerts, 'PORT-SWEEP'), [])
+
+    def test_what_is_kept_stays_bounded(self):
+        ids, _, t = self.listening()
+        for i in range(6000):
+            ids.inspect_packet(syn(f'10.1.{i // 256}.{i % 256}', f'10.2.{i % 200}.{i % 250}',
+                                   1000 + i % 7, t + i))
+        self.assertLessEqual(len(ids.lan._port_sweeps), 4096)
+
+
 if __name__ == '__main__':
     unittest.main()

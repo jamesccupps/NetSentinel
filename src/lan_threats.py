@@ -16,8 +16,8 @@ intruder moving across it. All passive: nothing here sends a packet.
   The tell is one host answering for many names that are not its own.
 - **Lateral movement.** One LAN host reaching many others over SMB, RDP,
   WinRM or RPC in a few minutes.
-- **Sweeps.** One host asking ARP for many addresses, most of which never
-  speak: finding out who is there.
+- **Sweeps.** One host asking ARP for many addresses, or trying one port on
+  many hosts, most of which never speak: finding out who is there.
 - **Uploads.** A host sending far more to the internet than it normally does.
 - **New devices.** A MAC address first seen after the learning period.
 
@@ -77,6 +77,13 @@ NAME_ASKED_SECONDS = 5
 ARP_SWEEP_HOSTS = 24
 ARP_SWEEP_SILENT = 12
 ARP_SWEEP_WINDOW = 60
+# A sweep of one port: connection attempts from one host to this many LAN hosts
+# on the same port within the window, this many of them silent, for the same
+# reason. Home Assistant polling forty plugs on port 80 reaches forty devices
+# that answer. The five LATERAL_PORTS are LATERAL-MOVEMENT's, at a lower bar.
+PORT_SWEEP_HOSTS = 24
+PORT_SWEEP_SILENT = 12
+PORT_SWEEP_WINDOW = 300
 # Which addresses are silent can be said only after listening this long: at
 # first, every device is.
 SWEEP_LISTEN_SECONDS = 300
@@ -353,6 +360,7 @@ class LanThreatMonitor:
         self._listening_since = None
         self._audit_seen = None
         self._arp_asks = {}               # mac -> {target: last asked}
+        self._port_sweeps = {}            # (src, port) -> {dst: last tried}
         # Uploads: src -> state
         self._uploads = {}
         self.stats = {'arp_seen': 0, 'dhcp_server_messages': 0, 'router_adverts': 0,
@@ -439,6 +447,8 @@ class LanThreatMonitor:
 
         if proto == 'TCP' and pkt.dst_port in LATERAL_PORTS:
             findings.extend(self._observe_lateral(pkt, now))
+        elif proto == 'TCP' and 'S' in pkt.flags and 'A' not in pkt.flags:
+            findings.extend(self._observe_port_sweep(pkt, now))
         if outbound and pkt.payload_size > 0:
             findings.extend(self._observe_upload(pkt, now))
         if self.new_device_alerts and not self.offline:
@@ -929,6 +939,44 @@ class LanThreatMonitor:
              'recommendation': 'If this host is not a server or admin tool that is '
                                'expected to do this, isolate it and check it.'},
             'Lateral Movement', key=f"LATERAL-MOVEMENT:{pkt.src_ip}", hold=1800)]
+
+    def _observe_port_sweep(self, pkt, now):
+        src, dst, port = pkt.src_ip, pkt.dst_ip, pkt.dst_port
+        if not (_is_lan(src) and _is_lan(dst)) or self._own_audit(src, now):
+            return []
+        key = (src, port)
+        tried = self._port_sweeps.get(key)
+        if tried is None:
+            if len(self._port_sweeps) >= 4096:
+                for k in list(self._port_sweeps)[:2048]:
+                    del self._port_sweeps[k]
+            tried = self._port_sweeps[key] = {}
+        tried[dst] = now
+        if len(tried) > 256:
+            for stale in [d for d, t in tried.items() if now - t > PORT_SWEEP_WINDOW]:
+                del tried[stale]
+            while len(tried) > 512:
+                del tried[next(iter(tried))]
+        if len(tried) < PORT_SWEEP_HOSTS or not self._sweeps_judged(now):
+            return []
+        recent = [d for d, t in tried.items() if now - t <= PORT_SWEEP_WINDOW]
+        silent = [d for d in recent if d not in self._heard]
+        if len(recent) < PORT_SWEEP_HOSTS or len(silent) < PORT_SWEEP_SILENT:
+            return []
+        return [self._finding(
+            'PORT-SWEEP', 'MEDIUM', 'Sweep of One Port Across the Network',
+            f"{src} tried port {port} on {len(recent)} LAN hosts in "
+            f"{PORT_SWEEP_WINDOW // 60} minutes, {len(silent)} of them silent",
+            {'source_ip': src, 'port': port, 'hosts_tried': len(recent),
+             'silent_hosts': len(silent), 'window_seconds': PORT_SWEEP_WINDOW,
+             'sample_targets': sorted(recent)[:20],
+             'description': ('One host trying the same port on address after address, '
+                             'most of which no device uses, is looking for every '
+                             'machine that runs one service: a scan, or a worm or '
+                             'intruder looking for its next target.'),
+             'recommendation': 'If this host is not running a scanner you know of, '
+                               'find out what is.'},
+            'Reconnaissance', key=f"PORT-SWEEP:{src}:{port}", hold=1800)]
 
     # ─── Uploads ────────────────────────────────────────────────────────────
 

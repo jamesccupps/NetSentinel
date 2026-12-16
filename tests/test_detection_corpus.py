@@ -33,7 +33,7 @@ import test_duplicate_frames as twice  # noqa: E402
 from test_fourth_review import confirmed, who_is  # noqa: E402
 from test_gateway_threats import EDGE, _GeoIP, cef  # noqa: E402
 import test_ipv6_lan as v6  # noqa: E402
-from test_lan_sweeps import who_has  # noqa: E402
+from test_lan_sweeps import syn, who_has  # noqa: E402
 from test_lan_threats import arp, dhcp_payload, name_query, name_response, pkt  # noqa: E402
 from test_path_probes import tcp_traceroute, traceroute_pings  # noqa: E402
 import test_sensor_mode as mirror  # noqa: E402
@@ -550,6 +550,13 @@ class TestAttacksStillAlert(unittest.TestCase):
             ids.inspect_packet(who_has(EVIL, EVIL_MAC, f'192.168.10.{i}', t + i * 0.01))
         self.assertRaised(alerts, 'ARP-SWEEP', 'MEDIUM')
 
+    def test_a_sweep_of_one_port_across_the_network(self):
+        """A worm or an intruder looking for every web console on the /24."""
+        ids, alerts, t = listened(_Lan(self))
+        for i in range(2, 255):
+            ids.inspect_packet(syn(EVIL, f'192.168.10.{i}', 8080, t + i * 0.01))
+        self.assertRaised(alerts, 'PORT-SWEEP', 'MEDIUM')
+
     def test_an_exposure_back_after_it_was_marked_fixed(self):
         pipeline = _Pipeline()
         pipeline.feed(ha_token_request())
@@ -858,15 +865,29 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
             ids.inspect_packet(who_has(HA, '00:00:5e:00:53:97', ip, t + i * 0.05))
         self.assertNotIn('ARP-SWEEP', [a.rule_id for a in alerts])
 
+    def test_home_assistant_polling_its_plugs_all_day(self):
+        """Forty plugs on port 80 every 30 seconds, and eleven it still has
+        that were unplugged."""
+        ids, alerts, t = listened(_Lan(self))
+        gone = [f'192.168.10.{i}' for i in range(200, 211)]
+        for rnd in range(20):
+            for i, ip in enumerate(TALKING + gone):
+                ids.inspect_packet(syn(HA, ip, 80, t + rnd * 30 + i * 0.05, sport=41000 + i))
+        self.assertNotIn('PORT-SWEEP', [a.rule_id for a in alerts])
+
     def test_this_pcs_own_network_audit(self):
-        """The audit's ARP sweep of the /24, from this PC while it runs."""
+        """The audit's ARP sweep of the /24 and its connects to each port,
+        from this PC while it runs."""
         from unittest import mock
         ids, alerts, t = listened(_Lan(self))
         with mock.patch('src.audit.is_running', return_value=True):
             for i in range(2, 255):
                 ids.inspect_packet(who_has(PC, '00:00:5e:00:53:32', f'192.168.10.{i}',
                                            t + i * 0.01))
-        self.assertNotIn('ARP-SWEEP', [a.rule_id for a in alerts])
+            for port in (22, 80, 443, 8080):
+                for i in range(2, 255):
+                    ids.inspect_packet(syn(PC, f'192.168.10.{i}', port, t + 5 + i * 0.01))
+        self.assertEqual([a.rule_id for a in alerts if a.rule_id.endswith('-SWEEP')], [])
 
     def test_home_assistants_token_on_four_days(self):
         """Four CRITICAL alerts for one standing condition; now one, at HIGH."""
