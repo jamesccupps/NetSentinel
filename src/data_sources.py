@@ -112,7 +112,9 @@ def _geoip(app):
             pass
         row.update(state='ok', note=stats.get('attribution', ''))
     else:
-        row.update(state='waiting', note=stats.get('last_error') or 'Not downloaded yet.')
+        row.update(state='waiting', note=stats.get('last_error') or (
+            'Not downloaded yet.' if getattr(geo, 'auto_update', True) else
+            'Downloads are off (geoip.auto_update).'))
     return row
 
 

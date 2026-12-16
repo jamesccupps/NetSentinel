@@ -1408,7 +1408,8 @@ class ThreatIntelEngine:
                 state, note = 'failed', (f"The source answered HTTP {failed.get('status')}; "
                                          'tried again weekly.')
             elif updated is None:
-                state, note = 'waiting', 'Not downloaded yet.'
+                state, note = 'waiting', ('Not downloaded yet.' if self.auto_update else
+                                          'Downloads are off (threat_intel.auto_update).')
             elif age > max_age:
                 state, note = 'stale', (f'{int(age // 86400)} days old, so not used. '
                                         + ('Downloads are off (threat_intel.auto_update).'
@@ -1453,7 +1454,8 @@ class ThreatIntelEngine:
                       'ok' if nrd_days else 'waiting'),
             'note': (f'{nrd_days[0]} to {nrd_days[-1]}' if nrd_days else
                      'Off in settings (threat_intel.newly_registered_domains).'
-                     if not self.nrd_enabled else 'Not downloaded yet.'),
+                     if not self.nrd_enabled else 'Not downloaded yet.' if self.auto_update
+                     else 'Downloads are off (threat_intel.auto_update).'),
             'updated': None,
             'entries': len(self._nrd_hashes),
             'refresh_hours': 24,

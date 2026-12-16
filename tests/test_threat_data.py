@@ -112,6 +112,22 @@ class TestFeedStatus(_Isolated):
                 .feed_status()}
         self.assertEqual((rows['feodo_c2']['state'], rows['feodo_c2']['entries']), ('ok', 2))
 
+    def test_with_downloads_off_a_feed_never_downloaded_says_so(self):
+        """A real start with threat_intel.auto_update off listed every feed as
+        "Not downloaded yet.", as if it soon would be; only Tailscale's row
+        said downloads were off."""
+        states = self.states(self.engine(**{'threat_intel.auto_update': False}))
+        for name in ('feodo_c2', 'whoisds_nrd'):
+            self.assertEqual(states[name],
+                             ('waiting', 'Downloads are off (threat_intel.auto_update).'), name)
+
+    def test_with_downloads_on_it_is_not_downloaded_yet(self):
+        ti = self.engine(**{'threat_intel.auto_update': False})
+        ti.auto_update = True           # set after: the engine starts no downloads
+        states = self.states(ti)
+        self.assertEqual(states['feodo_c2'], ('waiting', 'Not downloaded yet.'))
+        self.assertEqual(states['whoisds_nrd'], ('waiting', 'Not downloaded yet.'))
+
     def test_an_optional_feed_left_off_is_off(self):
         state, _ = self.states(self.engine(**{'threat_intel.auto_update': False}))['sslbl_ja3']
         self.assertEqual(state, 'off')
@@ -405,6 +421,21 @@ class TestCatalog(_VulnCase):
         self.assertEqual(rows['vulns_kev']['state'], 'ok')
         self.assertIn('not endorsed or certified by the NVD', rows['vulns_nvd']['note'])
 
+    def test_with_downloads_off_the_catalog_says_so(self):
+        from src.vulns import Catalog
+
+        class _Config:
+            def get(self, *keys, default=None):
+                return {('vulns', 'auto_update'): False}.get(keys, default)
+
+        rows = {r['name']: r for r in Catalog(_Config(), data_dir=self.tmp).status()}
+        self.assertEqual(rows['vulns_kev']['state'], 'waiting')
+        self.assertEqual(rows['vulns_kev']['note'], 'Downloads are off (vulns.auto_update).')
+        self.assertTrue(rows['vulns_nvd']['note'].startswith(
+            'Downloads are off (vulns.auto_update).'))
+        rows = {r['name']: r for r in Catalog(None, data_dir=self.tmp).status()}
+        self.assertEqual(rows['vulns_kev']['note'], 'Not downloaded yet.')
+
     def test_a_gzip_that_inflates_past_its_limit_is_refused(self):
         import gzip
         from src.vulns import _gunzip
@@ -585,6 +616,18 @@ class TestDataSources(_Isolated):
         self.assertEqual(rows['cloud_ranges']['state'], 'bundled')
         self.assertEqual(rows['dbip_geoip']['state'], 'off')
         self.assertEqual(data_sources.when(None), '')
+
+    def test_geoip_on_with_downloads_off_says_so(self):
+        from types import SimpleNamespace
+        from src import data_sources
+        geo = SimpleNamespace(enabled=True, auto_update=False,
+                              get_stats=lambda: {'available': False})
+        row = data_sources._geoip(SimpleNamespace(ids_engine=SimpleNamespace(geoip=geo)))
+        self.assertEqual((row['state'], row['note']),
+                         ('waiting', 'Downloads are off (geoip.auto_update).'))
+        geo.auto_update = True
+        row = data_sources._geoip(SimpleNamespace(ids_engine=SimpleNamespace(geoip=geo)))
+        self.assertEqual(row['note'], 'Not downloaded yet.')
 
 
 from test_headless import _ApiTestCase  # noqa: E402

@@ -335,10 +335,12 @@ class Catalog:
             elif self.last_error.get(name) and not updated:
                 state, note = 'failed', self.last_error[name]
             elif updated is None:
-                state, note = 'waiting', 'Not downloaded yet.'
+                state, note = 'waiting', ('Not downloaded yet.' if self.auto_update else
+                                          'Downloads are off (vulns.auto_update).')
             elif time.time() - updated > MAX_AGE_SEC:
                 state, note = 'stale', (f'{int((time.time() - updated) // 86400)} days old, '
-                                        'so not used.')
+                                        'so not used.' + ('' if self.auto_update else
+                                                          ' Downloads are off (vulns.auto_update).'))
             else:
                 state, note = 'ok', ''
             if name == 'kev':
