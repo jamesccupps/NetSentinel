@@ -427,6 +427,40 @@ _DOMAIN = re.compile(r'^\.?(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.
                      r'[a-z][a-z0-9-]{0,62}$', re.IGNORECASE)
 
 
+# ─── Start with Windows ────────────────────────────────────────────────────────
+
+def exe_sha256(path):
+    """
+    SHA-256 of this exe, read through this process's hold on it
+    (launch_guard): what autostart.install_copy checked its copy against, so
+    the copy is started only if it is still those bytes.
+    """
+    from src.launch_guard import held, own_exe_hold, sha256_of
+    hold = own_exe_hold(path)
+    if hold is not None:
+        return sha256_of(hold)
+    with held(path) as f:
+        return sha256_of(f)
+
+
+def start_installed_copy(exe_path, sha256, monitor=False):
+    """
+    Start the copy in Program Files in place of this one, as the Restart
+    button starts this exe: held, checked against sha256, and kept held until
+    the new copy holds its own file. Waits for that: not on the Tk thread.
+    """
+    import subprocess
+    from src.launch_guard import start_held
+    from src.restart import relaunch_command, relaunch_environment
+    command = relaunch_command(executable=exe_path, frozen=True, monitor=monitor)
+    flags = 0
+    if os.name == 'nt':
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    return start_held(command, sha256=sha256, until_held=True,
+                      cwd=os.path.dirname(exe_path), env=relaunch_environment(),
+                      creationflags=flags, close_fds=True)
+
+
 class StyledFrame(tk.Frame):
     """A dark-themed frame."""
     def __init__(self, parent, **kwargs):
@@ -2818,6 +2852,13 @@ class NetSentinelGUI:
         for key, label, default in alert_settings:
             self._add_setting_row(alert_card, key, label, default)
 
+        start_card = Card(scroll_frame, title="STARTING")
+        start_card.pack(fill='x', padx=8, pady=(0, 8))
+        self._build_autostart(start_card)
+        self._add_setting_toggle(
+            start_card, 'gui.monitor_on_start',
+            'Start monitoring when NetSentinel opens (applies at next start)', False)
+
         perf_card = Card(scroll_frame, title="PERFORMANCE (applies at next start)")
         perf_card.pack(fill='x', padx=8, pady=(0, 8))
         self._add_setting_toggle(
@@ -2965,6 +3006,156 @@ class NetSentinelGUI:
                             relief='flat', padx=20, pady=8,
                             cursor='hand2', command=self._save_settings)
         save_btn.pack(pady=16)
+
+    # ─── Start with Windows (src/autostart.py) ───────────────────────────
+    # The checkbox acts at once, not with Save: it is a scheduled task, not a
+    # setting. Everything autostart does runs schtasks or copies 80 MB, so it
+    # runs off the Tk thread and the box shows what Windows says afterwards.
+
+    def _build_autostart(self, parent):
+        import sys
+        from src import autostart
+        self._autostart_var = tk.BooleanVar(value=False)
+        self._autostart_busy = False
+        self._autostart_check = tk.Checkbutton(
+            parent, text="Start NetSentinel when I sign in to Windows",
+            variable=self._autostart_var, command=self._autostart_clicked,
+            font=('Segoe UI', 9), fg=COLORS['text'], bg=COLORS['bg_card'],
+            activebackground=COLORS['bg_card'], activeforeground=COLORS['text'],
+            selectcolor=COLORS['bg_input'], anchor='w', state='disabled')
+        self._autostart_check.pack(fill='x', pady=(3, 0))
+        self._autostart_note = tk.Label(
+            parent, text='', font=('Segoe UI', 8), fg=COLORS['text_dim'],
+            bg=COLORS['bg_card'], anchor='w', justify='left', wraplength=px(560))
+        self._autostart_note.pack(fill='x', pady=(0, 3))
+        if not autostart.supported():
+            self._autostart_note.config(text=presentation.autostart_unsupported(
+                os.name == 'nt', bool(getattr(sys, 'frozen', False))))
+            return
+        self._autostart_note.config(text="Asking Windows...")
+        self._autostart_run(None, None)
+
+    def _autostart_run(self, job, done):
+        """
+        job() off the Tk thread, then done(result, state) here with
+        autostart.status() as it is after it; or, if it raised, its text
+        shown. With no job, only the state is asked for and shown.
+        """
+        from src import autostart
+        self._autostart_busy = True
+        self._autostart_check.config(state='disabled')
+        if job is not None:
+            self._autostart_note.config(text="Working...")
+
+        def work():
+            result = None
+            try:
+                if job is not None:
+                    result = job()
+            except Exception as e:
+                self._ui.call(self._autostart_failed, str(e) or e.__class__.__name__)
+                return
+            try:
+                state = autostart.status()
+            except Exception as e:
+                state = {'error': str(e) or e.__class__.__name__}
+            self._ui.call(self._autostart_show, state, done, result)
+
+        threading.Thread(target=work, name='autostart', daemon=True).start()
+
+    def _autostart_show(self, state, done=None, result=None):
+        self._autostart_busy = False
+        try:
+            self._autostart_var.set(bool(state.get('enabled')))
+            self._autostart_check.config(state='normal')
+            self._autostart_note.config(text=presentation.autostart_note(state))
+        except tk.TclError:
+            return                  # the window is closing
+        if done is not None:
+            done(result)
+
+    def _autostart_failed(self, message):
+        messagebox.showerror("Start with Windows", message)
+        self._autostart_run(None, None)
+
+    def _autostart_clicked(self):
+        import sys
+        from src import autostart
+        wanted = bool(self._autostart_var.get())
+        if self._autostart_busy:
+            self._autostart_var.set(not wanted)
+            return
+        if not wanted:
+            self._autostart_run(autostart.disable, None)
+            return
+        exe = sys.executable
+        if autostart.is_protected(exe):
+            self._autostart_run(autostart.enable, None)
+            return
+        folder = autostart.install_folder()
+        if folder is None:
+            self._autostart_var.set(False)
+            messagebox.showerror("Start with Windows",
+                                 "Windows did not say where Program Files is.")
+            return
+        here = os.path.dirname(exe)
+        if not messagebox.askyesno(
+                "Start with Windows",
+                "Windows starts it at sign-in as Administrator, with nobody looking, so "
+                "it must be in a folder only an administrator can change. This copy is "
+                f"in {presentation.truncate_middle(here, 80)}, where other programs could "
+                "put a file of their own in its place.\n\n"
+                f"Copy NetSentinel to {folder} and start that copy when you sign in?",
+                parent=self.root):
+            self._autostart_var.set(False)
+            return
+
+        def install():
+            copy = autostart.install_copy()
+            sha256 = exe_sha256(exe)
+            autostart.enable(copy)
+            return copy, sha256
+
+        def installed(result):
+            copy, sha256 = result
+            self._autostart_note.config(
+                text=f"On, for the copy at {copy}. The one in "
+                     f"{presentation.truncate_middle(here, 80)} can be deleted.")
+            if messagebox.askyesno(
+                    "Start with Windows",
+                    f"NetSentinel is now in {copy}, and that copy starts when you sign "
+                    f"in. The one in {presentation.truncate_middle(here, 80)} is no "
+                    f"longer needed and can be deleted.\n\n"
+                    f"Restart into the copy now? Monitoring resumes if it is running.",
+                    parent=self.root):
+                self._restart_into(copy, sha256)
+
+        self._autostart_run(install, installed)
+
+    def _restart_into(self, exe_path, sha256):
+        """Start the copy in Program Files and quit, as Restart does for this exe."""
+        monitor = bool(getattr(self.app, 'is_monitoring', False))
+        self._statusbar_text.config(text="Starting the copy in Program Files...")
+
+        def work():
+            try:
+                start_installed_copy(exe_path, sha256, monitor=monitor)
+            except Exception as e:
+                self._ui.call(failed, str(e) or e.__class__.__name__)
+                return
+            self._ui.call(finish)
+
+        def failed(message):
+            self._statusbar_text.config(text='')
+            messagebox.showerror("Start with Windows",
+                                 f"Could not start the copy in Program Files: {message}")
+
+        def finish():
+            self._statusbar_text.config(text="Restarting...")
+            self._shutdown()
+            self.root.destroy()
+
+        threading.Thread(target=work, name='restart-into-copy', daemon=True).start()
 
     def _add_setting_row(self, parent, key, label, default):
         row = tk.Frame(parent, bg=COLORS['bg_card'])

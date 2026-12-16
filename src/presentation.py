@@ -30,6 +30,7 @@ __all__ = [
     'packets_since', 'packet_log_line', 'top_flows', 'flow_key_id', 'flow_row',
     'ALERT_SORT_KEYS', 'alert_rules', 'alerts_count_note', 'alert_text',
     'DEVICE_COLUMNS', 'DEVICES_SHOWN', 'device_rows', 'devices_count_note',
+    'autostart_unsupported', 'autostart_note',
 ]
 
 SEVERITY_ORDER = {'LOW': 0, 'MEDIUM': 1, 'HIGH': 2, 'CRITICAL': 3}
@@ -791,6 +792,36 @@ def _notify_value(status):
     else:
         parts.append('nothing sent yet')
     return ', '.join(parts)
+
+
+def autostart_unsupported(is_windows, frozen):
+    """Why NetSentinel cannot start at sign-in from here, in one line, or ''."""
+    if not is_windows:
+        return "Only on Windows. On Linux, start it with a systemd unit."
+    if not frozen:
+        return ("Only NetSentinel.exe can start at sign-in; this is running from source, "
+                "so use a scheduled task of your own.")
+    return ''
+
+
+def autostart_note(state):
+    """
+    The line under "Start NetSentinel when I sign in to Windows", from
+    autostart.status(). The task's command comes from schtasks' output, so
+    its length is bounded.
+    """
+    if state.get('error'):
+        return "Could not ask Windows: " + truncate_middle(state['error'], 160)
+    if state.get('enabled'):
+        if state.get('this_copy', True):
+            return ("On: when you sign in, NetSentinel starts in the tray and starts "
+                    "monitoring.")
+        return ("On, for the copy at " + truncate_middle(state.get('command') or '?', 120)
+                + ". Untick to remove it.")
+    if state.get('protected'):
+        return "Off."
+    return ("Off. Only a copy in Program Files can start at sign-in: ticking this offers "
+            "to make one.")
 
 
 def spreadsheet_safe(value):
