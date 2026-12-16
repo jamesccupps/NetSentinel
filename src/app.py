@@ -1200,7 +1200,10 @@ class NetSentinelApp:
                 return True
             if any(name == d or name.endswith('.' + d) for d in engine.whitelist_domains):
                 return True
-            if self.net_env is not None and self.net_env.is_known_cloud_domain(name):
+            # A provider's own service (Google's, Microsoft's) polls on a
+            # timer. A name its customers choose explains nothing: anyone can
+            # rent the machine behind ec2-...amazonaws.com and beacon to it.
+            if self.net_env is not None and self.net_env.is_first_party_cloud_domain(name):
                 return True
         return False
 

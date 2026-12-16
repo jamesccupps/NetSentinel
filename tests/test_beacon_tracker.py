@@ -26,6 +26,7 @@ from src.beacon_tracker import BeaconTracker  # noqa: E402
 from src.beaconing import score_beacon  # noqa: E402
 from src.capture import PacketInfo  # noqa: E402
 from src.ids_engine import Severity  # noqa: E402
+from src.net_detect import tenant_named_suffix  # noqa: E402
 
 PC = '192.168.10.20'
 # Not a documentation address: Python counts TEST-NET as private, and a beacon
@@ -143,6 +144,9 @@ class _App:
         app.config.get = lambda *keys, default=None: default
         app.net_env = mock.Mock(local_ips={PC})
         app.net_env.is_known_cloud_domain = lambda name: name in cloud
+        # As NetworkEnvironment answers it: a cloud's name its customers cannot have.
+        app.net_env.is_first_party_cloud_domain = \
+            lambda name: name in cloud and not tenant_named_suffix(name)
         app.ids_engine = mock.Mock(whitelist_ips=set(), whitelist_domains=set())
         app.ids_engine._vouched_domains_for_ip = lambda ip: set((names or {}).get(ip, ()))
         wl = mock.Mock(learning_beacons=learning, learned=set(learned), seen=[])
@@ -222,6 +226,15 @@ class TestTheBeaconRule(unittest.TestCase):
     def test_a_known_providers_name_explains_it(self):
         app = _App(names={C2: {'push.example.com'}}, cloud={'push.example.com'})
         self.assertEqual(self.run_rule(app), [])
+
+    def test_a_name_anyone_can_have_under_a_cloud_does_not_explain_it(self):
+        """Anyone can rent the machine behind ec2-...amazonaws.com, or a
+        CloudFront endpoint: the name says whose platform, not whose program."""
+        for name in ('ec2-93-184-1-66.compute-1.amazonaws.com', 'd1a2b3c4example.cloudfront.net'):
+            with self.subTest(name=name):
+                app = _App(names={C2: {name}}, cloud={name})
+                [alert] = self.run_rule(app)
+                self.assertEqual(alert.evidence['destination_names'], [name])
 
     def test_a_software_updater_explains_it(self):
         app = _App(names={C2: {'ctldl.windowsupdate.com'}})

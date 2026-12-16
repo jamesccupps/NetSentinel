@@ -26,6 +26,7 @@ import _test_support  # noqa: E402,F401
 from _test_support import SCAPY_REAL, reset_config  # noqa: E402
 
 from test_bacnet_mode import i_am  # noqa: E402
+import test_beacon_tracker as beacons  # noqa: E402
 from test_card_boundaries import apt_by_hash, card_post  # noqa: E402
 from test_dga_names import (  # noqa: E402
     GENERATED, ONEDRIVE_SYNC, READABLE, WEB_PAGES, dga_findings, random_names)
@@ -180,6 +181,23 @@ def bad_certificate(name):
     ids.inspect_packet(pkt(src_ip=server, dst_ip=PC, src_port=443, dst_port=50000,
                            protocol='TCP', _tls_certs=(make_cert(),)))
     return alerts
+
+
+def beacon_app(names=None, learning=False):
+    """The app's BEACON check (test_beacon_tracker._App), judging names with
+    the real list of cloud names. Addresses are 93.184.1.x there: Python counts
+    the documentation ranges as private, and a beacon goes to a public one."""
+    from test_verifier_evidence import cloud_env
+    app = beacons._App(names=names, learning=learning)
+    app.net_env = cloud_env()
+    return app
+
+
+def checked_in(app, **kw):
+    """A check-in a minute for two hours (unless told otherwise), then the rule."""
+    end = beacons.check_ins(app.beacons, **kw)
+    app._check_beacons(end)
+    return app.alerts
 
 
 def ping_engine():
@@ -643,6 +661,15 @@ class TestAttacksStillAlert(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertRaised(fingerprinted(name), 'TLS-FINGERPRINT-FEED', 'MEDIUM')
 
+    def test_a_device_checking_in_every_minute_with_a_bare_address(self):
+        self.assertRaised(checked_in(beacon_app()), 'BEACON', 'MEDIUM')
+
+    def test_a_beacon_to_a_machine_anyone_can_rent(self):
+        """Not raised: any known cloud name explained a schedule, and the name
+        under amazonaws.com is whoever rented the machine."""
+        app = beacon_app(names={beacons.C2: {'ec2-93-184-1-66.compute-1.amazonaws.com'}})
+        self.assertRaised(checked_in(app), 'BEACON', 'LOW')
+
     def test_a_bad_certificate_on_a_tenants_cloud_name(self):
         """Not raised: a self-signed certificate was let go for any cloud name,
         and anyone has a virtual machine under amazonaws.com."""
@@ -1085,6 +1112,28 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertNotIn('TLS-FINGERPRINT-FEED',
                                  [a.rule_id for a in fingerprinted(name)])
+
+    def test_a_schedule_learned_in_the_first_day(self):
+        """Most programs poll their maker's servers on a timer: what the first
+        day finds is learned, and stays quiet when its address changes."""
+        app = beacon_app(names={beacons.C2: {'poll.vendor.example'}}, learning=True)
+        self.assertEqual(checked_in(app), [])
+        later = beacon_app(names={'93.184.1.99': {'poll.vendor.example'}})
+        later.baseline_whitelist.learned = set(app.baseline_whitelist.seen)
+        self.assertEqual(checked_in(later, dst='93.184.1.99'), [])
+
+    def test_a_providers_own_service_polled_every_minute(self):
+        for name in ('clients4.google.com', 'outlook.office365.com'):
+            with self.subTest(name=name):
+                self.assertEqual(checked_in(beacon_app(names={beacons.C2: {name}})), [])
+
+    def test_a_wireguard_or_stun_keep_alive(self):
+        for port in (51820, 3478):
+            with self.subTest(port=port):
+                self.assertEqual(checked_in(beacon_app(), port=port, every=25.0, count=300), [])
+
+    def test_a_page_left_open_for_twenty_minutes(self):
+        self.assertEqual(checked_in(beacon_app(), every=30.0, count=40), [])
 
     def test_a_providers_own_host_with_an_odd_certificate(self):
         """A provider's own name, as this PC's resolver gave it, stays quiet."""
