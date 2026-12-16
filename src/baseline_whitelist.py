@@ -49,6 +49,10 @@ ACTOR_IS_SOURCE = frozenset({
     'LATERAL-MOVEMENT', 'BL-IP-SRC', 'NEW-DEVICE', 'ARP-SWEEP',
     'PORT-SWEEP', 'NDP-SPOOF', 'PING-SWEEP',
 })
+# Rules about what was done to the destination by many sources at once: the
+# source an alert names is just the one that sent the last packet, so only the
+# destination is their subject.
+TARGET_IS_SUBJECT = frozenset({'SYN-FLOOD-TARGET'})
 # Rules about an address's reputation. A name the traffic claimed (a TLS server
 # name) is not their subject: a verdict on "gstatic.com" would hide any server
 # that says it is one.
@@ -99,7 +103,12 @@ def alert_subjects(alert, local_addresses=frozenset()):
                 name = name.lower().strip('.')
                 subjects.append(('domain', registrable_domain(name) or name))
                 break
-    order = ('src_ip', 'dst_ip') if rule_id in ACTOR_IS_SOURCE else ('dst_ip', 'src_ip')
+    if rule_id in TARGET_IS_SUBJECT:
+        order = ('dst_ip',)
+    elif rule_id in ACTOR_IS_SOURCE:
+        order = ('src_ip', 'dst_ip')
+    else:
+        order = ('dst_ip', 'src_ip')
     for kind in order:
         ip = _field(alert, kind)
         if ip and not _is_group_address(ip) and _bare(ip) not in local_addresses:

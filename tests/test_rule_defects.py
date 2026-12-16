@@ -636,7 +636,7 @@ class TestSynFloodFromManySources(unittest.TestCase):
         self.ids, alerts = engine(net_env)
         for p in packets:
             self.ids.inspect_packet(p)
-        return [a for a in alerts if a.rule_id == 'SYN-FLOOD']
+        return [a for a in alerts if a.rule_id in ('SYN-FLOOD', 'SYN-FLOOD-TARGET')]
 
     def test_a_flood_from_made_up_sources(self):
         """4,000 SYNs a second at one host, each from an address of its own:
@@ -645,6 +645,7 @@ class TestSynFloodFromManySources(unittest.TestCase):
         raised = self.floods(syn(made_up(i * 7919), NAS, T0 + i / 4000) for i in range(30000))
         self.assertEqual(len(raised), 1, 'one alert for the target, not one per source')
         alert = raised[0]
+        self.assertEqual(alert.rule_id, 'SYN-FLOOD-TARGET')
         self.assertEqual(str(getattr(alert.severity, 'name', alert.severity)), 'CRITICAL')
         self.assertEqual((alert.dst_ip, alert.evidence['target_ip']), (NAS, NAS))
         self.assertGreater(alert.evidence['syn_count'], 1000)
@@ -660,7 +661,43 @@ class TestSynFloodFromManySources(unittest.TestCase):
     def test_a_flood_from_one_source_is_one_alert(self):
         raised = self.floods(syn(EVIL, NAS, T0 + i * 0.005, sport=20000 + i) for i in range(1500))
         self.assertEqual(len(raised), 1)
+        self.assertEqual(raised[0].rule_id, 'SYN-FLOOD')
         self.assertEqual(raised[0].evidence['attacker_ip'], EVIL)
+
+    def test_a_verdict_on_a_flood_from_many_sources_is_about_its_target(self):
+        """SYN-FLOOD's subject is its source, and the many-source alert named
+        whichever source sent the last packet: a verdict on it never matched
+        the next flood, which came from other addresses. It is its own rule
+        now, about the target, and only the target."""
+        import tempfile
+        from src.baseline_whitelist import ConfirmedFalsePositives, alert_subjects
+        first = self.floods(syn(made_up(i * 7919), NAS, T0 + i / 4000) for i in range(8000))
+        second = self.floods(syn(made_up(i * 7919 + 3), NAS, T0 + 3600 + i / 4000)
+                             for i in range(8000))
+        self.assertNotEqual(first[0].src_ip, second[0].src_ip)
+        self.assertEqual(alert_subjects(first[0]), [('dst_ip', NAS)])
+        folder = tempfile.mkdtemp(prefix='ns_verdicts_')
+        self.addCleanup(__import__('shutil').rmtree, folder, True)
+        verdicts = ConfirmedFalsePositives(os.path.join(folder, 'fp.json'),
+                                           local_addresses=lambda: frozenset())
+        verdicts.add(first[0], note='the NAS backup window')
+        self.assertIsNotNone(verdicts.matches(second[0]))
+        elsewhere = self.floods(syn(made_up(i * 7919), PC, T0 + i / 4000) for i in range(8000))
+        self.assertIsNone(verdicts.matches(elsewhere[0]))
+
+    def test_a_flood_at_this_pc_names_no_source_as_its_subject(self):
+        from src.baseline_whitelist import alert_subjects
+        [alert] = self.floods(syn(made_up(i * 7919), NAS, T0 + i / 4000) for i in range(8000))
+        self.assertEqual(alert_subjects(alert, frozenset({NAS})), [])
+
+    def test_the_checker_weighs_it_as_a_flood_from_many(self):
+        from src.alert_verify import AlertVerifier
+        [alert] = self.floods(syn(made_up(i * 7919), NAS, T0 + i / 4000) for i in range(8000))
+        AlertVerifier(reset_config()).verify_alert(alert)
+        self.assertEqual(str(getattr(alert.severity, 'name', alert.severity)), 'CRITICAL')
+        reasoning = ' '.join(alert.evidence['alert_verification']['reasoning'])
+        self.assertIn('sources at once', reasoning)
+        self.assertNotIn(alert.src_ip, reasoning, 'the last source is not the attacker')
 
     def test_many_clients_connecting_to_one_server(self):
         """Sixty clients opening ten connections each in ten seconds, and three

@@ -218,7 +218,7 @@ class AlertVerifier:
                 verdict_info = self._verify_ioc_process(alert, evidence, ids_engine)
             elif rule == 'ARP-SPOOF':
                 verdict_info = self._verify_arp_spoof(alert, evidence)
-            elif rule in ('SYN-FLOOD', 'ICMP-FLOOD'):
+            elif rule in ('SYN-FLOOD', 'SYN-FLOOD-TARGET', 'ICMP-FLOOD'):
                 verdict_info = self._verify_flood(alert, evidence)
             elif rule == 'UNIFI-IPS':
                 verdict_info = self._verify_gateway_threat(alert, evidence, ids_engine)
@@ -1158,7 +1158,12 @@ class AlertVerifier:
         score = 2  # Floods are inherently concerning
 
         src_ip = alert.src_ip
-        if not self._is_local_ip(src_ip):
+        sources = evidence.get('distinct_sources', 0)
+        if alert.rule_id == 'SYN-FLOOD-TARGET':
+            # The alert's source is only the last of many, often forged.
+            reasoning.append(f"From {sources}{' or more' if evidence.get('sources_capped') else ''}"
+                             " sources at once")
+        elif not self._is_local_ip(src_ip):
             reasoning.append(f"External source: {src_ip}")
             score += 1
         else:

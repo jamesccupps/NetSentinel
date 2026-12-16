@@ -558,7 +558,7 @@ class TestAttacksStillAlert(unittest.TestCase):
         ids, alerts = defects.engine()
         for i in range(8000):
             ids.inspect_packet(defects.syn(defects.made_up(i * 7919), NAS, T0 + i / 4000))
-        [alert] = self.assertRaised(alerts, 'SYN-FLOOD', 'CRITICAL')
+        [alert] = self.assertRaised(alerts, 'SYN-FLOOD-TARGET', 'CRITICAL')
         self.assertEqual(alert.evidence['target_ip'], NAS)
 
     def test_a_dga_burst(self):
@@ -1014,8 +1014,8 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
         ids, alerts = ping_engine()
         traceroute_pings(ids, '8.8.8.8', hops=11, seconds=120)
         tcp_traceroute(ids, '45.60.10.114', hops=12, seconds=120, ts=T0 + 200)
-        self.assertEqual([a.rule_id for a in alerts if a.rule_id in ('ICMP-FLOOD', 'SYN-FLOOD')],
-                         [])
+        self.assertEqual([a.rule_id for a in alerts if a.rule_id in (
+            'ICMP-FLOOD', 'SYN-FLOOD', 'SYN-FLOOD-TARGET')], [])
 
     def test_a_onedrive_sync_and_an_evening_of_web_pages(self):
         """Two HIGH "Domain Generation Algorithm" alerts: OneDrive's storage accounts,
@@ -1279,7 +1279,7 @@ class TestFalseAlarmsStayQuiet(unittest.TestCase):
         for i in range(3600):
             ids.inspect_packet(defects.syn(f'192.168.10.{100 + i % 60}', NAS, T0 + i / 60,
                                            port=(445, 5000)[i % 2], sport=40000 + i % 20000))
-        self.assertNotIn('SYN-FLOOD', [a.rule_id for a in alerts])
+        self.assertEqual([a.rule_id for a in alerts if a.rule_id.startswith('SYN-FLOOD')], [])
 
     def test_a_vpn_reaching_twenty_peers_behind_one_nat(self):
         """The nine HIGH "Port Scan Detected" of the third review, with more

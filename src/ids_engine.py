@@ -2334,9 +2334,12 @@ class IDSEngine:
             return None
         many = len(sources) >= _SYN_SOURCES_KEPT
         counted = f"{len(sources)}{' or more' if many else ''}"
+        # Its own rule: SYN-FLOOD is about its source (ACTOR_IS_SOURCE), and a
+        # verdict on this one was tied to whichever source sent the last SYN,
+        # so it never matched the next flood. This one is about the target.
         return self._create_alert(
-            "SYN-FLOOD", Severity.CRITICAL,
-            "SYN Flood Attack",
+            "SYN-FLOOD-TARGET", Severity.CRITICAL,
+            "SYN Flood from Many Sources",
             f"{count} SYN packets to {target} from {counted} sources in 10 seconds",
             pkt_info,
             evidence={
@@ -2357,7 +2360,7 @@ class IDSEngine:
                     'firewall, or turn on SYN cookies there.',
             },
             category="DoS",
-            cooldown_key=f"SYN-FLOOD:target:{target}",
+            cooldown_key=f"SYN-FLOOD-TARGET:{target}",
             hold_sec=300,
         )
 
