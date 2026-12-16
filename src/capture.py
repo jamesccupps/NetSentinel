@@ -689,6 +689,8 @@ def _process_map_refresher(stop):
 
 # Ports where raw payloads are extracted for credential scanning.
 # Defined at module level to avoid rebuilding the set on every packet.
+# A plain HTTP request is kept on any port as well (_inspect_payload), so an
+# HTTP service does not need to be listed here for its logins to be read.
 _CREDENTIAL_PORTS = frozenset({
     # Classic insecure protocols
     21, 23, 25, 69, 80, 110, 143, 161, 162, 389,
@@ -1336,6 +1338,13 @@ class CaptureEngine:
                 if request:
                     info.http_method, info.http_host, info.http_path = request
                     info.app_protocol = 'http'
+                    # A plain HTTP request is read for credentials whatever
+                    # its port: forensics has done so since 1.10.1, but was
+                    # only ever handed a payload for the ports listed above,
+                    # so a Bearer token sent to Home Assistant on 8123 went
+                    # by unseen. It costs nothing here: the request line is
+                    # already parsed.
+                    info._raw_payload = payload
             elif _looks_like_stratum(payload):
                 info.app_protocol = 'stratum'
 
