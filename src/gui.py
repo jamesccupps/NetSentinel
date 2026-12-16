@@ -464,6 +464,26 @@ _HOST = re.compile(r'^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
 _EMAIL = re.compile(r'^[^@\s,]+@[^@\s,]+\.[^@\s,]+$')
 
 
+def ignore_words(finding, per_file):
+    """
+    What "[ignore]" did, for the mark left in the report and the status line.
+    A script or macro finding is ignored in its own file only (the command in
+    that file); a card or SSN on its line; any other secret wherever its
+    value appears.
+    """
+    from src.file_scan import LOCATION_ONLY
+    tail = " The browser's Scan Files page lists and removes ignored items."
+    if per_file:
+        return ("(ignored in this file from now on)",
+                "Ignored in this file only: later scans of it leave that command out, and "
+                "the same thing in another file is still reported." + tail)
+    if str(finding.get('kind') or '') in LOCATION_ONLY or not finding.get('ignore_key'):
+        return ("(ignored on this line from now on)",
+                "Ignored on this line of this file: later scans leave it out there." + tail)
+    return ("(ignored from now on)",
+            "Ignored wherever it appears: later scans leave it out." + tail)
+
+
 class _FormConfig:
     """The Settings form's values where a Config is expected: Send test
     sends with what is in the form, not what was saved."""
@@ -2131,8 +2151,9 @@ class NetSentinelGUI:
             return
         subprocess.Popen([opener, path])
 
-    def _scan_ignore_link(self, text, finding):
-        """An "[ignore]" link after a finding; clicked, later scans leave it out."""
+    def _scan_ignore_link(self, text, finding, per_file=False):
+        """An "[ignore]" link after a finding; clicked, later scans leave it out
+        (per_file: a script or macro finding, left out in that file only)."""
         self._ignore_links = getattr(self, '_ignore_links', 0) + 1
         tag = f'ignore{self._ignore_links}'
         text.insert('end', '[ignore]', ('link', tag))
@@ -2140,25 +2161,24 @@ class NetSentinelGUI:
         text.tag_bind(tag, '<Enter>', lambda e: text.config(cursor='hand2'))
         text.tag_bind(tag, '<Leave>', lambda e: text.config(cursor=''))
         text.tag_bind(tag, '<Button-1>',
-                      lambda e, f=finding, t=tag: self._scan_ignore(text, f, t))
+                      lambda e, f=finding, t=tag: self._scan_ignore(text, f, t, per_file))
 
-    def _scan_ignore(self, text, finding, tag):
+    def _scan_ignore(self, text, finding, tag, per_file=False):
         from src.scan_ignore import IgnoreList
         try:
             IgnoreList().add_finding(finding)
         except (OSError, ValueError) as e:
             messagebox.showerror("Ignore", f"Could not add it to the ignore list: {e}")
             return
+        mark, said = ignore_words(finding, per_file)
         ranges = text.tag_ranges(tag)
         if ranges:
             state = text.cget('state')
             text.config(state='normal')
             text.delete(ranges[0], ranges[1])
-            text.insert(ranges[0], '(ignored from now on)', 'value')
+            text.insert(ranges[0], mark, 'value')
             text.config(state=state)
-        self._statusbar_text.config(
-            text="Ignored. Later scans leave it out; the browser's Scan Files page lists "
-                 "and removes ignored items.")
+        self._statusbar_text.config(text=said)
 
     def _pcap_set_busy(self, busy):
         state = 'disabled' if busy else 'normal'
@@ -2276,7 +2296,7 @@ class NetSentinelGUI:
             st.insert('end', '\nSUSPICIOUS SCRIPTS AND MACROS\n', 'header')
             for f in report['findings'][:500]:
                 st.insert('end', f"  {f['label']}: {f['value']}  ", 'alert_med')
-                self._scan_ignore_link(st, f)
+                self._scan_ignore_link(st, f, per_file=True)
                 st.insert('end', f"\n      {f['file']}, line {f['line']}\n")
 
         titles = {'ipv4': 'IPv4 ADDRESSES', 'ipv6': 'IPv6 ADDRESSES', 'domain': 'DOMAINS',
@@ -3045,6 +3065,19 @@ class NetSentinelGUI:
         self._add_setting_toggle(
             perf_card, 'gui.close_to_tray',
             'Closing the window keeps NetSentinel running in the tray', True)
+
+        scan_card = Card(scroll_frame, title="FILE SCANS (File Analyzer)")
+        scan_card.pack(fill='x', padx=8, pady=(0, 8))
+        self._add_setting_row(scan_card, 'file_scan.max_seconds_per_file',
+                              'Longest search of one file (sec, 0: no limit)', '120')
+        self._setting_hint(scan_card, "A file still being searched after this is reported "
+                                      "as partly scanned, and the scan moves on.")
+        self._add_setting_row(scan_card, 'file_scan.archive_max_depth',
+                              'Archives inside archives opened (levels)', '3')
+        self._add_setting_toggle(scan_card, 'file_scan.entropy_strings',
+                                 'Flag random-looking values in settings files', True)
+        self._add_setting_toggle(scan_card, 'file_scan.low_priority',
+                                 'Folder scans give way to everything else', True)
 
         review_card = Card(scroll_frame, title="REVIEW MODE (applies at next start)")
         review_card.pack(fill='x', padx=8, pady=(0, 8))
