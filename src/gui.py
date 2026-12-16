@@ -1583,8 +1583,11 @@ class NetSentinelGUI:
                                          columns=('time', 'severity', 'title'))
         self._recent_alerts.pack(fill='both', expand=True)
 
+        # Packed at the bottom before the charts: pack gives each slave its
+        # height in packing order, so packed after the two expanding rows it
+        # was squeezed to nothing in a short window. Now the charts give way.
         health_card = Card(parent, title="HEALTH")
-        health_card.pack(fill='x', padx=8, pady=(0, 8))
+        health_card.pack(side='bottom', fill='x', padx=8, pady=(0, 8), before=charts_frame)
         self._build_health(health_card)
 
     # ─── Health (app.health(), presentation.health_rows) ─────────────────

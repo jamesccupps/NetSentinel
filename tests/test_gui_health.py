@@ -134,5 +134,72 @@ class TestTheHealthCard(unittest.TestCase):
         self.assertIn('self._build_health(', inspect.getsource(gui.NetSentinelGUI._build_dashboard))
 
 
+def _pady(info):
+    pady = info.get('pady', 0)
+    if isinstance(pady, (tuple, list)):
+        return sum(int(p) for p in pady)
+    return 2 * int(pady)
+
+
+def pack_heights(frame, height):
+    """
+    The height pack gives each of frame's slaves (all packed top or bottom)
+    when frame is `height` tall: each in packing order gets what it asks for,
+    or what is left. Tk lays out nothing in a withdrawn window, and no window
+    may be shown on the owner's screen, so this measures with the requested
+    heights instead.
+    """
+    given = {}
+    for slave in frame.pack_slaves():
+        need = slave.winfo_reqheight() + _pady(slave.pack_info())
+        got = max(0, min(need, height))
+        given[slave] = got - _pady(slave.pack_info()) if got else 0
+        height -= got
+    return given
+
+
+@unittest.skipIf(gui is None, 'tkinter is not available')
+class TestTheHealthCardKeepsItsHeight(unittest.TestCase):
+    """The Health card was packed after the charts and the bottom row, both
+    expanding: in a short window they took the height first and the card was
+    cut to nothing."""
+
+    def setUp(self):
+        import tkinter as tk
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as e:           # no display (GitHub's Linux runners)
+            self.skipTest(f'no display for Tk: {e}')
+        self.root.withdraw()
+        g = self.g = gui.NetSentinelGUI.__new__(gui.NetSentinelGUI)
+        g.root = self.root
+        g._ui = gui.MainThreadCalls()
+        g.app = SimpleNamespace(network_rows=lambda: [])
+        g._alert_actions = None
+        g._tab_dashboard = 'dashboard'
+        g._statusbar_problems = tk.Label(self.root)
+        self.frame = tk.Frame(self.root)
+        g._build_dashboard(self.frame)
+        rows = [(f'Row {i}', f'value {i}', 'hint') for i in range(13)]
+        g._health_show({'problems': ['The disk is nearly full.', 'Saves are failing.'],
+                        'rows': rows})
+        self.root.update_idletasks()
+
+    def tearDown(self):
+        _test_support.destroy_tk(self)
+
+    def health_card(self):
+        return self.g._health_rows.master
+
+    def test_a_short_window_squeezes_the_charts_not_the_health_card(self):
+        card = self.health_card()
+        metrics = self.frame.pack_slaves()[0]
+        # Room for the metrics and the health card, and nothing more.
+        tight = sum(w.winfo_reqheight() + _pady(w.pack_info()) for w in (metrics, card))
+        given = pack_heights(self.frame, tight)
+        self.assertGreater(card.winfo_reqheight(), 100)       # thirteen rows and two problems
+        self.assertEqual(given[card], card.winfo_reqheight())
+
+
 if __name__ == '__main__':
     unittest.main()
