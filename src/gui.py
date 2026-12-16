@@ -3683,7 +3683,7 @@ class NetSentinelGUI:
         t.insert('end', 'WHAT IS NETSENTINEL?\n', 'h1')
         t.insert('end', '\n')
         t.insert('end', 'NetSentinel is a network security monitor that watches ')
-        t.insert('end', 'every packet on your network in real-time. It combines signature-based ')
+        t.insert('end', 'the traffic this PC can see, as it happens. It combines signature-based ')
         t.insert('end', 'intrusion detection, machine learning anomaly detection, threat ')
         t.insert('end', 'intelligence feeds, and deep protocol forensics to catch threats that ')
         t.insert('end', 'simpler tools miss.\n\n')
@@ -3739,13 +3739,16 @@ class NetSentinelGUI:
         t.insert('end', '  ✓ ', 'accent')
         t.insert('end', 'Cloud-aware — 300+ cloud domains whitelisted to reduce noise\n')
         t.insert('end', '  ✓ ', 'accent')
-        t.insert('end', 'Process Verification — digital signatures, VirusTotal, parent chain\n\n')
+        t.insert('end', 'Process Verification — digital signatures, VirusTotal (with your API key), '
+                        'parent chain\n')
+        t.insert('end', '  ✓ ', 'accent')
+        t.insert('end', 'If you turn them on in Settings: alerts by webhook or email, and a start '
+                        'when you sign in to Windows\n\n')
 
         t.insert('end', 'REQUIREMENTS\n', 'h1')
         t.insert('end', '\n')
         t.insert('end', '  • Run as Administrator for full packet capture\n', 'bullet')
         t.insert('end', '  • Npcap installed (npcap.com)\n', 'bullet')
-        t.insert('end', '  • Wireshark for tshark PCAP parsing (optional)\n', 'bullet')
         t.insert('end', '  • Data stored at: %USERPROFILE%\\.netsentinel\\\n\n', 'bullet')
 
         t.insert('end', 'Written in Python', 'warn')
