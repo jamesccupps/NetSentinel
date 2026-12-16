@@ -304,10 +304,11 @@ class TestAnUnreadableFileIsSetAside(_Scratch):
         app.capture_engine = mock.Mock(capture_problem=lambda: '')
         with self.assertLogs('NetSentinel.Config', level='ERROR'):
             set_aside(self.path('config.json', '{'), 'cut short', 'settings (now the defaults)')
-        problems = app.problems()[-2:]
-        self.assertIn('config.json could not be read', problems[0])
-        self.assertIn('config.json.broken-', problems[0])
-        self.assertEqual(problems[1], app.review_problem)
+        # Not by position: the disk or a save elsewhere can add sentences.
+        problems = app.problems()
+        [broken] = [p for p in problems if 'config.json could not be read' in p][-1:]
+        self.assertIn('config.json.broken-', broken)
+        self.assertLess(problems.index(broken), problems.index(app.review_problem))
 
 
 class TestSavingAtOnce(_Scratch):

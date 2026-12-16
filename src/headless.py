@@ -642,6 +642,20 @@ class HeadlessServer:
             logger.debug("Network rows failed: %s", e)
             return []
 
+    def _health(self):
+        """What is wrong, and the Health panel's rows (NetSentinelApp.health).
+        A failure here costs the panel, never the overview."""
+        health = getattr(self.app, 'health', None)
+        if health is None:
+            return {'problems': [], 'rows': []}
+        try:
+            got = health()
+            return {'problems': [str(p) for p in got.get('problems') or ()],
+                    'rows': [[str(x) for x in row] for row in got.get('rows') or ()]}
+        except Exception as e:
+            logger.debug("Health failed: %s", e)
+            return {'problems': [], 'rows': []}
+
     def _route_overview(self, params):
         data = self.app.get_dashboard_data()
         cap = data.get('capture', {})
@@ -689,6 +703,7 @@ class HeadlessServer:
             # CC BY 4.0: DB-IP must be credited wherever its data is shown.
             'geoip_attribution': geo.get_stats()['attribution'] if geo is not None else None,
             'network': self._network_rows(),
+            'health': self._health(),
             'devices': {'total': devices.get('total_devices', 0),
                         'active_last_hour': devices.get('active_last_hour', 0)},
             'incidents_active': data.get('correlator', {}).get('active_incidents', 0),

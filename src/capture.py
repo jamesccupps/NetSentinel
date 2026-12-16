@@ -966,6 +966,10 @@ class CaptureEngine:
 
         # Set when capture failed for a reason restarting cannot fix.
         self._fatal_capture_error = False
+        # Why the watchdog stopped restarting the capture, or ''. is_running
+        # stays true (the run is not over until Stop), so the status said
+        # Monitoring while nothing was captured; capture_problem says this.
+        self._capture_stopped = ''
 
         # Declared up front so the watchdog can never touch an undefined attribute.
         self._worker_thread = None
@@ -1062,6 +1066,9 @@ class CaptureEngine:
         NO_PACKETS_WARN_SEC. "Monitoring" with a count stuck at 0 said nothing."""
         if not getattr(self, '_running', False):
             return ''
+        stopped = getattr(self, '_capture_stopped', '')
+        if stopped:
+            return stopped
         started = getattr(self, '_sniffer_started', 0.0)
         now = time.time() if now is None else now
         if not started or now - started < NO_PACKETS_WARN_SEC:
@@ -1685,9 +1692,14 @@ class CaptureEngine:
             if self._fatal_capture_error:
                 logger.error("Capture cannot start with the current configuration. "
                              "Watchdog standing down.")
+                self._capture_stopped = (
+                    "Packet capture stopped: the capture driver rejected an option of this "
+                    "Scapy build, so nothing is being monitored. The log has the error; "
+                    "updating NetSentinel or Npcap may fix it. Stop and start monitoring "
+                    "to try again.")
                 return
             problem = self.capture_problem()
-            if problem and not self._no_packets_logged:
+            if problem and not self._no_packets_logged and not self._capture_stopped:
                 self._no_packets_logged = True
                 logger.warning("%s: is the traffic going through another adapter?", problem)
             # Not while follow_routed_adapter (or stop) holds the lock: between
@@ -1704,9 +1716,15 @@ class CaptureEngine:
                         self._restart_count, self._max_restarts
                     )
                     self._start_capture_thread(stop)
-                elif dead:
+                elif dead and not self._capture_stopped:
+                    # Once: this loop goes on every five seconds.
                     logger.error("Capture thread exceeded max restarts (%d). Giving up.",
                                  self._max_restarts)
+                    self._capture_stopped = (
+                        f"Packet capture stopped after failing {self._max_restarts} times, "
+                        "so nothing is being monitored. The log says why (often the "
+                        "adapter went away or Npcap stopped). Stop and start monitoring "
+                        "to try again.")
             finally:
                 self._lifecycle_lock.release()
 
@@ -1876,6 +1894,7 @@ class CaptureEngine:
             stop = self._stop_event = threading.Event()
             self._running = True
             self._fatal_capture_error = False
+            self._capture_stopped = ''
             self.stats['start_time'] = time.time()
             self._last_rate_calc = time.time()
             self._restart_count = 0
@@ -1952,6 +1971,7 @@ class CaptureEngine:
                 snap['protocols'] = dict(self.stats['protocols'])
                 snap['top_talkers'] = dict(self.stats['top_talkers'])
                 snap['dns_queries'] = list(self.stats['dns_queries'])
+                snap['capture_stopped'] = bool(getattr(self, '_capture_stopped', ''))
                 return snap
 
     @property

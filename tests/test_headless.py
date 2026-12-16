@@ -393,6 +393,24 @@ class TestDashboard(_ApiTestCase):
         self.assertEqual(o['capture']['flows_active'], 7)
         self.assertTrue(o['monitoring'])
 
+    def test_the_overview_carries_health(self):
+        self.assertEqual(self.get_json('/api/overview')['health'], {'problems': [], 'rows': []})
+        self.app.health = lambda: {
+            'problems': ['alerts.json has not saved for 5 minutes'],
+            'rows': [('Packets inspected', '99% of 1.2K', 'Since monitoring started.')]}
+        o = self.get_json('/api/overview')
+        self.assertEqual(o['health'], {
+            'problems': ['alerts.json has not saved for 5 minutes'],
+            'rows': [['Packets inspected', '99% of 1.2K', 'Since monitoring started.']]})
+
+        def broken():
+            raise RuntimeError('boom')
+        self.app.health = broken
+        o = self.get_json('/api/overview')         # the panel goes, not the overview
+        self.assertEqual(o['health'], {'problems': [], 'rows': []})
+        self.assertTrue(o['monitoring'])
+        self.assertNotIn('health', self.get_json('/health'))
+
     def test_a_foreign_host_name_is_refused(self):
         """DNS rebinding: evil.example resolving to 127.0.0.1 must not read the API."""
         status, _ = self.request('/api/status', headers={'Host': f'evil.example:{self.port}'})

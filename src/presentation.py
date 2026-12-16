@@ -24,7 +24,7 @@ __all__ = [
     'protocol_breakdown', 'filter_alerts', 'sort_alerts', 'top_talkers',
     'summarise_alert_counts', 'truncate_middle',
     'endpoint', 'vault_rows', 'find_vault_entry', 'VAULT_ROWS_SHOWN',
-    'network_rows',
+    'network_rows', 'packet_loss', 'packet_loss_problem', 'health_rows',
 ]
 
 SEVERITY_ORDER = {'LOW': 0, 'MEDIUM': 1, 'HIGH': 2, 'CRITICAL': 3}
@@ -364,6 +364,181 @@ def network_rows(env, adapter=None):
     if others:
         rows.append(('Other addresses', ', '.join(others)))
     return rows
+
+
+
+# ─── Health ──────────────────────────────────────────────────────────────────
+
+# Lost before inspection over the last few minutes: more than this share of
+# what arrived, of at least this many packets, is worth saying.
+LOSS_WINDOW_SEC = 300
+LOSS_SHARE = 0.01
+LOSS_MIN_PACKETS = 1000
+
+# Where a packet can be lost before the rules see it, in CaptureEngine's
+# counters. Bulk shed over the cap is not among them: it is still counted to
+# its connection for the rules that add up bytes, and a download would make
+# it a "problem" every time.
+_LOSS_CAUSES = (
+    ('packets_driver_dropped', 'dropped by the capture driver'),
+    ('packets_dropped_cap', 'dropped past twice capture.max_pps'),
+    ('packets_dropped_queue', 'dropped with the analysis queue full'),
+    ('packets_sampled_out', 'skipped by sampling while busy'),
+)
+
+
+def _count(stats, key):
+    value = (stats or {}).get(key)
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _percent(part, whole):
+    share = 100.0 * part / whole if whole else 0.0
+    return f"{share:.2f}%" if 0 < share < 1 else f"{share:.0f}%" if share >= 10 else f"{share:.1f}%"
+
+
+def packet_loss(before, after):
+    """
+    What was lost before inspection between two CaptureEngine.get_stats()
+    snapshots: {'arrived', 'lost', 'share', 'causes': [(what, count)]}, or None
+    when they cannot be compared (monitoring restarted in between). What
+    arrived is what the capture read plus what the driver dropped, when the
+    driver says; adapter duplicates are neither.
+    """
+    captured = (_count(after, 'packets_captured') or 0) - (_count(before, 'packets_captured') or 0)
+    if captured < 0 or (after or {}).get('start_time') != (before or {}).get('start_time'):
+        return None
+    causes = []
+    for key, what in _LOSS_CAUSES:
+        now, then = _count(after, key), _count(before, key)
+        if now is None:
+            continue
+        delta = now - (then or 0)
+        if delta < 0:
+            return None
+        causes.append((what, delta))
+    driver = dict(causes).get(_LOSS_CAUSES[0][1], 0)
+    arrived = captured + driver
+    lost = sum(n for _, n in causes)
+    return {'arrived': arrived, 'lost': lost, 'share': lost / arrived if arrived else 0.0,
+            'causes': [(what, n) for what, n in causes if n]}
+
+
+def packet_loss_problem(loss, max_pps=None, minutes=LOSS_WINDOW_SEC // 60):
+    """One sentence when more than LOSS_SHARE of what arrived was lost before
+    inspection (packet_loss), else ''."""
+    if not loss or loss['arrived'] < LOSS_MIN_PACKETS or loss['share'] <= LOSS_SHARE:
+        return ''
+    causes = ', '.join(f"{format_number(n)} {what}" for what, n in loss['causes'])
+    driver = dict(loss['causes']).get(_LOSS_CAUSES[0][1], 0)
+    if driver * 2 >= loss['lost']:
+        advice = ("The PC is not reading packets as fast as the adapter delivers them: "
+                  "close what is using the CPU, or narrow capture.bpf_filter to leave out "
+                  "traffic you do not need inspected (backups, streaming).")
+    else:
+        cap = f" (now {max_pps})" if max_pps else ''
+        advice = (f"Raise capture.max_pps{cap} if the CPU has room, or narrow "
+                  f"capture.bpf_filter to leave out traffic you do not need inspected.")
+    return (f"In the last {minutes} minutes {_percent(loss['lost'], loss['arrived'])} of "
+            f"packets were not inspected ({causes}), so attacks in them could be missed. "
+            f"{advice}")
+
+
+def health_rows(capture, disk=None, last_saved=None, notify=None, autostart=None,
+                now=None):
+    """
+    The Health panel's rows on both dashboards, as (label, value, hint).
+
+    capture: CaptureEngine.get_stats(), counts since monitoring started.
+    disk: {'alert_captures', 'review', 'logs', 'free', 'floor_mb'}, bytes (None
+      where unknown; review None when review mode is off).
+    last_saved: when a state file was last saved (config.last_saved()).
+    notify: Notifier.status(), or None. autostart: autostart.status(), or None.
+    """
+    capture = capture or {}
+    rows = []
+    captured = _count(capture, 'packets_captured') or 0
+    driver = _count(capture, 'packets_driver_dropped')
+    arrived = captured + (driver or 0)
+    not_inspected = sum(_count(capture, k) or 0 for k in (
+        'packets_dropped', 'packets_shed', 'packets_sampled_out'))
+    inspected = max(0, captured - not_inspected)
+    rows.append(('Packets inspected',
+                 f"{_percent(inspected, arrived)} of {format_number(arrived)}" if arrived
+                 else 'None yet',
+                 'Since monitoring started. The rest were dropped, skipped by sampling, '
+                 'or bulk counted to its connection without being read.'))
+    rows.append(('Dropped by the driver',
+                 'Not reported by this capture driver' if driver is None else
+                 f"{format_number(driver)} ({_percent(driver, arrived)})" if arrived
+                 else format_number(driver),
+                 'Lost before NetSentinel could read them: the PC did not keep up '
+                 'with the adapter.'))
+    dropped = _count(capture, 'packets_dropped') or 0
+    rows.append(('Dropped before inspection', format_number(dropped),
+                 f"{format_number(_count(capture, 'packets_dropped_cap') or 0)} past twice "
+                 f"capture.max_pps, {format_number(_count(capture, 'packets_dropped_queue') or 0)} "
+                 f"with the analysis queue full."))
+    rows.append(('Duplicates dropped', format_number(_count(capture, 'packets_duplicate') or 0),
+                 'Second copies of a frame the adapter delivered twice: not lost traffic.'))
+    max_pps = _count(capture, 'max_pps')
+    rows.append(('Bulk not inspected', format_number(_count(capture, 'packets_shed') or 0),
+                 f"Past {format_number(max_pps) if max_pps else 'capture.max_pps'} packets a "
+                 f"second, the middle of a download is counted to its connection but not read."))
+    disk = disk or {}
+
+    def size(key):
+        value = disk.get(key)
+        return '—' if value is None else format_bytes(value)
+    rows.append(('Alert captures', size('alert_captures'),
+                 'Traffic saved around alerts. Kept for good: nothing deletes them.'))
+    rows.append(('Review folder', 'Review mode is off' if disk.get('review') is None
+                 else size('review'), 'What review mode saved for Claude review bundles.'))
+    rows.append(('Logs', size('logs'), 'A file a day; ones older than 30 days are removed at start.'))
+    floor = disk.get('floor_mb')
+    rows.append(('Free space', size('free'),
+                 'On the disk that holds captures.' + (
+                     f" Below {format_number(floor)} MB (capture.alert_min_free_mb) new "
+                     f"alert captures are skipped." if floor else '')))
+    if last_saved:
+        when = format_timestamp(last_saved, '%Y-%m-%d %H:%M:%S')
+        if now is not None:
+            when += f" ({format_duration(now - last_saved)} ago)"
+    else:
+        when = 'Not yet in this run'
+    rows.append(('State last saved', when, 'Alerts, settings and what was learned, saved as they change.'))
+    if notify is not None:
+        rows.append(('Notifications', _notify_value(notify),
+                     'Alerts sent to a webhook or by email (Settings, Notifications).'))
+    if autostart is not None and autostart.get('supported', True):
+        on = autostart.get('enabled')
+        value = ('On' + ('' if autostart.get('this_copy', True) else ', for another copy')
+                 if on else 'Off')
+        rows.append(('Start at sign-in', value, 'A scheduled task starts NetSentinel when you sign in.'))
+    return rows
+
+
+def _notify_value(status):
+    """Notifications in a few words: off, or on with how it last went. Never
+    an address: Notifier.status() carries none, and its errors are kinds."""
+    if not status.get('enabled'):
+        return 'Off'
+    channels = status.get('channels') or ()
+    if not channels:
+        return 'On, but no webhook or email is set'
+    parts = ['On (' + ', '.join(channels) + ')']
+    if status.get('last_error'):
+        parts.append('last failed: ' + str(status['last_error'])[:160])
+    elif status.get('last_sent'):
+        parts.append('last sent ' + format_timestamp(status['last_sent'], '%Y-%m-%d %H:%M'))
+    else:
+        parts.append('nothing sent yet')
+    return ', '.join(parts)
 
 
 def spreadsheet_safe(value):

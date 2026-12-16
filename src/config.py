@@ -48,30 +48,86 @@ def atomic_write_json(path, data, secure=True, **dump_kwargs):
     # failed with PermissionError.
     tmp = f"{path}.{os.getpid()}-{threading.get_ident()}.tmp"
     try:
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(data, f, **dump_kwargs)
-            f.flush()
-            os.fsync(f.fileno())
-        if secure:
-            try:
-                os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)  # 0600
-            except OSError:
-                pass
-        for attempt in range(5):
-            try:
-                os.replace(tmp, path)
-                break
-            except PermissionError:
-                # Windows refuses while another thread's replace of the same
-                # file is in flight; that lasts a moment.
-                if attempt == 4:
-                    raise
-                time.sleep(0.05)
+        try:
+            _write_json(tmp, path, data, secure, dump_kwargs)
+        except Exception as e:
+            note_save(path, e)
+            raise
+        note_save(path)
     finally:
         try:
             os.remove(tmp)
         except OSError:
             pass
+
+
+def _write_json(tmp, path, data, secure, dump_kwargs):
+    """The write itself: a temp file, fsync, then rename over the file."""
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(data, f, **dump_kwargs)
+        f.flush()
+        os.fsync(f.fileno())
+    if secure:
+        try:
+            os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)  # 0600
+        except OSError:
+            pass
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            break
+        except PermissionError:
+            # Windows refuses while another thread's replace of the same
+            # file is in flight; that lasts a moment.
+            if attempt == 4:
+                raise
+            time.sleep(0.05)
+
+
+# Saves that are failing, by file, since the last one of that file that worked;
+# and when anything was last saved. A save that kept failing (a full disk, a
+# file another program held) was a line in the log each time and nothing else,
+# while what it held lived only in memory.
+_save_failures = {}
+_last_saved = [0.0]
+_save_lock = threading.Lock()
+# A file failing this long is a problem worth the owner's attention; a moment's
+# lock by an antivirus scan is not.
+SAVE_FAILING_SEC = 180
+
+
+def note_save(path, error=None):
+    """Record how a save of `path` went: None for success, else the error."""
+    key = os.path.normcase(os.path.abspath(path))
+    now = time.time()
+    with _save_lock:
+        if error is None:
+            _save_failures.pop(key, None)
+            _last_saved[0] = now
+            return
+        entry = _save_failures.get(key)
+        if entry is None:
+            entry = _save_failures[key] = {'file': os.path.basename(path), 'since': now,
+                                           'count': 0}
+        entry['count'] += 1
+        entry['last'] = now
+        entry['error'] = (f"{type(error).__name__}: {error}" if str(error)
+                          else type(error).__name__)[:200]
+
+
+def save_failures(min_age=SAVE_FAILING_SEC, now=None):
+    """Files whose saves have failed for at least min_age seconds, each
+    {'file', 'since', 'count', 'last', 'error'}, longest failing first."""
+    now = time.time() if now is None else now
+    with _save_lock:
+        failing = [dict(e) for e in _save_failures.values() if now - e['since'] >= min_age]
+    return sorted(failing, key=lambda e: e['since'])
+
+
+def last_saved():
+    """When a state file was last saved in this run (epoch seconds), or None."""
+    with _save_lock:
+        return _last_saved[0] or None
 
 
 # State files found unreadable since this process started: what the window and

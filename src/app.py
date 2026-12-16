@@ -32,6 +32,16 @@ BEACON_MIN_SPAN_SEC = 3600
 # How often to look for a change of network (NetSentinelApp._check_network_change).
 NETWORK_CHECK_SEC = 60
 
+# The Health panel: folder sizes are walked at most this often (the review
+# folder can hold thousands of files, and the dashboard asks every 2 seconds),
+# and whether NetSentinel starts at sign-in, which costs a schtasks run.
+HEALTH_DISK_EVERY_SEC = 120
+HEALTH_AUTOSTART_EVERY_SEC = 60
+# A folder walk stops after this many entries: a size, not an inventory.
+HEALTH_WALK_MAX_ENTRIES = 50000
+# Packet counts are sampled this often for the loss over the last few minutes.
+HEALTH_LOSS_SAMPLE_SEC = 30
+
 # Rules whose verification does file hashing, PowerShell and VirusTotal lookups.
 # Those run with 10-second timeouts, so doing them inline on the packet worker
 # stalls the whole capture pipeline exactly when something interesting happens.
@@ -1476,14 +1486,15 @@ class NetSentinelApp:
                 'dropped': stats.get('packets_dropped', 0),
                 'alerts': alerts.stats.get('total', 0) if alerts is not None else 0}
 
-    def problems(self):
+    def problems(self, cap_stats=None):
         """
         What is wrong with this run that the owner should know and would
         otherwise find only in the log: state files that could not be read,
         review mode that could not start, a capture seeing nothing. One
         sentence each, for the window and the dashboard.
         """
-        from src.config import broken_state
+        from src import presentation
+        from src.config import broken_state, save_failures
         out = []
         for entry in broken_state():
             kept = (f"It was kept as {entry['set_aside_as']} in NetSentinel's data folder: "
@@ -1492,6 +1503,12 @@ class NetSentinelApp:
                     "It could not be set aside, so nothing is being saved over it.")
             out.append(f"{entry['file']} could not be read, so NetSentinel is running "
                        f"without its {entry['what']}. {kept}")
+        for entry in save_failures():
+            minutes = max(1, int((time.time() - entry['since']) // 60))
+            out.append(f"{entry['file']} has not saved for {minutes} minutes "
+                       f"({entry['error']}), so what it holds is only in memory and goes "
+                       f"if NetSentinel stops. Check that the disk has room and that no "
+                       f"other program (a backup, an antivirus, a sync folder) holds the file.")
         if self.review_problem:
             out.append(self.review_problem)
         try:
@@ -1500,7 +1517,151 @@ class NetSentinelApp:
             capture = ''
         if capture:
             out.append(capture)
+        vault = getattr(self, 'forensics_db', None)
+        try:
+            read_only = vault is not None and vault.get_stats().get('read_only')
+        except Exception:
+            read_only = False
+        if read_only:
+            out.append("The credential vault will not open with this PC's key, so it is "
+                       "read-only: nothing new is saved to it, and the old files are kept. "
+                       "If forensics.vault_passphrase was set or changed, put the old one "
+                       "back; otherwise move the vault's files aside to start a new one.")
+        try:
+            stats = cap_stats if cap_stats is not None else self.capture_engine.get_stats()
+            loss = self._packet_loss(stats)
+        except Exception as e:
+            logger.debug("Packet loss check failed: %s", e)
+            loss = ''
+        if loss:
+            out.append(loss)
+        disk = self._health_disk()
+        floor = disk.get('floor_mb') or 0
+        if disk.get('free') is not None and floor and disk['free'] < 2 * floor * 1048576:
+            out.append(f"Only {presentation.format_bytes(disk['free'])} is free on the disk "
+                       f"that holds captures. Below {floor} MB (capture.alert_min_free_mb) "
+                       f"alerts are saved without their traffic, and alert captures are never "
+                       f"deleted to make room: free some space, or move old ones out of "
+                       f"{self._alert_capture_dir()}.")
+        notifier = getattr(self, 'notifier', None)
+        try:
+            notify = notifier.status() if notifier is not None else {}
+        except Exception:
+            notify = {}
+        if notify.get('enabled') and notify.get('last_error'):
+            out.append(f"Notifications are failing ({str(notify['last_error'])[:160]}), so "
+                       f"alerts are not reaching you. Check Settings, Notifications, and use "
+                       f"Send test.")
         return out
+
+    def health(self):
+        """
+        The Health panel on both dashboards: {'problems': [sentence],
+        'rows': [(label, value, hint)]} (presentation.health_rows).
+        """
+        from src import presentation
+        from src.config import last_saved
+        try:
+            cap = self.capture_engine.get_stats()
+        except Exception as e:
+            logger.debug("Capture stats unavailable: %s", e)
+            cap = {}
+        notifier = getattr(self, 'notifier', None)
+        try:
+            notify = notifier.status() if notifier is not None else None
+        except Exception:
+            notify = None
+        rows = presentation.health_rows(cap, disk=self._health_disk(), last_saved=last_saved(),
+                                        notify=notify, autostart=self._autostart_status(),
+                                        now=time.time())
+        return {'problems': self.problems(cap), 'rows': rows}
+
+    def _health_lock(self):
+        lock = self.__dict__.get('_health_mutex')
+        if lock is None:
+            lock = self.__dict__.setdefault('_health_mutex', threading.Lock())
+        return lock
+
+    def _packet_loss(self, stats, now=None):
+        """The sentence for packets lost before inspection over the last few
+        minutes, or ''. Counts are sampled as the dashboards ask, which they
+        do every few seconds while one is open."""
+        from src import presentation
+        now = time.time() if now is None else now
+        window = presentation.LOSS_WINDOW_SEC
+        keys = ('start_time', 'packets_captured', 'packets_driver_dropped',
+                'packets_dropped_cap', 'packets_dropped_queue', 'packets_sampled_out')
+        with self._health_lock():
+            samples = self.__dict__.setdefault('_loss_samples', deque())
+            while samples and now - samples[0][0] > window:
+                samples.popleft()
+            if not samples or now - samples[-1][0] >= HEALTH_LOSS_SAMPLE_SEC:
+                samples.append((now, {k: stats.get(k) for k in keys}))
+            oldest = samples[0]
+        # Under a minute of history says too little either way.
+        if now - oldest[0] < 60:
+            return ''
+        loss = presentation.packet_loss(oldest[1], stats)
+        return presentation.packet_loss_problem(
+            loss, stats.get('max_pps'), minutes=max(1, int((now - oldest[0]) // 60)))
+
+    def _alert_capture_dir(self):
+        writer = getattr(self, 'pcap_writer', None)
+        if writer is not None:
+            return writer.alert_dir
+        import os
+        from src.config import APP_DIR
+        return os.path.join(APP_DIR, 'captures', 'alerts')
+
+    def _health_disk(self, now=None):
+        """Bytes used by alert captures, the review folder and the logs, and
+        free where captures go; walked at most every HEALTH_DISK_EVERY_SEC."""
+        import os
+        import shutil
+        from src.config import APP_DIR
+        now = time.monotonic() if now is None else now
+        with self._health_lock():
+            cached = self.__dict__.get('_disk_cache')
+            if cached is not None and now - cached[0] < HEALTH_DISK_EVERY_SEC:
+                return dict(cached[1])
+        config = getattr(self, 'config', None)
+        floor = config.get('capture', 'alert_min_free_mb', default=1024) if config else 1024
+        alerts = self._alert_capture_dir()
+        review = getattr(self, 'review', None)
+        out = {'alert_captures': _folder_bytes(alerts),
+               'review': _folder_bytes(review.directory) if review is not None else None,
+               'logs': _folder_bytes(os.path.join(APP_DIR, 'logs')),
+               'free': None, 'floor_mb': floor}
+        path = os.path.abspath(alerts)
+        while not os.path.exists(path) and os.path.dirname(path) != path:
+            path = os.path.dirname(path)
+        try:
+            out['free'] = shutil.disk_usage(path).free
+        except (OSError, ValueError):
+            pass
+        with self._health_lock():
+            self._disk_cache = (now, out)
+        return dict(out)
+
+    def _autostart_status(self, now=None):
+        """autostart.status(), asked at most once a HEALTH_AUTOSTART_EVERY_SEC:
+        it runs schtasks, and the dashboard asks every 2 seconds."""
+        now = time.monotonic() if now is None else now
+        with self._health_lock():
+            cached = self.__dict__.get('_autostart_cache')
+            if cached is not None and now - cached[0] < HEALTH_AUTOSTART_EVERY_SEC:
+                return cached[1]
+            # Claimed before asking, so two callers at once run it once.
+            self._autostart_cache = (now, cached[1] if cached else None)
+        try:
+            from src import autostart
+            status = autostart.status()
+        except Exception as e:
+            logger.debug("Start-at-sign-in status unavailable: %s", e)
+            status = None
+        with self._health_lock():
+            self._autostart_cache = (now, status)
+        return status
 
     def network_rows(self):
         """This network, as (label, value) rows for both dashboards."""
@@ -1548,3 +1709,33 @@ class NetSentinelApp:
         from src.gui import NetSentinelGUI
         gui = NetSentinelGUI(self, tk_root=tk_root)
         gui.run()
+
+
+def _folder_bytes(folder, limit=HEALTH_WALK_MAX_ENTRIES):
+    """Bytes in a folder and its subfolders, or None when it cannot be read.
+    At most `limit` entries are counted."""
+    import os
+    if not folder:
+        return None
+    total, seen, pending = 0, 0, [folder]
+    try:
+        os.stat(folder)
+    except OSError:
+        return 0 if not os.path.exists(folder) else None
+    while pending and seen < limit:
+        try:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    seen += 1
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+                    if seen >= limit:
+                        break
+        except OSError:
+            continue
+    return total

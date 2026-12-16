@@ -46,6 +46,8 @@ import socket
 from datetime import datetime
 import threading
 
+from src.config import note_save
+
 logger = logging.getLogger("NetSentinel.ForensicsDB")
 
 # Fernet = AES-128-CBC + HMAC-SHA256. Required, not optional: there is no
@@ -501,6 +503,9 @@ class ForensicsDB:
             'key_source': self.key_source,
             'raw_values_stored': self.store_raw,
             'retention_days': self.retention_days,
+            # Nothing is written while the files on disk will not decrypt with
+            # this key: what the window and the dashboard tell the owner.
+            'read_only': self._read_only,
         }
 
     def clear_all(self):
@@ -584,6 +589,9 @@ class ForensicsDB:
             _atomic_write(filepath, _encrypt(json_str, self._key))
         except Exception as e:
             logger.error("Failed to save encrypted data: %s", e)
+            note_save(filepath, e)
+        else:
+            note_save(filepath)
 
     def _load_encrypted(self, filepath):
         """Load encrypted JSON data."""
@@ -617,6 +625,9 @@ class ForensicsDB:
             _atomic_write(filepath, json.dumps(data, indent=1, default=str))
         except Exception as e:
             logger.error("Failed to save JSON: %s", e)
+            note_save(filepath, e)
+        else:
+            note_save(filepath)
 
     def _load_json(self, filepath):
         """Load plain JSON data."""
