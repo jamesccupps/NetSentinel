@@ -75,7 +75,7 @@ your browser visits gets the cookie, but not the token: no cookie setting
 scopes it to one port, and the browser's storage is per port. It does not
 protect against a program that can already read your browser's data or act as
 Administrator. Since v1.17.0 the dashboard opens only from NetSentinel; since
-the version after 1.19.2 the cookie alone no longer opens it, and
+version 1.20.0 the cookie alone no longer opens it, and
 `/api/session` no longer hands out the token.
 
 ## Operating NetSentinel safely

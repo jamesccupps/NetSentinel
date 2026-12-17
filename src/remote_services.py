@@ -47,7 +47,7 @@ first and last used, how often, a few of the names that showed it and how
 export for another program on this PC, written whole and swapped in, at most
 every two minutes and at stop. Its shape, format 1 (times are UTC):
 
-    {"format": 1, "generator": "NetSentinel 1.19.2",
+    {"format": 1, "generator": "NetSentinel 1.20.0",
      "generated": "2026-12-16T15:05:00Z", "table": "IDS-Pi ... 505695a ...",
      "pairs_not_kept": 0,
      "devices": [{

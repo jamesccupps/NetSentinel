@@ -1,8 +1,8 @@
 # NetSentinel Changelog
 
-## Unreleased — A whole-program review, worked through
+## v1.20.0 — A whole-program review, worked through
 
-**3858 unit tests** plus 14 integration checks. The fixes from a review of the
+**3859 unit tests** plus 14 integration checks. The fixes from a review of the
 whole program, detection that was described but could not fire made to work,
 new detections for the LAN, notifications, start at sign-in, and a Health
 panel that says what needs attention.
@@ -201,6 +201,9 @@ panel that says what needs attention.
 - A review folder on a missing drive no longer stops NetSentinel starting.
 - Log files older than 30 days are removed at start.
 - The Device traffic page counts today's syslog file again after a restart.
+- Stopping the syslog receiver waits for it to let go of its port, so one
+  started straight after can listen (on Linux the port stayed taken for up
+  to a second).
 - The credential vault is bounded and pruned hourly, and Clear really clears.
 - A file in a folder scan stops after `file_scan.max_seconds_per_file` (120)
   and is reported as partly scanned; Cancel works inside a long file.

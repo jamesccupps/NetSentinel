@@ -101,7 +101,7 @@ looked up itself. Nothing in it leaves the PC.
 
 ```json
 {
-  "format": 1, "generator": "NetSentinel 1.19.2",
+  "format": 1, "generator": "NetSentinel 1.20.0",
   "generated": "2026-12-16T15:05:00Z",
   "table": "IDS-Pi bin/ids-analyze.py, commit 505695a (2026-12-16)",
   "pairs_not_kept": 0,
